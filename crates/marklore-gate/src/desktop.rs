@@ -2010,7 +2010,7 @@ impl crate::shell::Shell {
             .and_then(|t| t.editor().cloned())
         {
             ed.update(cx, |e, cx| {
-                e.settle_index_rename(orig.input_id, true, false, None, cx);
+                e.settle_index_rename(&orig.request, true, false, None, None, cx);
             });
         }
     }
@@ -2019,6 +2019,7 @@ impl crate::shell::Shell {
         &mut self,
         orig: crate::treedialogs::IndexRenameOrigin,
         reason: Option<&str>,
+        follow: Option<crate::indexview::RenameFollow<'_>>,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -2033,7 +2034,7 @@ impl crate::shell::Shell {
             .and_then(|t| t.editor().cloned())
         {
             ed.update(cx, |e, cx| {
-                e.settle_index_rename(orig.input_id, false, is_active, Some(window), cx);
+                e.settle_index_rename(&orig.request, false, is_active, follow, Some(window), cx);
             });
         } else {
             self.restore_focus_origin(window, cx);

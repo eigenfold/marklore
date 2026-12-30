@@ -23,3 +23,8 @@ in a table	| a |␊| --- |␊| <a id="k"></a>b |	3	k	-	yes
 in inline code	a `<a id="no"></a>` <a id="k"></a>b	1	k	no	full
 in a code block	```␊<a id="no"></a>␊```	1	-	no	-
 in a comment	a <!-- <a id="no"></a> --> <a id="k"></a>b	1	k	no	yes
+tag over two lines	<a␊  name="old" id="new"></a>x	1	new old>new	-	full
+in a comment over lines	<!--␊<a id="no"></a>␊-->␊␊<a id="k"></a>x	5	k	no	full
+indented code	x␊␊    <a id="no"></a>␊␊<a id="k"></a>x	5	k	no	yes
+slash at the end without quotes	<a id=k/></a>x	1	k/	-	yes
+address outside the export	<a id="new" name="old" href="other.md">x</a>	1	new old>new	-	yes

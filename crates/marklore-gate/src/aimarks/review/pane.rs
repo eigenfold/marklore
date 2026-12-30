@@ -269,9 +269,21 @@ fn source_pad(pill: bool) -> f32 {
     if pill { space::S6 * 2.0 + space::S3 } else { space::S2 }
 }
 
+/// The styles of a rendered side and of a source line.
+fn estimate_styles(look: RowLook) -> (sections::EstimateStyle, sections::EstimateStyle) {
+    let ui = crate::shell_style::ui_scale();
+    crate::settings::with_current(|s| {
+        (
+            sections::EstimateStyle::from_settings(s, look.font_px, look.line_height),
+            sections::EstimateStyle::from_settings(s, ui.sm.size, ui.md.line_height / ui.sm.size),
+        )
+    })
+}
+
 /// The heights the rows have until they are measured.
 pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
-    (0..body.row_count()).map(|row| estimate_row(body, look, row)).collect()
+    let (est, src_est) = estimate_styles(look);
+    (0..body.row_count()).map(|row| estimate_row_with(body, look, row, &est, &src_est)).collect()
 }
 
 #[cfg(test)]
@@ -282,17 +294,48 @@ thread_local! {
 
 /// The height the row `row` has until it is measured.
 pub(super) fn estimate_row(body: &CachedBody, look: RowLook, row: usize) -> Pixels {
+    let (est, src_est) = estimate_styles(look);
+    estimate_row_with(body, look, row, &est, &src_est)
+}
+
+fn estimate_row_with(
+    body: &CachedBody,
+    look: RowLook,
+    row: usize,
+    est: &sections::EstimateStyle,
+    src_est: &sections::EstimateStyle,
+) -> Pixels {
     #[cfg(test)]
     ESTIMATES.with(|n| n.set(n.get() + 1));
     let ui = crate::shell_style::ui_scale();
-    let text = |block: &Block, w: f32| sections::block_height_hint(block, look.font_px, look.line_height, w);
+    let code_look = |_: &TextPath, block: &marklore_core::codeblock::CodeBlock, _: Option<marklore_core::BlockId>| {
+        crate::rawdraw::codetoolbar::CodeLook::read_only(block, look.font_px, 0.0, 1.0)
+    };
     // Each block with the gap before it.
-    let blocks =
-        |doc: &Document, w: f32| doc.blocks.iter().map(|e| space::S2 + text(&e.block, w)).sum::<f32>();
-    let sides = |before: &Document, after: &Document, stacked: bool| {
+    let blocks = |doc: &Document, details_folds: Option<&HashMap<TextPath, bool>>, w: f32| {
+        let folded = |path: &TextPath, default_folded: bool| {
+            details_folds.and_then(|f| f.get(path)).copied().unwrap_or(default_folded)
+        };
+        let view = sections::EstimateView {
+            code_look: &code_look,
+            details_folded: &folded,
+            hide_footnote_defs: true,
+        };
+        doc.blocks
+            .iter()
+            .enumerate()
+            .map(|(b_ix, e)| {
+                space::S2 + sections::block_height_hint_in(&e.block, TextPath::top(b_ix), est, w, &view)
+            })
+            .sum::<f32>()
+    };
+    let sides = |before: &Document, after: &Document, unfolded: Option<&Unfolded>, stacked: bool| {
         let w = look.side_w(stacked);
-        let [before, after] =
-            [before, after].map(|doc| space::S3 * 2.0 + ui.xs.line_height + blocks(doc, w));
+        let [before, after] = [
+            (before, unfolded.map(|u| &u.before)),
+            (after, unfolded.map(|u| &u.after)),
+        ]
+        .map(|(doc, folds)| space::S3 * 2.0 + ui.xs.line_height + blocks(doc, folds, w));
         if stacked { before + after } else { before.max(after) }
     };
     // The width and the height of the pills of an answer and a note side by side.
@@ -305,13 +348,19 @@ pub(super) fn estimate_row(body: &CachedBody, look: RowLook, row: usize) -> Pixe
     };
     // What the pills take beside a text, and how tall they make its row.
     let beside = |pills: Option<(f32, f32)>| pills.map_or((0.0, 0.0), |(w, h)| (space::S2 + w, h));
+    let src_view = sections::EstimateView {
+        code_look: &code_look,
+        details_folded: &sections::default_details_folded,
+        hide_footnote_defs: true,
+    };
     let line = |row: &SourceRow, pill: bool| {
         let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
-        sections::block_height_hint(
+        sections::block_height_hint_in(
             &Block::Paragraph(vec![content]),
-            ui.sm.size,
-            ui.md.line_height / ui.sm.size,
+            TextPath::top(0),
+            src_est,
             look.col_w - LINE_NO_W * 2.0 - SIGN_W - source_pad(pill),
+            &src_view,
         )
     };
     let height = match body {
@@ -324,29 +373,30 @@ pub(super) fn estimate_row(body: &CachedBody, look: RowLook, row: usize) -> Pixe
                     let (pills_w, pills_h) = beside(pills(badge.map(|(_, st)| st), note.as_deref()));
                     let w = look.col_w - place.indent - pills_w;
                     let above = if item.is_none_or(|i| i == 0) { place.space_above } else { 0.0 };
+                    let path = TextPath::top(*block_ix);
                     let content = match (item, &revise.doc.blocks[*block_ix].block) {
                         (Some(i), Block::List { items, .. }) => {
-                            sections::list_item_height_hint(items, *i, look.font_px, look.line_height, w)
+                            sections::list_item_height_hint_in(items, *i, path, est, w, &src_view)
                         }
-                        (_, block) => text(block, w),
+                        (_, block) => sections::block_height_hint_in(block, path, est, w, &src_view),
                     };
                     above + content.max(pills_h)
                 }
             }
             ReviseRow::DeletedBlock { doc, badge, .. } => {
                 let (pills_w, pills_h) = beside(pills(badge.map(|(_, st)| st), None));
-                space::S1 * 2.0 + space::S2 + blocks(doc, look.deleted_w() - pills_w).max(space::S2 + pills_h)
+                space::S1 * 2.0 + space::S2 + blocks(doc, None, look.deleted_w() - pills_w).max(space::S2 + pills_h)
             }
-            ReviseRow::ChangedBlock { before_doc, after_doc, prefer_stack, badge, note, .. } => {
+            ReviseRow::ChangedBlock { before_doc, after_doc, unfolded, prefer_stack, badge, note, .. } => {
                 let head = pills(badge.map(|(_, st)| st), note.as_deref()).map_or(0.0, |(_, h)| space::S2 * 2.0 + h);
-                space::S2 * 2.0 + head + sides(before_doc, after_doc, *prefer_stack || look.stacked())
+                space::S2 * 2.0 + head + sides(before_doc, after_doc, unfolded.as_ref(), *prefer_stack || look.stacked())
             }
         },
         CachedBody::Compare(cmp) => {
             let card = &cmp.cards[row];
             let (_, pills_h) = beside(pills(Some(card.state), card.note.as_deref()));
             let head = space::S2 * 2.0 + ui.sm.line_height.max(pills_h);
-            space::S3 + head + sides(&card.before_doc, &card.after_doc, look.stacked())
+            space::S3 + head + sides(&card.before_doc, &card.after_doc, card.unfolded.as_ref(), look.stacked())
         }
         CachedBody::Source(src) => match &src.items[row] {
             SourceItem::Context(row) => line(row, false),

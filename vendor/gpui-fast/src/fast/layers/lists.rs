@@ -3184,7 +3184,7 @@ fn note_suspect(row: &mut Row, ix: usize, rerendered: bool, frame: &RowsFrame) {
 
 /// Takes from `painted`, the image animations of all the rows a frame painted,
 /// those the operations of one row draw, which then index what is returned.
-fn take_row_animations(
+pub(crate) fn take_row_animations(
     painted: &[ImageAnimation],
     operations: &mut [PaintOperation],
 ) -> Vec<ImageAnimation> {

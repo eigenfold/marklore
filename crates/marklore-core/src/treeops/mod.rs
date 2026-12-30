@@ -42,7 +42,7 @@ pub use index_text::{
 };
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, Listings, is_under, path_key, rewrite_links, edit_lines, unix};
 #[cfg(any(test, feature = "test-support"))]
-pub use link_rewrite::take_folder_reads;
+pub use link_rewrite::{take_folder_paths, take_folder_reads};
 pub(crate) use link_rewrite::{
     DestKind, DestMatch, InlineSpan, append_fragment, find_destinations, note_eol,
     try_rewrite_links,
@@ -63,7 +63,7 @@ pub use naming::{
 pub(crate) use naming::{is_md_punct, leading_heading_anchor_moves, replace_leading_heading_raw};
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
-    CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenamePlan,
+    CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenameEffect, RenamePlan,
     execute_library_rename, execute_saved_heading_rename, folder_has_case_rename_temps,
     is_case_rename_temp_name, plan_library_rename, plan_saved_rename_checked,
     recover_case_rename_temps, saved_heading_change, validate_rename_plan,
@@ -74,7 +74,7 @@ pub use unify_repair::{
     index_repair_candidates, missing_index_entries, plan_unify, execute_unify_with_undo,
     unify_key, unlisted_notes,
 };
-pub(crate) use unify_repair::{checked_targets, index_target_path};
+pub(crate) use unify_repair::{checked_targets_in, index_target_path};
 
 use fs_io::{
     ReplaceCheckedError, collect_all_notes, disk_writes_have_drift,

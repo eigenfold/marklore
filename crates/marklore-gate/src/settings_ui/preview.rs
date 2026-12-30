@@ -517,7 +517,7 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
         matches!(doc.blocks[i].block, Block::Raw { kind: RawKind::Code, .. })
             && doc
                 .code_at(&TextPath::top(i))
-                .is_some_and(|cb| cb.lang().is_none_or(|l| !l.eq_ignore_ascii_case("mermaid")))
+                .is_some_and(|cb| !crate::diagram::is_diagram(&cb))
     });
 
     PreviewSample {

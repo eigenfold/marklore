@@ -755,10 +755,6 @@ impl Shell {
         }
     }
 
-    fn history_blocked(&self) -> bool {
-        self.pending.is_some() || self.settings_panel.is_some() || self.tree_dialog.is_some()
-    }
-
     pub(crate) fn travel_history(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
         self.travel_history_with_probe(direction, Path::try_exists, window, cx);
     }
@@ -766,7 +762,7 @@ impl Shell {
     pub(crate) fn travel_history_with_probe(
         &mut self, direction: i32, probe: fn(&Path) -> std::io::Result<bool>, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if self.history_blocked() {
+        if self.blocks_shell_keys(cx) {
             return;
         }
         let current_only = crate::settings::with_current(|s| s.navigation_current_only);
@@ -799,7 +795,7 @@ impl Shell {
             let _ = this.update_in(cx, |s, w, cx| {
                 let now = crate::settings::current();
                 let next = s.nav_history.destination(direction, shown.as_ref(), current_only);
-                if s.history_blocked() || now.navigation_current_only != current_only
+                if s.blocks_shell_keys(cx) || now.navigation_current_only != current_only
                     || snapshot != s.open_snapshot(cx)
                     || from != s.nav_history.cursor_index()
                     || next != Some(&dest) || next.and_then(|e| e.target.path()) != dest.target.path()
@@ -998,6 +994,8 @@ impl Shell {
         untitled: bool,
         cx: &mut Context<Self>,
     ) -> Tab {
+        let open = self.has_shell_modal(cx);
+        editor.update(cx, |e, cx| e.sync_shell_modal(open, None, cx));
         let observer = self.observe_editor(&editor, cx);
         let mut tab = Tab {
             id: TabId::next(),
@@ -1091,10 +1089,13 @@ impl Shell {
             self.on_tab_activated_for_peek(ix, cx);
         }
         self.active = Some(ix);
+        self.sync_shell_modal_open(Some(window), cx);
         if reveal_group {
             self.reveal_tab_group(ix);
         }
-        self.restore_focus(window, cx);
+        if !self.has_shell_modal(cx) {
+            self.restore_focus(window, cx);
+        }
         if let Some(item_ix) = self.strip_index_for_tab(ix) {
             self.tab_scroll.scroll_to_item(item_ix);
         }
@@ -1130,6 +1131,9 @@ impl Shell {
     }
 
     pub(super) fn cycle(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         if let Some(ix) = self.active {
             let n = self.tabs.len();
             self.activate((ix + if backwards { n - 1 } else { 1 }) % n, window, cx);
@@ -1266,10 +1270,8 @@ impl Shell {
         self.tree_menu = None;
         self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
-        }
         self.pending = Some(Confirmation { id, after });
+        self.sync_shell_modal_open(Some(window), cx);
         self.message = None;
         self.dialog_focus.sync(true, &self.focus, window, cx);
         cx.notify();
@@ -1726,9 +1728,10 @@ impl Shell {
     }
 
     pub(crate) fn open_settings(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.tab_ext.group_dialog.is_some() || self.showcase.has_prompt() {
-            return;
-        }
+        if self.settings_panel.is_none() && self.blocks_shell_keys(cx)
+            || self.pending.is_some() || self.tab_ext.group_dialog.is_some() || self.showcase.has_prompt()
+            || self.disk.quit_prompt.is_some() || self.multi_export.is_some() || self.tree_dialog.is_some()
+            || self.note_peek.read(cx).has_modal() { return; }
         self.tree_menu = None;
         self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
@@ -1742,12 +1745,10 @@ impl Shell {
         }
         self.fonts.ensure_system_fonts(cx);
         if self.settings_panel.is_none() {
-            if let Some(editor) = self.editor() {
-                editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
-            }
             let mut panel = SettingsPanelState::new(target_page);
             panel.init_controls(&self.style, cx);
             self.settings_panel = Some(panel);
+            self.sync_shell_modal_open(Some(window), cx);
             self.settings_search.update(cx, |f, cx| f.set_text("", cx));
             self.settings_focus.sync(true, &self.focus, window, cx);
         } else if let Some(panel) = &mut self.settings_panel {
@@ -1775,10 +1776,10 @@ impl Shell {
         }
         self.settings_search.update(cx, |f, cx| f.set_text("", cx));
         self.settings_focus.sync(false, &self.focus, window, cx);
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
+        self.sync_shell_modal_open(None, cx);
+        if !self.has_l3_modal(cx) {
+            self.restore_focus(window, cx);
         }
-        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -2096,10 +2097,7 @@ impl Shell {
 
     pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
         self.has_shell_modal(cx)
-            || self.editor().is_some_and(|ed| {
-                let e = ed.read(cx);
-                e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some()
-            })
+            || self.editor().is_some_and(|ed| ed.read(cx).has_own_l3_modal())
     }
 
     pub(crate) fn showcase(&self) -> &crate::showcase::ShowcaseState {
@@ -2816,7 +2814,7 @@ impl Render for Shell {
                 .on_action(cx.listener(|s, _: &NextTab, w, cx| s.cycle(false, w, cx)))
                 .on_action(cx.listener(|s, _: &PreviousTab, w, cx| s.cycle(true, w, cx)))
                 .on_action(cx.listener(|s, _: &CloseTab, w, cx| {
-                    if let Some(ix) = s.active { s.close(ix, w, cx); }
+                    if !s.blocks_shell_keys(cx) && let Some(ix) = s.active { s.close(ix, w, cx); }
                 }))
                 .on_action(cx.listener(|s, _: &OpenSettings, w, cx| s.toggle_settings(w, cx)))
                 .on_action(cx.listener(|s, _: &NavBack, w, cx| s.travel_history(-1, w, cx)))
@@ -2827,12 +2825,12 @@ impl Render for Shell {
                 .on_action(cx.listener(|_, _: &crate::menu_bar::MinimizeWindow, w, _| w.minimize_window()))
                 .on_action(cx.listener(|_, _: &crate::menu_bar::ZoomWindow, w, _| w.zoom_window()))
                 .on_action(cx.listener(|s, _: &crate::editor::ToggleBold, _, cx| {
-                    if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
+                    if !s.has_l3_modal(cx) && let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| v.format(crate::sourceedit::Format::Bold, cx));
                     }
                 }))
                 .on_action(cx.listener(|s, _: &crate::editor::ToggleItalic, _, cx| {
-                    if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
+                    if !s.has_l3_modal(cx) && let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| v.format(crate::sourceedit::Format::Italic, cx));
                     }
                 }))
@@ -2847,14 +2845,14 @@ impl Render for Shell {
                     }
                 }))
                 .on_action(cx.listener(|s, _: &crate::editor::toolbar::ToggleDetails, _, cx| {
-                    if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
+                    if !s.has_l3_modal(cx) && let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| {
                             v.markdown_key(|b| Some(crate::editor::toolbar::markdown::details(b)), cx);
                         });
                     }
                 }))
                 .on_action(cx.listener(|s, _: &crate::editor::toolbar::InsertFootnote, _, cx| {
-                    if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
+                    if !s.has_l3_modal(cx) && let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| {
                             v.markdown_key(|b| Some(crate::editor::toolbar::markdown::footnote(b)), cx);
                         });

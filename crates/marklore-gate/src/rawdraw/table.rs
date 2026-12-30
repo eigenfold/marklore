@@ -137,10 +137,21 @@ pub(crate) struct NoteVersion {
     pub cjk_emphasis: bool,
 }
 
+/// What the kept texts of a raw block were read from: the note's revision, how
+/// emphasis is read, and the block's source by where it lies and how long it
+/// is. An edit asks for texts before it gives the note its next revision; the
+/// source it wrote lies elsewhere, so what was read before does not answer.
+#[derive(Clone, Copy, PartialEq)]
+struct TextsVersion {
+    doc_rev: u64,
+    cjk_emphasis: bool,
+    source: (usize, usize),
+}
+
 #[derive(Default)]
 struct NoteRead {
     table: Option<(NoteVersion, Rc<NoteTable>)>,
-    texts: Option<((u64, bool), Rc<RawTexts>)>,
+    texts: Option<(TextsVersion, Rc<RawTexts>)>,
     view: Option<((u64, u8, u64), Rc<PreparedView>)>,
 }
 
@@ -174,15 +185,20 @@ pub(crate) fn note_table(
 }
 
 /// The texts of the raw block at `path` of the note drawn into `hits`, kept by
-/// `(doc_rev, cjk_emphasis)` and path so lookups neither hash nor copy `source`.
+/// path and [`TextsVersion`] so lookups neither hash nor copy `source`.
 pub(crate) fn note_raw_texts(
     hits: &TableHits,
     path: &TextPath,
     doc_rev: u64,
+    source: &str,
     read: impl FnOnce() -> Rc<RawTexts>,
 ) -> Rc<RawTexts> {
     let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
-    let version = (doc_rev, marklore_core::read::cjk_emphasis());
+    let version = TextsVersion {
+        doc_rev,
+        cjk_emphasis: marklore_core::read::cjk_emphasis(),
+        source: (source.as_ptr() as usize, source.len()),
+    };
     let kept = TABLE_CACHE.with(|c| {
         c.borrow()
             .notes

@@ -495,89 +495,6 @@ impl Document {
         }
     }
 
-    /// The texts of the raw block at `raw_path`, read through `read` (excluding
-    /// front matter, index runs, rules, and HTML image lines).
-    pub fn raw_texts_with(
-        &self,
-        raw_path: &TextPath,
-        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        match self.node(raw_path) {
-            Some(Block::Raw { kind, source, .. })
-                if raw_path.cell.is_none()
-                    && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
-            {
-                let texts = read(raw_path, *kind, source);
-                (*kind != RawKind::Html || !texts.is_image_line()).then_some(texts)
-            }
-            _ => None,
-        }
-    }
-
-    /// The text of a raw block at `p`, read through `read`, whether a selection
-    /// takes it or not: the block, the text's number, and the block's texts.
-    pub fn raw_text_at_with(
-        &self,
-        p: &TextPath,
-        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<(TextPath, usize, std::rc::Rc<crate::rawview::RawTexts>)> {
-        let (raw_path, number) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
-        let texts = self.raw_texts_with(&raw_path, read)?;
-        texts.get(number)?;
-        Some((raw_path, number, texts))
-    }
-
-    /// The texts of the raw HTML block at `raw_path`, read through `read`; a line of images is none.
-    pub fn raw_html_slots_with(
-        &self,
-        raw_path: &TextPath,
-        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        match self.node(raw_path) {
-            Some(Block::Raw { kind: RawKind::Html, .. }) => self.raw_texts_with(raw_path, read),
-            _ => None,
-        }
-    }
-
-    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
-    /// returns `(raw_block_path, slot_index)`.
-    pub fn raw_html_slot_with(
-        &self,
-        p: &TextPath,
-        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<(TextPath, usize)> {
-        let (raw_path, slot) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
-        self.raw_html_slots_with(&raw_path, read)?;
-        Some((raw_path, slot))
-    }
-
-    pub fn raw_html_slot_info_with(
-        &self,
-        p: &TextPath,
-        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
-        let (raw_path, slot) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
-        let texts = self.raw_html_slots_with(&raw_path, read)?;
-        texts.slots.get(slot).cloned().map(|info| (raw_path, slot, info))
-    }
-
-    /// The table cell that shows the text at `p`, read through `read`: `p` itself
-    /// for a cell of the note, the cell of an HTML table for a text of a raw block.
-    pub fn cell_path_with(
-        &self,
-        p: &TextPath,
-        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
-    ) -> Option<TextPath> {
-        if p.cell.is_some() {
-            return Some(p.clone());
-        }
-        let (raw_path, number, texts) = self.raw_text_at_with(p, read)?;
-        texts.get(number).map(|text| text.drawn_at(&raw_path)).filter(|at| at.cell.is_some())
-    }
-
     /// Whether the text block at `p` lies in the body of a folded fold, read through `read`.
     pub fn is_folded_away_with(
         &self,
@@ -594,14 +511,16 @@ impl Document {
 
     /// Whether the text block at `p` lies in the body of a folded fold.
     pub fn is_folded_away(&self, p: &TextPath) -> bool {
-        self.is_folded_away_with(p, |_, kind, source| {
-            crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(kind, source))
-        })
+        self.is_folded_away_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     /// The caret in a folded body opens the fold (every fold holding it,
-    /// except one whose summary it is in): `details.js`. Whether any opened.
-    pub fn reveal_folds(&mut self, p: &TextPath) -> bool {
+    /// except one whose summary it is in): `details.js`, read through `read`. Whether any opened.
+    pub fn reveal_folds_with(
+        &mut self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
         let mut changed = false;
         for k in 0..p.steps.len() {
             if let Step::Details(i) = p.steps[k] {
@@ -613,7 +532,7 @@ impl Document {
                 changed |= self.set_folded(&at, false);
             }
         }
-        if let Some((raw_path, number, texts)) = self.raw_text_at(p)
+        if let Some((raw_path, number, texts)) = self.raw_text_at_with(p, read)
             && let Some(text) = texts.get(number)
         {
             for &(fold, open) in &text.enclosing_details {
@@ -624,6 +543,13 @@ impl Document {
             }
         }
         changed
+    }
+
+    /// The caret in a folded body opens the fold (every fold holding it,
+    /// except one whose summary it is in): `details.js`. Whether any opened.
+    pub fn reveal_folds(&mut self, p: &TextPath) -> bool {
+        let ref_defs = std::sync::Arc::clone(self.ref_defs_arc());
+        self.reveal_folds_with(p, |_, kind, source| Self::read_raw_texts_with_refs(&ref_defs, kind, source))
     }
 
     /// Pre-order 0-based indices of open `<details>` blocks (`src/app.js:947`).

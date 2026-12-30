@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
 use crate::i18n::{t, tf};
+use crate::index_list;
 use crate::library;
 use super::*;
 
@@ -210,7 +211,7 @@ pub(super) fn plan_rename_with(
         if let Some(before_text) = text.as_deref()
             && leading_heading(before_text).is_some()
         {
-            let h = crate::index_list::collapse_whitespace(title);
+            let h = index_list::collapse_whitespace(title);
             let et = plain_title(&h);
             let after_text = set_note_name(before_text, Some(&h), None, false)
                 .unwrap_or_else(|| before_text.to_string());
@@ -955,6 +956,102 @@ pub struct PreparedDiskWrite {
     pub counts_as_link_rewrite: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameWrite {
+    Done,
+    Draft(PathBuf),
+    NoPage,
+    Failed,
+}
+
+/// Whether everything a rename had to write is written: the note's leading
+/// heading (when changed) and the entry on the folder's index page, whether
+/// on disk or as an open draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameEffect {
+    heading: RenameWrite,
+    heading_want: Option<String>,
+    index: RenameWrite,
+    folder: PathBuf,
+    old_name: String,
+    new_name: String,
+    twins: CaseTwins,
+    directory: bool,
+    entry_title: Option<String>,
+    entry_only: bool,
+}
+
+fn has_requested_heading(text: &str, title: &str) -> bool {
+    leading_heading(text).is_some_and(|h| h.raw == heading_text(title))
+}
+
+fn index_entry_in_place(
+    text: &str,
+    folder: &Path,
+    old_name: &str,
+    new_name: &str,
+    twins: &CaseTwins,
+    directory: bool,
+    title: Option<&str>,
+) -> bool {
+    if rename_in_index_for_kind(text, folder, old_name, new_name, twins, directory, title).is_some()
+    {
+        return false;
+    }
+    let want_title = title.and_then(index_list::writable_title);
+    let want_lower = new_name.to_lowercase();
+    index_list::scan_index(text).entries.iter().any(|e| {
+        e.name
+            .as_deref()
+            .is_some_and(|n| n == new_name || (old_name == new_name && n.to_lowercase() == want_lower))
+            && want_title.as_deref().is_none_or(|t| e.title == t)
+    })
+}
+
+impl RenameEffect {
+    pub fn draft_note_path(&self) -> Option<&Path> {
+        match &self.heading {
+            RenameWrite::Draft(p) => Some(p.as_path()),
+            RenameWrite::Done | RenameWrite::NoPage | RenameWrite::Failed => None,
+        }
+    }
+
+    pub fn draft_index_path(&self) -> Option<&Path> {
+        match &self.index {
+            RenameWrite::Draft(p) => Some(p.as_path()),
+            RenameWrite::Done | RenameWrite::NoPage | RenameWrite::Failed => None,
+        }
+    }
+
+    pub fn achieved(&self, live_note: Option<&str>, live_index: Option<&str>, from_index: bool) -> bool {
+        let heading_ok = match &self.heading {
+            RenameWrite::Done => true,
+            RenameWrite::Draft(_) => self
+                .heading_want
+                .as_deref()
+                .is_some_and(|w| live_note.is_some_and(|t| has_requested_heading(t, w))),
+            RenameWrite::NoPage | RenameWrite::Failed => false,
+        };
+        let index_ok = match &self.index {
+            RenameWrite::Done => true,
+            RenameWrite::Draft(_) => live_index.is_some_and(|t| {
+                index_entry_in_place(
+                    t,
+                    &self.folder,
+                    &self.old_name,
+                    &self.new_name,
+                    &self.twins,
+                    self.directory,
+                    self.entry_title.as_deref(),
+                )
+            }),
+            RenameWrite::NoPage => !from_index && !self.entry_only,
+            RenameWrite::Failed => false,
+        };
+        heading_ok && index_ok
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CommitRenameOutcome {
     Committed(OpOutcome),
@@ -1149,6 +1246,23 @@ pub(super) fn execute_library_rename_with_hooks(
     };
 
     let mut index_draft_links = false;
+    let mut own_index_write: Option<PathBuf> = None;
+    let mut index_effect = if is_own_index {
+        RenameWrite::Done
+    } else {
+        RenameWrite::NoPage
+    };
+    let entry_in_place = |text: &str| {
+        index_entry_in_place(
+            text,
+            folder,
+            &plan.old_name,
+            &plan.new_name,
+            &twins,
+            plan.directory,
+            plan.entry_title.as_deref(),
+        )
+    };
     if let Some(index) = own_index.filter(|_| !is_own_index) {
         let idx_path = index.path.clone();
         let idx_str = idx_path.to_string_lossy().into_owned();
@@ -1156,7 +1270,18 @@ pub(super) fn execute_library_rename_with_hooks(
         if let Some(dtext) = drafts.get(&idx_key) {
             if let Some((next, rewritten)) = transform_own_index(&idx_str, dtext) {
                 index_draft_links = rewritten;
+                index_effect = if entry_in_place(&next) {
+                    RenameWrite::Draft(idx_path.clone())
+                } else {
+                    RenameWrite::NoPage
+                };
                 draft_map.insert(idx_key, (idx_path.clone(), dtext.clone(), next));
+            } else {
+                index_effect = if entry_in_place(dtext) {
+                    RenameWrite::Done
+                } else {
+                    RenameWrite::NoPage
+                };
             }
         } else {
             index_found_hook(&idx_path);
@@ -1171,6 +1296,7 @@ pub(super) fn execute_library_rename_with_hooks(
                 match library::decode_note_str(&before_bytes) {
                     Ok(raw_text) => {
                         if let Some((final_text, rewritten)) = transform_own_index(&idx_str, raw_text) {
+                            let has_entry = entry_in_place(&final_text);
                             after_read_hook(&idx_path);
                             let after_bytes = final_text.into_bytes();
                             if after_bytes != before_bytes {
@@ -1184,15 +1310,44 @@ pub(super) fn execute_library_rename_with_hooks(
                                     after_bytes,
                                     counts_as_link_rewrite: rewritten,
                                 });
+                                if has_entry {
+                                    own_index_write = Some(idx_path.clone());
+                                    index_effect = RenameWrite::Failed;
+                                } else {
+                                    index_effect = RenameWrite::NoPage;
+                                }
+                            } else {
+                                index_effect = if has_entry {
+                                    RenameWrite::Done
+                                } else {
+                                    RenameWrite::NoPage
+                                };
                             }
+                        } else {
+                            index_effect = if entry_in_place(raw_text) {
+                                RenameWrite::Done
+                            } else {
+                                RenameWrite::NoPage
+                            };
                         }
                     }
-                    Err(_) => push_unchecked(&mut unchecked, &idx_path),
+                    Err(_) => {
+                        push_unchecked(&mut unchecked, &idx_path);
+                        index_effect = RenameWrite::Failed;
+                    }
                 }
             }
         }
     }
 
+    let wanted_heading = (!plan.keep_heading)
+        .then(|| plan.heading.as_deref())
+        .flatten();
+    let mut heading_effect = if wanted_heading.is_some() {
+        RenameWrite::Failed
+    } else {
+        RenameWrite::Done
+    };
     if let Some(h) = &plan.heading {
         let src_key = path_key(&plan.source.to_string_lossy());
         let dst_key = path_key(&plan.target.to_string_lossy());
@@ -1200,7 +1355,16 @@ pub(super) fn execute_library_rename_with_hooks(
         let h_opt = (!plan.keep_heading).then_some(h.as_str());
         if let Some(dtext) = drafts.get(&src_key) {
             if let Some(next) = set_note_name(dtext, h_opt, et, false) {
+                if h_opt.is_some() {
+                    heading_effect = RenameWrite::Draft(plan.target.clone());
+                }
                 draft_map.insert(dst_key, (plan.target.clone(), dtext.clone(), next));
+            } else if let Some(want) = h_opt {
+                heading_effect = if has_requested_heading(dtext, want) {
+                    RenameWrite::Done
+                } else {
+                    RenameWrite::Failed
+                };
             }
         } else {
             upsert_disk_write(
@@ -1211,10 +1375,29 @@ pub(super) fn execute_library_rename_with_hooks(
                 plan.source_id.as_ref(),
                 false,
                 &mut unchecked,
-                |t| set_note_name(t, h_opt, et, false),
+                |t| {
+                    if let Some(want) = h_opt
+                        && has_requested_heading(t, want)
+                    {
+                        heading_effect = RenameWrite::Done;
+                    }
+                    set_note_name(t, h_opt, et, false)
+                },
             )?;
         }
     }
+    let build_effect = |heading: RenameWrite, index: RenameWrite| RenameEffect {
+        heading,
+        heading_want: wanted_heading.map(str::to_owned),
+        index,
+        folder: folder.to_path_buf(),
+        old_name: plan.old_name.clone(),
+        new_name: plan.new_name.clone(),
+        twins: twins.clone(),
+        directory: plan.directory,
+        entry_title: plan.entry_title.clone(),
+        entry_only: !moved && plan.heading.is_none(),
+    };
 
     let mut current_affected = Vec::new();
     let mut current_checks = Vec::new();
@@ -1350,7 +1533,7 @@ pub(super) fn execute_library_rename_with_hooks(
         let mut fresh = plan.clone();
         fresh.affected = current_affected;
         fresh.planned_links = current_checks;
-        fresh.source_id = path_identity(&plan.source);
+        // A new link question never authorizes a replacement of the source.
         return Ok(CommitRenameOutcome::LinksChanged(fresh));
     }
 
@@ -1370,6 +1553,7 @@ pub(super) fn execute_library_rename_with_hooks(
         && draft_patches.is_empty()
     {
         return Ok(CommitRenameOutcome::Committed(OpOutcome {
+            rename: Some(build_effect(heading_effect, index_effect)),
             target_path: plan.source.clone(),
             case_twins: twins,
             moves: Vec::new(),
@@ -1509,6 +1693,15 @@ pub(super) fn execute_library_rename_with_hooks(
                 library::decode_note_bytes(w.before_bytes.clone()),
                 library::decode_note_bytes(w.after_bytes.clone()),
             ) {
+                if w.now_path == plan.target
+                    && let Some(want) = wanted_heading
+                    && has_requested_heading(&as_, want)
+                {
+                    heading_effect = RenameWrite::Done;
+                }
+                if own_index_write.as_ref() == Some(&w.now_path) && entry_in_place(&as_) {
+                    index_effect = RenameWrite::Done;
+                }
                 disk_rewrites.push((w.now_path.clone(), bs, as_));
             }
             written_entries.push((w, rec.clone()));
@@ -1535,6 +1728,7 @@ pub(super) fn execute_library_rename_with_hooks(
     let notices = keep_last_move(last_move_path, pre_undo.is_some(), undo.as_ref(), prev_last_move);
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {
+        rename: Some(build_effect(heading_effect, index_effect)),
         target_path: plan.target.clone(),
         case_twins: twins,
         moves,

@@ -2,7 +2,7 @@
 //! file-stamp (`(mtime, len)`) validation, cached anchor lookup, live open-tab
 //! `Document` reuse, and partial-window cold first-frame parsing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,12 @@ pub(super) struct PreviewBundle {
     pub preview_px: f32,
     /// The line height `hints` are for.
     pub line_height: f32,
+    /// The card inner width `hints` are for.
+    pub col_w: f32,
+    /// The card body viewport height `hints` are for.
+    pub viewport_h: f32,
+    /// The reading style `hints` are for.
+    pub reading_style: crate::settings::ReadingStyle,
     pub anchor_cache: Arc<Mutex<HashMap<String, Option<TextPath>>>>,
     pub loc_cache: Arc<Mutex<HashMap<String, ResolvedLoc>>>,
     pub is_partial: bool,
@@ -133,29 +139,81 @@ pub(super) struct PreparedPreview {
 
 impl PreparedPreview {
     /// The size or line height may have changed while this was prepared: laid out for what it is shown at.
-    pub(super) fn at_size(mut self, preview_px: f32, line_height: f32) -> Self {
+    pub(super) fn at_size(self, preview_px: f32, line_height: f32) -> Self {
+        let col_w = self.bundle.col_w;
+        self.for_window(preview_px, line_height, col_w, 0.0, None, None)
+    }
+
+    /// Corrects background-prepared hints for the UI thread's live window state
+    /// (diagram cache/failures, viewport height, actual card width, reading style,
+    /// and opened/unwrapped code blocks).
+    pub(super) fn for_window(
+        mut self,
+        preview_px: f32,
+        line_height: f32,
+        col_w: f32,
+        viewport_h: f32,
+        code_open: Option<&HashSet<TextPath>>,
+        code_unwrapped: Option<&HashSet<TextPath>>,
+    ) -> Self {
+        let reading_style = crate::settings::with_current(|s| s.reading_style);
         let size_changed = self.bundle.preview_px != preview_px;
         let lh_changed = (self.bundle.line_height - line_height).abs() > 1e-4;
-        if !size_changed && !lh_changed {
-            return self;
-        }
+        let width_changed = (self.bundle.col_w - col_w).abs() > 0.5;
+        let style_changed = self.bundle.reading_style != reading_style;
         if size_changed {
             let blocks: Vec<&Block> = self.bundle.doc.blocks.iter().map(|e| &e.block).collect();
             self.bundle.places = Arc::new(sections::places(&blocks, preview_px));
             self.bundle.preview_px = preview_px;
             self.initial_offset = initial_target_offset(&self.bundle.places, self.target_path.as_ref());
         }
-        self.hints = preview_height_hints(
-            &self.bundle.doc,
-            &self.bundle.places,
-            &self.bundle.footnotes,
-            None,
-            preview_px,
-            line_height,
-            PREVIEW_HINT_COL_W,
-            false,
-        );
-        self.bundle.line_height = line_height;
+        if size_changed || lh_changed || width_changed || style_changed {
+            self.hints = preview_height_hints_with(
+                &self.bundle.doc,
+                &self.bundle.places,
+                &self.bundle.footnotes,
+                None,
+                Some(&self.details_folds),
+                code_open,
+                code_unwrapped,
+                preview_px,
+                line_height,
+                col_w,
+                viewport_h,
+                false,
+                0..self.bundle.doc.blocks.len(),
+            );
+            self.bundle.line_height = line_height;
+            self.bundle.col_w = col_w;
+            self.bundle.viewport_h = viewport_h;
+            self.bundle.reading_style = reading_style;
+        } else {
+            for (ix, entry) in self.bundle.doc.blocks.iter().enumerate() {
+                let touched = sections::block_has_diagram(&entry.block)
+                    || self.details_folds.keys().any(|p| p.block == ix)
+                    || code_open.is_some_and(|s| s.iter().any(|p| p.block == ix))
+                    || code_unwrapped.is_some_and(|s| s.iter().any(|p| p.block == ix));
+                if touched && ix < self.hints.len() {
+                    let height = preview_height_hints_with(
+                        &self.bundle.doc,
+                        &self.bundle.places,
+                        &self.bundle.footnotes,
+                        None,
+                        Some(&self.details_folds),
+                        code_open,
+                        code_unwrapped,
+                        preview_px,
+                        line_height,
+                        col_w,
+                        viewport_h,
+                        false,
+                        ix..ix + 1,
+                    );
+                    self.hints.splice(ix..ix + 1, height);
+                }
+            }
+            self.bundle.viewport_h = viewport_h;
+        }
         self
     }
 }
@@ -340,15 +398,20 @@ impl PreviewBundle {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn preview_height_hints(
+pub(super) fn preview_height_hints_with(
     doc: &Document,
     places: &[Place],
     footnotes: &FootnoteIndex,
-    folded: Option<(&crate::sectionfold::Sections, &std::collections::HashSet<String>)>,
+    folded: Option<(&crate::sectionfold::Sections, &HashSet<String>)>,
+    details_folds: Option<&HashMap<TextPath, bool>>,
+    code_open: Option<&HashSet<TextPath>>,
+    code_unwrapped: Option<&HashSet<TextPath>>,
     preview_px: f32,
     line_height: f32,
     col_w: f32,
+    viewport_h: f32,
     is_footnote_preview: bool,
+    rows: Range<usize>,
 ) -> Vec<Pixels> {
     let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
     let is_undrawn = |ix: usize, anchor: bool| {
@@ -356,20 +419,65 @@ pub(super) fn preview_height_hints(
         let drawn_at_end = !is_footnote_preview && footnotes.is_def_block(ix);
         sections::undrawn_row_height(anchor, is_folded, drawn_at_end, false)
     };
-    let last_visible = (0..blocks.len()).rev().find(|&ix| {
-        let anchor = places.get(ix).is_some_and(|p| p.anchor);
-        is_undrawn(ix, anchor).is_none()
-    });
+    let last_visible =
+        (0..blocks.len()).rev().find(|&ix| is_undrawn(ix, places.get(ix).is_some_and(|p| p.anchor)).is_none());
+    let code_look = |path: &TextPath, block: &marklore_core::codeblock::CodeBlock, _: Option<marklore_core::BlockId>| {
+        crate::rawdraw::codetoolbar::CodeLook::for_preview(
+            block,
+            code_open.is_some_and(|s| s.contains(path)),
+            !code_unwrapped.is_some_and(|s| s.contains(path)),
+            preview_px,
+            viewport_h,
+            1.0,
+        )
+    };
+    let folded_fn = |path: &TextPath, default_folded: bool| {
+        details_folds.and_then(|f| f.get(path)).copied().unwrap_or(default_folded)
+    };
+    let view = sections::EstimateView {
+        code_look: &code_look,
+        details_folded: &folded_fn,
+        hide_footnote_defs: !is_footnote_preview,
+    };
     sections::estimate_block_heights(
         &blocks,
         places,
+        rows,
         preview_px,
         line_height,
-        col_w,
+        |_, indent| (col_w - indent).max(crate::shell_style::layout::NOTE_MIN_COL_W),
         space::S4,
         |ix| if Some(ix) == last_visible { space::S4 } else { 0.0 },
         is_undrawn,
-        &|_, block| crate::rawdraw::codetoolbar::CodeLook::read_only(block, preview_px, 0.0, 1.0),
+        &view,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preview_height_hints(
+    doc: &Document,
+    places: &[Place],
+    footnotes: &FootnoteIndex,
+    folded: Option<(&crate::sectionfold::Sections, &HashSet<String>)>,
+    preview_px: f32,
+    line_height: f32,
+    col_w: f32,
+    is_footnote_preview: bool,
+) -> Vec<Pixels> {
+    preview_height_hints_with(
+        doc,
+        places,
+        footnotes,
+        folded,
+        None,
+        None,
+        None,
+        preview_px,
+        line_height,
+        col_w,
+        0.0,
+        is_footnote_preview,
+        0..doc.blocks.len(),
     )
 }
 
@@ -947,6 +1055,9 @@ fn build_bundle_from_doc(
         hints,
         preview_px,
         line_height,
+        col_w,
+        viewport_h: 0.0,
+        reading_style: crate::settings::with_current(|s| s.reading_style),
         anchor_cache: Arc::new(Mutex::new(HashMap::new())),
         loc_cache: Arc::new(Mutex::new(HashMap::new())),
         is_partial,

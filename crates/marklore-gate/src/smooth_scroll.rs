@@ -33,7 +33,7 @@
 //! stickiness window so trailing `Lines` deltas from touchpad inertia are
 //! kept on `Touchpad` and device switches preserve position and velocity.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,39 @@ const WHEEL_TRAIN_GAP_ALPHA: f64 = 0.2;
 const WHEEL_TRAIN_RATE_ALPHA: f64 = 0.4;
 const WHEEL_TRAIN_HEADROOM: f64 = 1.15;
 const TOUCHPAD_STICKY_MS: u64 = 80;
+/// Upper bound on one frame's elapsed time (ms) for frame-stepped scroll and drag motion.
+pub(crate) const MAX_FRAME_DT_MS: f64 = 64.0;
+
+thread_local! {
+    static LAST_TOUCHPAD_PIXELS: Cell<Option<Instant>> = const { Cell::new(None) };
+    static SCROLL_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn record_touchpad_pixels(now: Instant) {
+    LAST_TOUCHPAD_PIXELS.with(|slot| slot.set(Some(now)));
+}
+
+fn is_touchpad_sticky(now: Instant) -> bool {
+    LAST_TOUCHPAD_PIXELS.with(|slot| {
+        slot.get().is_some_and(|t| {
+            now.checked_duration_since(t)
+                .is_some_and(|d| d <= Duration::from_millis(TOUCHPAD_STICKY_MS))
+        })
+    })
+}
+
+pub(crate) fn scroll_epoch() -> u64 {
+    SCROLL_EPOCH.with(Cell::get)
+}
+
+pub(crate) fn note_scroll_effect() {
+    SCROLL_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_touchpad_memory_for_test() {
+    LAST_TOUCHPAD_PIXELS.with(|slot| slot.set(None));
+}
 
 /// Minimal shift along the vertical axis to bring `[target_top, target_bottom]`
 /// inside `[view_top + margin, view_bottom - margin]`, adapted from Ely's
@@ -359,8 +392,6 @@ struct State {
     notch_age: f64,
     /// Smoothed interval (ms) between consecutive wheel notches in the current train.
     notch_gap: f64,
-    /// When the last `Pixels` touchpad event arrived, for the stickiness window.
-    last_pixels: Option<Instant>,
     /// Wheel/touchpad event kinds received since the previous frame tick.
     pending_inputs: FrameInputs,
     /// When the last frame's callback ran.
@@ -394,7 +425,6 @@ impl State {
             wheel_rate: 0.0,
             notch_age: 0.0,
             notch_gap: 0.0,
-            last_pixels: None,
             pending_inputs: FrameInputs::default(),
             last: None,
             frames: Vec::new(),
@@ -428,7 +458,7 @@ impl State {
     fn classify_wheel(&mut self, raw: Motion, now: Instant) -> (Motion, InputTag) {
         match raw {
             Motion::Touchpad => {
-                self.last_pixels = Some(now);
+                record_touchpad_pixels(now);
                 (
                     Motion::Touchpad,
                     InputTag {
@@ -438,10 +468,7 @@ impl State {
                 )
             }
             Motion::Wheel => {
-                let sticky = self.last_pixels.is_some_and(|t| {
-                    now.saturating_duration_since(t) <= Duration::from_millis(TOUCHPAD_STICKY_MS)
-                });
-                if sticky {
+                if is_touchpad_sticky(now) {
                     (
                         Motion::Touchpad,
                         InputTag {
@@ -875,15 +902,17 @@ impl SmoothScroller {
     }
 
     /// Routes a `wheel_dy` event through touchpad stickiness and logs its input kind.
+    /// Returns whether the list actually moved or started gliding.
     pub fn scroll_wheel(
         self: &Rc<Self>,
         delta: f32,
         raw_motion: Motion,
         window: &mut Window,
         cx: &mut App,
-    ) {
-        let (motion, tag) = self.inner.borrow_mut().classify_wheel(raw_motion, Instant::now());
-        self.start_inner(delta, motion, false, false, Some(tag), window, cx);
+    ) -> bool {
+        let now = cx.background_executor().now();
+        let (motion, tag) = self.inner.borrow_mut().classify_wheel(raw_motion, now);
+        self.start_inner(delta, motion, false, false, Some(tag), window, cx)
     }
 
     /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
@@ -897,7 +926,7 @@ impl SmoothScroller {
     /// settle quickly before final heading alignment.
     pub fn scroll_for_outline(self: &Rc<Self>, delta: f32, fast: bool, window: &mut Window, cx: &mut App) {
         let motion = if fast { Motion::Drag } else { Motion::Wheel };
-        self.start_inner(delta, motion, false, true, None, window, cx);
+        let _ = self.start_inner(delta, motion, false, true, None, window, cx);
     }
 
     /// Smoothly reveals a far-off caret jump (`> 0`: down) and asks for a
@@ -965,7 +994,7 @@ impl SmoothScroller {
     }
 
     fn start(self: &Rc<Self>, delta: f32, motion: Motion, reveal: bool, window: &mut Window, cx: &mut App) {
-        self.start_inner(delta, motion, reveal, false, None, window, cx);
+        let _ = self.start_inner(delta, motion, reveal, false, None, window, cx);
     }
 
     fn start_inner(
@@ -977,7 +1006,7 @@ impl SmoothScroller {
         input: Option<InputTag>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> bool {
         {
             let mut s = self.inner.borrow_mut();
             s.epoch = s.epoch.wrapping_add(1);
@@ -985,11 +1014,11 @@ impl SmoothScroller {
                 s.stop();
                 drop(s);
                 self.list.pause_idle_measure(false);
-                return;
+                return false;
             }
         }
         if delta == 0.0 || !delta.is_finite() {
-            return;
+            return false;
         }
         let (est_offset, est_content, view) = estimated_metrics(&self.list);
         let max_scroll = f32::from((est_content - view).max(px(0.0)));
@@ -999,11 +1028,15 @@ impl SmoothScroller {
                 self.inner.borrow_mut().stop();
                 self.list.pause_idle_measure(false);
             }
-            return;
+            return false;
         }
         if is_instant(motion, cx) {
             self.cancel();
+            if clamped == 0.0 {
+                return false;
+            }
             apply_scroll_step(&self.list, clamped);
+            note_scroll_effect();
             let epoch = self.inner.borrow().epoch;
             self.defer_prefetch(clamped > 0.0, epoch, window, cx);
             if reveal
@@ -1018,7 +1051,7 @@ impl SmoothScroller {
                 }));
             }
             self.redraw(window, cx);
-            return;
+            return true;
         }
         let mut s = self.inner.borrow_mut();
         if outline || s.outline {
@@ -1032,7 +1065,7 @@ impl SmoothScroller {
         if !s.active {
             drop(s);
             self.list.pause_idle_measure(false);
-            return;
+            return false;
         }
         if let Some(tag) = input {
             s.note_input(tag);
@@ -1047,7 +1080,9 @@ impl SmoothScroller {
         } else {
             drop(s);
         }
+        note_scroll_effect();
         self.defer_prefetch(clamped > 0.0, epoch, window, cx);
+        true
     }
 
     /// A reveal can start in an action or continue after the list has painted.
@@ -1297,12 +1332,48 @@ pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
 }
 
-/// The body text size step for a wheel event with Ctrl held: 1 px a mouse-wheel
-/// notch. A touchpad (`Pixels`: a pinch, or two fingers moving while Ctrl is
-/// held) changes nothing, as Electron's page, whose pinch zoom is off.
-pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
-    let dy = f32::from(delta.pixel_delta(px(1.0)).y);
-    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 1 } else { -1 })
+/// What a wheel or touchpad event means for Ctrl+wheel zooming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtrlWheel {
+    /// Ctrl is not held: normal scrolling proceeds.
+    Pass,
+    /// Ctrl is held, but the delta is not a vertical wheel notch (e.g. touchpad
+    /// `Pixels`, horizontal wheel, or zero delta): swallow without zooming or
+    /// closing floating popups.
+    Swallow,
+    /// Ctrl is held with a vertical wheel notch: zoom by one step (`+1` or `-1`).
+    Zoom(i16),
+}
+
+/// Decides from a scroll event at `now` whether to pass it on, swallow it, or
+/// zoom by one step (`+1` / `-1`). Touchpad `Pixels` events refresh the shared
+/// stickiness window whether or not Ctrl is held, so trailing `Lines` events
+/// during touchpad coasting are swallowed instead of zooming.
+pub(crate) fn ctrl_wheel_action_at(ev: &gpui::ScrollEvent, now: Instant) -> CtrlWheel {
+    if ev.delta.precise() {
+        record_touchpad_pixels(now);
+    }
+    if !crate::keys::primary_or_ctrl(&ev.modifiers) {
+        return CtrlWheel::Pass;
+    }
+    if ev.delta.precise() || is_touchpad_sticky(now) {
+        return CtrlWheel::Swallow;
+    }
+    let dy = f32::from(ev.delta.pixel_delta(px(1.0)).y);
+    if dy != 0.0 {
+        CtrlWheel::Zoom(if dy > 0.0 { 1 } else { -1 })
+    } else {
+        CtrlWheel::Swallow
+    }
+}
+
+/// Decides from a scroll event whether to pass it on, swallow it, or zoom by
+/// one step (`+1` / `-1`). Mouse-wheel notches (`Lines`/`Pages` with non-zero
+/// vertical delta) zoom; touchpad input (`Pixels`), sticky trailing `Lines`,
+/// and horizontal/zero deltas with Ctrl held are swallowed without zooming or
+/// dismissing popups.
+pub(crate) fn ctrl_wheel_action(ev: &gpui::ScrollEvent) -> CtrlWheel {
+    ctrl_wheel_action_at(ev, Instant::now())
 }
 
 /// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
@@ -1317,15 +1388,16 @@ pub(crate) fn on_ctrl_wheel_zoom(
     on_step: impl Fn(i16, &mut Window, &mut App) + 'static,
 ) {
     window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-        if !is_capture(phase)
-            || !crate::keys::primary_or_ctrl(&ev.modifiers)
-            || !hit.should_handle_scroll(window)
-        {
+        if !is_capture(phase) || !hit.should_handle_scroll(window) {
             return;
         }
-        cx.stop_propagation();
-        if let Some(step) = ctrl_wheel_zoom(ev.delta) {
-            on_step(step, window, cx);
+        match ctrl_wheel_action_at(ev, cx.background_executor().now()) {
+            CtrlWheel::Pass => {}
+            CtrlWheel::Swallow => cx.stop_propagation(),
+            CtrlWheel::Zoom(step) => {
+                cx.stop_propagation();
+                on_step(step, window, cx);
+            }
         }
     });
 }
@@ -1364,7 +1436,7 @@ pub(crate) fn frame_step_refreshes(last: &mut Option<Instant>, now: Instant, per
 }
 
 pub(crate) fn frame_step_dt(last: &mut Option<Instant>, now: Instant, period_ms: f64) -> f64 {
-    (frame_step_refreshes(last, now, period_ms) * period_ms).min(64.0)
+    (frame_step_refreshes(last, now, period_ms) * period_ms).min(MAX_FRAME_DT_MS)
 }
 
 pub(crate) fn external_scroll_changed(scroll_top: f32, last_placed: f32) -> bool {
@@ -1416,9 +1488,6 @@ impl PanelScroller {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if crate::keys::primary_or_ctrl(&ev.modifiers) {
-            return false;
-        }
         let Some((delta, motion)) = wheel_dy(ev.delta, target.viewport_bounds().size) else {
             return false;
         };
@@ -1429,15 +1498,8 @@ impl PanelScroller {
         self.view_id = Some(view_id);
 
         match &self.target {
-            ScrollTarget::Scroller(list, smooth) => {
-                let (est_offset, est_content, view) = estimated_metrics(list);
-                let max_scroll = f32::from((est_content - view).max(px(0.0)));
-                let (_, _, clamped) = clamp_delta(f32::from(est_offset), max_scroll, delta);
-                if clamped == 0.0 && !smooth.is_animating() {
-                    return false;
-                }
-                smooth.scroll_wheel(delta, motion, window, cx);
-                true
+            ScrollTarget::Scroller(_list, smooth) => {
+                smooth.scroll_wheel(delta, motion, window, cx)
             }
             ScrollTarget::Handle(handle) => {
                 let cur = handle.offset();
@@ -1447,12 +1509,16 @@ impl PanelScroller {
                 if clamped == 0.0 && !self.state.active {
                     return false;
                 }
-                let (motion, _tag) = self.state.classify_wheel(motion, Instant::now());
+                let (motion, _tag) = self.state.classify_wheel(motion, cx.background_executor().now());
                 if is_instant(motion, cx) {
                     self.state.stop();
                     self.last_placed = None;
+                    if clamped == 0.0 {
+                        return false;
+                    }
                     let next = (scroll_top + clamped).clamp(0.0, max_y);
                     handle.set_offset(point(cur.x, px(-next)));
+                    note_scroll_effect();
                     cx.notify(view_id);
                     return true;
                 }
@@ -1463,11 +1529,16 @@ impl PanelScroller {
                 }
                 self.state
                     .by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
-                self.last_placed = self.state.active.then_some(scroll_top);
-                if self.state.active && !self.state.scheduled {
+                if !self.state.active {
+                    self.last_placed = None;
+                    return false;
+                }
+                self.last_placed = Some(scroll_top);
+                if !self.state.scheduled {
                     self.state.scheduled = true;
                     schedule_panel_tick(weak, window);
                 }
+                note_scroll_effect();
                 true
             }
             ScrollTarget::List(list) => {
@@ -1478,20 +1549,28 @@ impl PanelScroller {
                 if clamped == 0.0 && !self.state.active {
                     return false;
                 }
-                let (motion, _tag) = self.state.classify_wheel(motion, Instant::now());
+                let (motion, _tag) = self.state.classify_wheel(motion, cx.background_executor().now());
                 if is_instant(motion, cx) {
                     self.state.stop();
                     self.last_placed = None;
+                    if clamped == 0.0 {
+                        return false;
+                    }
                     apply_scroll_step(list, clamped);
+                    note_scroll_effect();
                     cx.notify(view_id);
                     return true;
                 }
                 self.state
                     .by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
-                if self.state.active && !self.state.scheduled {
+                if !self.state.active {
+                    return false;
+                }
+                if !self.state.scheduled {
                     self.state.scheduled = true;
                     schedule_panel_tick(weak, window);
                 }
+                note_scroll_effect();
                 true
             }
         }
@@ -1674,6 +1753,10 @@ impl RenderOnce for SmoothWheel {
                     if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                         return;
                     }
+                    if ctrl_wheel_action_at(ev, cx.background_executor().now()) != CtrlWheel::Pass {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let handled = weak
                         .update(cx, |s, cx| {
                             s.on_wheel(ev, view_id, target.clone(), weak.clone(), window, cx)
@@ -1772,19 +1855,47 @@ pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> Smoo
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
-        bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, way, wheel_dy,
+        CtrlWheel, FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
+        bring_into_view_shift, clear_touchpad_memory_for_test, ctrl_wheel_action,
+        ctrl_wheel_action_at, format_frame_record, way, wheel_dy,
     };
-    use gpui::{Pixels, ScrollDelta, point, px, size};
+    use gpui::{Modifiers, Pixels, ScrollDelta, ScrollEvent, point, px, size};
 
     #[test]
-    fn ctrl_wheel_zooms_on_notches_only() {
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(1));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-1));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(1.0, 0.0))), None);
-        // A touchpad with Ctrl held: pinch or a two-finger move.
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(3.0)))), None);
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(-40.0)))), None);
+    fn ctrl_wheel_rule_table() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/ctrl-wheel.tsv");
+        for line in table.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [case, ctrl, kind, dx, dy, want] = cols[..] else {
+                panic!("bad row: {line}");
+            };
+            let dx: f32 = dx.parse().unwrap();
+            let dy: f32 = dy.parse().unwrap();
+            let delta = match kind {
+                "lines" => ScrollDelta::Lines(point(dx, dy)),
+                "pages" => ScrollDelta::Pages(point(dx, dy)),
+                "pixels" => ScrollDelta::Pixels(point(px(dx), px(dy))),
+                other => panic!("{case}: unknown kind {other}"),
+            };
+            let want = match want {
+                "pass" => CtrlWheel::Pass,
+                "swallow" => CtrlWheel::Swallow,
+                "zoom:+1" => CtrlWheel::Zoom(1),
+                "zoom:-1" => CtrlWheel::Zoom(-1),
+                other => panic!("{case}: unknown action {other}"),
+            };
+            let ev = ScrollEvent {
+                delta,
+                modifiers: Modifiers {
+                    control: ctrl == "yes",
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            clear_touchpad_memory_for_test();
+            assert_eq!(ctrl_wheel_action(&ev), want, "{case}");
+        }
+        clear_touchpad_memory_for_test();
     }
 
     const FRAME: f64 = 1000.0 / 60.0;
@@ -1974,6 +2085,7 @@ mod tests {
     #[test]
     fn touchpad_stickiness_reclassifies_lines_within_window() {
         use std::time::{Duration, Instant};
+        clear_touchpad_memory_for_test();
         let t0 = Instant::now();
         let mut s = State::new();
 
@@ -2043,6 +2155,49 @@ mod tests {
                 }
             )
         );
+        clear_touchpad_memory_for_test();
+    }
+
+    #[test]
+    fn touchpad_coasting_shared_between_ctrl_wheel_and_plain_wheel() {
+        use std::time::{Duration, Instant};
+        clear_touchpad_memory_for_test();
+        let t0 = Instant::now();
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let plain_px = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            ..Default::default()
+        };
+        let ctrl_px = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            ..Default::default()
+        };
+        let ctrl_line = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: ctrl,
+            ..Default::default()
+        };
+
+        assert_eq!(ctrl_wheel_action_at(&plain_px, t0), CtrlWheel::Pass);
+        assert_eq!(ctrl_wheel_action_at(&ctrl_line, t0 + Duration::from_millis(40)), CtrlWheel::Swallow);
+        assert_eq!(ctrl_wheel_action_at(&ctrl_line, t0 + Duration::from_millis(80)), CtrlWheel::Swallow);
+        assert_eq!(ctrl_wheel_action_at(&ctrl_line, t0 + Duration::from_millis(81)), CtrlWheel::Zoom(1));
+
+        let t1 = t0 + Duration::from_millis(200);
+        let mut s = State::new();
+        assert_eq!(ctrl_wheel_action_at(&ctrl_px, t1), CtrlWheel::Swallow);
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t1 + Duration::from_millis(40)),
+            (
+                Motion::Touchpad,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: true,
+                }
+            )
+        );
+        clear_touchpad_memory_for_test();
     }
 
     #[test]
@@ -2298,7 +2453,18 @@ mod tests {
         assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
         let notch = ScrollDelta::Pages(point(0.0, -1.0));
         assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
-        assert_eq!(ctrl_wheel_zoom(notch), Some(-1));
+        clear_touchpad_memory_for_test();
+        assert_eq!(
+            ctrl_wheel_action(&ScrollEvent {
+                delta: notch,
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            CtrlWheel::Zoom(-1),
+        );
     }
 
     #[test]

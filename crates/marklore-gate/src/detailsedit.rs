@@ -35,6 +35,19 @@ pub(crate) fn caret_in_details(caret: &TextPath, fold_path: &TextPath) -> bool {
         && caret.steps.starts_with(&fold_path.steps)
 }
 
+fn note_raw_texts_for(
+    table_hits: &crate::rawdraw::TableHits,
+    doc_rev: u64,
+    ref_defs: &std::sync::Arc<marklore_core::refdefs::RefDefs>,
+    raw_path: &TextPath,
+    kind: marklore_core::RawKind,
+    source: &str,
+) -> Rc<marklore_core::rawview::RawTexts> {
+    crate::rawdraw::note_raw_texts(table_hits, raw_path, doc_rev, source, || {
+        marklore_core::Document::read_raw_texts_with_refs(ref_defs, kind, source)
+    })
+}
+
 impl Editor {
     /// A click on a fold's marker (or summary text in Read mode): folded or
     /// unfolded (`details.js` `handleClickOn`). Collapsing while the caret,
@@ -50,10 +63,9 @@ impl Editor {
         if next_folded {
             self.clear_folded_image(cx);
         }
-        let raw_open = self.raw_block_open();
+        let raw_open = next_folded.then(|| self.raw_block_open()).flatten();
         if next_folded
-            && fold_hides_focus(
-                &self.doc,
+            && fold_hides_focus_with(
                 [
                     Some(&self.caret.path),
                     self.anchor.as_ref().map(|a| &a.path),
@@ -64,6 +76,7 @@ impl Editor {
                     self.cells.sel.as_ref().map(|s| &s.table),
                     self.block_gap.as_ref().map(|(p, _)| p),
                 ],
+                |p| self.is_folded_away_cached(p),
             )
         {
             let mut summary_path = fold_path.clone();
@@ -80,7 +93,6 @@ impl Editor {
         }
         let actual_folded = self.doc.fold(fold_path).is_some_and(|f| f.folded);
         let owner = cx.entity_id();
-        self.modes.folds.set_owner_id(owner);
         if actual_folded != was_folded {
             let viewport_h = self
                 .viewport_h
@@ -102,7 +114,7 @@ impl Editor {
             );
         }
         // The fold motion anchors the summary row (fold_set_anchor), so no reading pin here.
-        self.list.remeasure_items(fold_path.block..fold_path.block + 1);
+        self.reestimate_rows(Some(fold_path.block..fold_path.block + 1), false);
         cx.notify();
     }
 
@@ -110,7 +122,8 @@ impl Editor {
     /// plugin does on each transaction: keys, clicks, find, undo).
     pub(crate) fn reveal_caret_fold(&mut self) {
         let p = self.caret.path.clone();
-        if in_fold(&p) && self.doc.reveal_folds(&p) {
+        if in_fold(&p) && self.reveal_folds_cached(&p) {
+            self.undo.sync_block(&self.doc, p.block, self.doc_rev());
             if let Some(owner) = self.modes.folds.owner_id() {
                 for (i, s) in p.steps.iter().enumerate() {
                     if matches!(s, Step::Details(_)) {
@@ -194,14 +207,12 @@ impl Editor {
     /// folded body (the browser's caret passes over what is not shown).
     pub(crate) fn shown_places_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.places_in(block);
-        if let Some(open) = self.raw_block_open()
-            && open.block == block
-            && !v.contains(&open)
-        {
-            v.push(open);
+        let top = TextPath::top(block);
+        if self.is_raw_block_open(&top) && !v.contains(&top) {
+            v.push(top);
         }
         if v.iter().any(in_fold) {
-            v.retain(|p| !self.doc.is_folded_away(p));
+            v.retain(|p| !self.is_folded_away_cached(p));
         }
         v
     }
@@ -209,31 +220,40 @@ impl Editor {
     /// The text blocks of top-level block `block` that are shown.
     pub(crate) fn shown_text_paths_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.text_paths_in(block);
-        if let Some(open) = self.raw_block_open()
-            && open.block == block
-            && !v.contains(&open)
-        {
-            v.push(open);
+        let top = TextPath::top(block);
+        if self.is_raw_block_open(&top) && !v.contains(&top) {
+            v.push(top);
         }
         if v.iter().any(in_fold) {
-            v.retain(|p| !self.doc.is_folded_away(p));
+            v.retain(|p| !self.is_folded_away_cached(p));
         }
         v
     }
 
     pub(crate) fn raw_block_open(&self) -> Option<TextPath> {
-        self.doc.open_raw_block()
+        if !self.doc.has_open_raw_block_id() {
+            return None;
+        }
+        if self.is_raw_block_open(&self.caret.path) {
+            return Some(self.caret.path.clone());
+        }
+        self.doc.open_raw_block_with(|rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn is_raw_block_open(&self, path: &TextPath) -> bool {
-        self.doc.is_raw_block_open(path)
+        self.doc.is_raw_block_open_with(path, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn set_raw_block_open(&mut self, path: Option<TextPath>) {
         if let Some(old) = self.raw_block_open() && old.block < self.list.item_count() {
             self.list.remeasure_items(old.block..old.block + 1);
         }
-        self.doc.set_open_raw_block(path);
+        let doc_rev = self.doc_rev();
+        let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
+        let table_hits = &self.table_hits;
+        self.doc.set_open_raw_block_with(path, |rp, kind, source| {
+            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+        });
     }
 
     pub(crate) fn clear_raw_block_open(&mut self) {
@@ -241,14 +261,14 @@ impl Editor {
     }
 
     pub(crate) fn open_raw_block(&mut self, path: TextPath, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable || !self.doc.is_local_raw_block(&path) {
+        if !self.editable || !self.is_local_raw_block_cached(&path) {
             return;
         }
         if !self.is_raw_block_open(&path) {
             self.close_raw_block_quiet();
         }
         self.set_raw_block_open(Some(path.clone()));
-        let at = self.doc.flat(&path).map_or(0, |f| f.text.len());
+        let at = self.flat_cached(&path).map_or(0, |f| f.text.len());
         self.stored_marks = None;
         self.anchor = None;
         self.caret = Caret { path: path.clone(), at };
@@ -422,11 +442,7 @@ impl Editor {
         kind: marklore_core::RawKind,
         source: &str,
     ) -> Rc<marklore_core::rawview::RawTexts> {
-        crate::rawdraw::note_raw_texts(&self.table_hits, raw_path, self.doc_rev(), || {
-            marklore_core::read::with_ref_defs_arc(self.doc.ref_defs_arc(), || {
-                marklore_core::rawview::raw_texts_cached(kind, source)
-            })
-        })
+        note_raw_texts_for(&self.table_hits, self.doc_rev(), self.doc.ref_defs_arc(), raw_path, kind, source)
     }
 
     /// Cached reading of the raw block at `raw_path` (excluding front matter,
@@ -447,6 +463,26 @@ impl Editor {
         self.doc.raw_html_slot_info_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
+    pub(crate) fn raw_html_has_text_slots_cached(&self, raw_path: &TextPath) -> bool {
+        self.doc.raw_html_has_text_slots_with(raw_path, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn is_html_image_line_cached(&self, p: &TextPath) -> bool {
+        self.doc.is_html_image_line_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn is_raw_html_atom_cached(&self, p: &TextPath) -> bool {
+        self.doc.is_raw_html_atom_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn is_raw_html_block_cached(&self, p: &TextPath) -> bool {
+        self.doc.is_raw_html_block_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn is_local_raw_block_cached(&self, p: &TextPath) -> bool {
+        self.doc.is_local_raw_block_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
     pub(crate) fn cell_path_cached(&self, p: &TextPath) -> Option<TextPath> {
         self.doc.cell_path_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
@@ -457,6 +493,23 @@ impl Editor {
 
     pub(crate) fn is_folded_away_cached(&self, p: &TextPath) -> bool {
         self.doc.is_folded_away_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn reveal_folds_cached(&mut self, p: &TextPath) -> bool {
+        let doc_rev = self.doc_rev();
+        let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
+        let table_hits = &self.table_hits;
+        self.doc.reveal_folds_with(p, |rp, kind, source| {
+            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+        })
+    }
+
+    pub(crate) fn flat_cached(&self, p: &TextPath) -> Option<Flat> {
+        self.doc.flat_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn sanitize_caret_cached(&self, caret: Caret) -> Caret {
+        crate::editor::sanitize_caret_with(&self.doc, caret, |p| self.flat_cached(p))
     }
 
     pub(crate) fn raw_editor(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawEditor> {
@@ -495,12 +548,12 @@ impl Editor {
 
     pub(crate) fn toggle_html_details(&mut self, raw_path: &TextPath, detail_index: usize, default_open: bool, cx: &mut Context<Self>) {
         let now_open = self.doc.toggle_html_details(raw_path, detail_index, default_open);
+        self.undo.sync_block(&self.doc, raw_path.block, self.doc_rev());
         self.modes.folds.changed();
         self.forget_paint();
         if !now_open && (self.is_folded_away_cached(&self.caret.path) || self.anchor.as_ref().is_some_and(|a| self.is_folded_away_cached(&a.path))) {
             let summary = self
-                .doc
-                .raw_html_slots(raw_path)
+                .raw_html_slots_cached(raw_path)
                 .and_then(|texts| texts.slots.iter().position(|s| s.details_summary.is_some_and(|(ix, _)| ix == detail_index)))
                 .map(|slot| marklore_core::doc::Document::raw_html_path(raw_path, slot))
                 .unwrap_or_else(|| raw_path.clone());
@@ -518,10 +571,10 @@ impl Editor {
         path: &TextPath,
         el: AnyElement,
     ) -> AnyElement {
-        if !self.doc.is_raw_html_block(path) {
+        if !self.is_raw_html_block_cached(path) {
             return el;
         }
-        let has_slots = self.doc.raw_html_has_text_slots(path);
+        let has_slots = self.raw_html_has_text_slots_cached(path);
         let (ed, click_path, paint_rev) = (this.clone(), path.clone(), self.doc_rev());
         div()
             .w_full()
@@ -557,7 +610,7 @@ pub(crate) fn marker_point(ed: &Editor, needle: &str) -> Result<Point<Pixels>, S
         .into_iter()
         .find(|p| {
             matches!(p.steps.last(), Some(Step::Details(0)))
-                && ed.doc.flat(p).is_some_and(|f| f.text.contains(needle))
+                && ed.flat_cached(p).is_some_and(|f| f.text.contains(needle))
         })
         .filter(|p| ed.painted.contains_key(p))
         .map(|p| TextPath { block: p.block, steps: p.steps[..p.steps.len() - 1].to_vec(), cell: None })
@@ -566,8 +619,7 @@ pub(crate) fn marker_point(ed: &Editor, needle: &str) -> Result<Point<Pixels>, S
                 .painted
                 .keys()
                 .filter(|p| {
-                    ed.doc
-                        .raw_html_slot_info(p)
+                    ed.raw_html_slot_info_cached(p)
                         .is_some_and(|(_, _, info)| info.details_summary.is_some() && info.flat.text.contains(needle))
                 })
                 .cloned()
@@ -647,11 +699,19 @@ pub(crate) fn details_fold_of_summary(doc: &marklore_core::Document, path: &Text
     fold_path_of_summary(path).filter(|fold| doc.fold(fold).is_some())
 }
 
+fn fold_hides_focus_with<'a>(
+    paths: impl IntoIterator<Item = Option<&'a TextPath>>,
+    mut is_folded_away: impl FnMut(&TextPath) -> bool,
+) -> bool {
+    paths.into_iter().flatten().any(|p| is_folded_away(p))
+}
+
+#[cfg(test)]
 fn fold_hides_focus<'a>(
     doc: &marklore_core::Document,
     paths: impl IntoIterator<Item = Option<&'a TextPath>>,
 ) -> bool {
-    paths.into_iter().flatten().any(|p| doc.is_folded_away(p))
+    fold_hides_focus_with(paths, |p| doc.is_folded_away(p))
 }
 
 /// Whether pressing Tab / Shift+Tab from the editor should move focus into the

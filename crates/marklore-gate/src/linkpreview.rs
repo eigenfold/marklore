@@ -55,7 +55,7 @@ mod folds;
 
 use self::prep::{
     DiskPrepResult, PREVIEW_HINT_COL_W, PreparedPreview, PreviewBundle, initial_target_offset,
-    prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
+    prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints_with, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
 pub(crate) use self::list_peek::{ContentsRow, ContentsSurface, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
@@ -161,6 +161,10 @@ pub struct PreviewLoaded {
     pub sections: Arc<crate::sectionfold::Sections>,
     pub folded_sections: HashSet<String>,
     pub details_folds: HashMap<TextPath, bool>,
+    pub code_open: HashSet<TextPath>,
+    pub code_unwrapped: HashSet<TextPath>,
+    pub(super) estimated_inner_w: Cell<f32>,
+    pub(super) estimated_viewport_h: Cell<f32>,
     pub prop_unfolded: bool,
     pub prop_more_open: bool,
     pub target_block: Option<usize>,
@@ -964,28 +968,23 @@ impl NotePeek {
         let preview_changed = self.preview_size != preview_size;
         self.style = style;
         self.preview_size = preview_size;
-        if (preview_changed || non_size_changed)
-            && let Some(loaded) = &mut self.loaded
-        {
-            let sz = preview_size as f32;
-            let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
-            loaded.places = Arc::new(sections::places(&blocks, sz));
-            let hints = preview_height_hints(
-                &loaded.doc,
-                &loaded.places,
-                &loaded.footnotes,
-                Some((&loaded.sections, &loaded.folded_sections)),
-                sz,
-                self.style.line_height,
-                PREVIEW_HINT_COL_W,
-                loaded.is_footnote_preview,
-            );
-            if preview_changed {
-                loaded.user_scrolled.set(true);
-                loaded.align_pending.set(false);
+        let reestimate = (preview_changed || non_size_changed) && {
+            if let Some(loaded) = &mut self.loaded {
+                let sz = preview_size as f32;
+                let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
+                loaded.places = Arc::new(sections::places(&blocks, sz));
+                if preview_changed {
+                    loaded.user_scrolled.set(true);
+                    loaded.align_pending.set(false);
+                }
+                true
+            } else {
+                false
             }
-            crate::scrollbar::forget_heights(&loaded.list);
-            crate::scrollbar::set_item_height_hints(&loaded.list, hints);
+        };
+        if reestimate {
+            let (inner_w, viewport_h) = self.preview_card_metrics();
+            self.reestimate_loaded_for(inner_w, viewport_h);
         }
         cx.notify();
     }
@@ -1050,13 +1049,8 @@ impl NotePeek {
     }
 
     pub(crate) fn remeasure_block(&mut self, block_ix: usize, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded {
-            let count = loaded.list.item_count();
-            if block_ix < count {
-                loaded.list.remeasure_items(block_ix..block_ix + 1);
-            }
-            self.realign_if_needed();
-        }
+        self.reestimate_loaded_row(block_ix);
+        self.realign_if_needed();
         cx.notify();
     }
 
@@ -1147,6 +1141,7 @@ impl NotePeek {
                     pk.modal_dialog = None;
                     pk.dialog_focus.sync(false, &pk.card_focus, window, cx);
                     pk.apply_image_grant(&source, &displayed_path, choice, cx);
+                    cx.notify();
                     window.refresh();
                 });
             },
@@ -1520,15 +1515,21 @@ impl NotePeek {
             let places = Arc::new(sections::places(&blocks, preview_px));
             let footnotes = Arc::new(fn_idx.clone());
             let sections = Arc::new(crate::sectionfold::Sections::default());
-            let hints = preview_height_hints(
+            let (inner_w, viewport_h) = self.preview_card_metrics();
+            let hints = preview_height_hints_with(
                 &doc,
                 &places,
                 &footnotes,
                 None,
+                None,
+                None,
+                None,
                 preview_px,
                 self.style.line_height,
-                PREVIEW_HINT_COL_W,
+                inner_w,
+                viewport_h,
                 true,
+                0..doc.blocks.len(),
             );
             let list = crate::scrollbar::with_item_height_hints(
                 ListState::new(doc.blocks.len(), ListAlignment::Top, px(80.0)),
@@ -1558,6 +1559,10 @@ impl NotePeek {
                 sections,
                 folded_sections: HashSet::new(),
                 details_folds: HashMap::new(),
+                code_open: HashSet::new(),
+                code_unwrapped: HashSet::new(),
+                estimated_inner_w: Cell::new(inner_w),
+                estimated_viewport_h: Cell::new(viewport_h),
                 prop_unfolded: false,
                 prop_more_open: false,
                 target_block: None,
@@ -1802,7 +1807,15 @@ impl NotePeek {
         if !prepared.bundle.is_partial {
             self.store_cache_bundle(prepared.bundle.clone());
         }
-        let prepared = prepared.at_size(self.preview_size as f32, self.style.line_height);
+        let (inner_w, viewport_h) = self.preview_card_metrics();
+        let prepared = prepared.for_window(
+            self.preview_size as f32,
+            self.style.line_height,
+            inner_w,
+            viewport_h,
+            None,
+            None,
+        );
         let path_for_upgrade = prepared.path.clone();
         let list = crate::scrollbar::with_item_height_hints(
             ListState::new(prepared.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
@@ -1836,6 +1849,10 @@ impl NotePeek {
             sections: prepared.bundle.sections,
             folded_sections: HashSet::new(),
             details_folds: prepared.details_folds,
+            code_open: HashSet::new(),
+            code_unwrapped: HashSet::new(),
+            estimated_inner_w: Cell::new(inner_w),
+            estimated_viewport_h: Cell::new(viewport_h),
             prop_unfolded: false,
             prop_more_open: false,
             target_block: prepared.target_block,
@@ -1919,111 +1936,6 @@ impl NotePeek {
         }));
     }
 
-    fn apply_upgrade(
-        &mut self,
-        full: PreparedPreview,
-        gen_id: u64,
-        cx: &mut Context<Self>,
-    ) {
-        if self.generation == gen_id {
-            self.upgrade_task = None;
-        }
-        self.store_cache_bundle(full.bundle.clone());
-        if self.generation != gen_id || !self.visible {
-            return;
-        }
-        let Some(old) = self.loaded.take() else {
-            return;
-        };
-        let full = full.at_size(self.preview_size as f32, self.style.line_height);
-        let mut details_folds = full.details_folds;
-        for (p, v) in old.details_folds {
-            if p.block == old.target_block.unwrap_or(usize::MAX) {
-                continue;
-            }
-            details_folds.insert(p, v);
-        }
-        let mut folded_sections = old.folded_sections;
-        if let Some(ix) = full.target_block {
-            for s in full.bundle.sections.chain(ix) {
-                if let Some(sec) = full.bundle.sections.list.get(s) {
-                    folded_sections.remove(&sec.key);
-                }
-            }
-        }
-        let hints = if folded_sections.is_empty() {
-            full.hints
-        } else {
-            preview_height_hints(
-                &full.bundle.doc,
-                &full.bundle.places,
-                &full.bundle.footnotes,
-                Some((&full.bundle.sections, &folded_sections)),
-                self.preview_size as f32,
-                self.style.line_height,
-                PREVIEW_HINT_COL_W,
-                false,
-            )
-        };
-        let list = crate::scrollbar::with_item_height_hints(
-            ListState::new(full.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
-            hints,
-        );
-        if old.user_scrolled.get() {
-            let old_top = old.list.logical_scroll_top();
-            let shift = match (full.target_block, old.target_block) {
-                (Some(new_ix), Some(old_ix)) => new_ix as isize - old_ix as isize,
-                _ => 0,
-            };
-            let new_ix = (old_top.item_ix as isize + shift)
-                .max(0)
-                .min(full.bundle.doc.blocks.len().saturating_sub(1) as isize)
-                as usize;
-            list.scroll_to(ListOffset {
-                item_ix: new_ix,
-                offset_in_item: old_top.offset_in_item,
-            });
-        } else if let Some(offset) = full.initial_offset {
-            list.scroll_to(offset);
-        }
-        self.status = full.status;
-        let prev_user_scrolled = old.user_scrolled.get();
-        let loaded = PreviewLoaded {
-            bundle_key: full.bundle.key,
-            note_path: full.path,
-            doc: full.bundle.doc,
-            places: full.bundle.places,
-            footnotes: full.bundle.footnotes,
-            sections: full.bundle.sections,
-            folded_sections,
-            details_folds,
-            prop_unfolded: old.prop_unfolded,
-            prop_more_open: old.prop_more_open,
-            target_block: full.target_block,
-            target_path: full.target_path,
-            hit_highlight: full.hit_highlight,
-            hit: full.hit,
-            hits: full.hits,
-            marked: RefCell::default(),
-            target_bounds: Rc::new(Cell::new(None)),
-            align_pending: Rc::new(Cell::new(!prev_user_scrolled && old.target_path.is_some())),
-            last_visible: None,
-            list,
-            user_scrolled: Cell::new(prev_user_scrolled),
-            is_footnote_preview: old.is_footnote_preview,
-            footnote_preview_num: old.footnote_preview_num,
-            selection: old.selection,
-            drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
-            painted_flats: Rc::default(),
-            pending_link_click: Rc::new(RefCell::new(None)),
-        };
-        if loaded.target_path.is_some() && !prev_user_scrolled {
-            loaded.align_pending.set(true);
-        }
-        self.show_loaded(loaded, cx);
-        cx.notify();
-    }
-
     fn show_loaded(&mut self, mut loaded: PreviewLoaded, cx: &mut Context<Self>) {
         loaded.refresh_last_visible();
         loaded.go_to_footnote();
@@ -2084,7 +1996,7 @@ impl NotePeek {
         self.source_deleted = false;
         self.history.clear();
         self.grant_dialog_open = false;
-        self.modal_dialog = None;
+        let had_modal = self.modal_dialog.take().is_some();
         self.generation = self.generation.wrapping_add(1);
         let was_visible = self.visible;
         self.shown_seq = self.shown_seq.wrapping_add(u64::from(was_visible));
@@ -2111,6 +2023,8 @@ impl NotePeek {
             crate::motion::clear_preview_hover_overlay(cx.entity_id());
             crate::diagram_view::finish_peek_paint_frame(cx.entity_id(), None, cx);
             self.sync_preview_images(cx);
+            cx.notify();
+        } else if had_modal {
             cx.notify();
         }
         if let Some(w) = window
@@ -2167,6 +2081,8 @@ impl NotePeek {
         if next == cur {
             return;
         }
+        self.close_ctx_menu(cx);
+        crate::smooth_scroll::note_scroll_effect();
         if let Err(e) = crate::settings::save_preview_size(&self.host.settings_path, next) {
             (self.host.on_toast)(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }

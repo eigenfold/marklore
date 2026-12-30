@@ -819,7 +819,7 @@ mod suite {
         let mut info_sib = FolderInfo::new(child_dir.clone());
         seed_visible_status_checks_sync(Some(&base), &scan_sib, &mut info_sib);
         assert_eq!(
-            info_sib.statuses.get(&status_check_key(&child_dir, "../Other/SUMMARY.md")).copied(),
+            info_sib.present(&status_check_key(&child_dir, "../Other/SUMMARY.md")),
             Some(false),
             "must check exact Other/SUMMARY.md, not Other/_目录.md"
         );
@@ -828,7 +828,7 @@ mod suite {
         let mut info_sib2 = FolderInfo::new(child_dir.clone());
         seed_visible_status_checks_sync(Some(&base), &scan_sib, &mut info_sib2);
         assert_eq!(
-            info_sib2.statuses.get(&status_check_key(&child_dir, "../Other/SUMMARY.md")).copied(),
+            info_sib2.present(&status_check_key(&child_dir, "../Other/SUMMARY.md")),
             Some(true),
             "explicit sibling folder index link must resolve and report present"
         );
@@ -948,7 +948,7 @@ mod suite {
         let mut info = FolderInfo::new(dir.clone());
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
         assert_eq!(
-            info.statuses.get(&status_check_key(&dir, "Sub/SUMMARY.md")).copied(),
+            info.present(&status_check_key(&dir, "Sub/SUMMARY.md")),
             Some(true)
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1271,7 +1271,7 @@ mod suite {
         let mut info_a = FolderInfo::new(root_a.clone());
         seed_visible_status_checks_sync(Some(&root_a), &scan_a, &mut info_a);
         let key = status_check_key(&root_a, "../中文/Other.md");
-        assert_eq!(info_a.statuses.get(&key).copied(), Some(false));
+        assert_eq!(info_a.present(&key), Some(false));
 
         // Chinese library open + subfolder prep succeeds.
         let scan_cjk =
@@ -2312,14 +2312,14 @@ mod suite {
         let scan = index_list::scan_index(index);
         let mut info = FolderInfo::new(dir.clone());
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
-        let name = |target: &str| info.linked_folders.get(&status_check_key(&dir, target)).map(|f| f.name.clone());
+        let name = |target: &str| info.linked(&status_check_key(&dir, target)).map(|f| f.name.clone());
         assert_eq!(name("a/b/_目录.md").as_deref(), Some("Own Heading"));
         assert_eq!(name("a/c/").as_deref(), Some("c"));
         assert_eq!(name("a/gone/_目录.md"), None);
         assert_eq!(name("a/n.md"), None);
-        let pages = |target: &str| info.linked_folders[&status_check_key(&dir, target)].page_count;
+        let pages = |target: &str| info.linked(&status_check_key(&dir, target)).unwrap().page_count;
         assert_eq!((pages("a/b/_目录.md"), pages("a/c/")), (Some(1), None));
-        assert_eq!(info.statuses.get(&status_check_key(&dir, "a/gone/_目录.md")).copied(), Some(false));
+        assert_eq!(info.present(&status_check_key(&dir, "a/gone/_目录.md")), Some(false));
 
         // The same name from the background check, and the outline takes it.
         let b_index = dir.join("a").join("b").join("_目录.md");
@@ -2360,7 +2360,7 @@ mod suite {
 
         // Re-invalidating the view forgets the names; they reload with the checks.
         ix.invalidate_folder();
-        assert!(ix.folder.as_ref().unwrap().linked_folders.is_empty());
+        assert!(ix.folder.as_ref().unwrap().statuses.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2460,8 +2460,8 @@ mod suite {
         info.status = LoadStatus::Ready;
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
         let key = status_check_key(&dir, "Sub/d.md");
-        assert_eq!(info.statuses.get(&key).copied(), Some(true));
-        assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+        assert_eq!(info.present(&key), Some(true));
+        assert_eq!(info.resolved(&key), Some(&disk_note));
 
         let mut ix = IndexViewState::new();
         ix.folder = Some(info);
@@ -2498,26 +2498,46 @@ mod suite {
         }
         fs::write(dir.join("_目录.md"), &index).unwrap();
 
-        let _ = take_sync_dir_reads();
         let _ = treeops::take_folder_reads();
+        let _ = treeops::take_folder_paths();
+        let snap = prepare_index_snapshot_bg(PreparedIndexInput {
+            library_root: Some(dir.clone()),
+            watch_roots: vec![dir.clone()],
+            folder_path: dir.clone(),
+            is_generated: false,
+            scan_root: index_list::scan_index(&index),
+            folded: HashSet::new(),
+            cached_root: None,
+            cached_subfolders: HashMap::new(),
+            open_note_prefixes: HashMap::new(),
+            open_index_texts: HashMap::new(),
+        });
+        assert_eq!(snap.info.children.len(), 42);
+        assert_eq!(snap.info.statuses.len(), 40);
+        assert_eq!(treeops::take_folder_reads(), 2);
+        assert_eq!(treeops::take_folder_paths(), [dir.clone(), sub.clone()]);
+        // Also exercise the listing that selects and reads its own index.
         let listed = list_folder_sync(Some(&dir), &dir, true, None, None, None).unwrap();
-        assert_eq!(listed.items.len(), 42); // 40 notes + _目录.md + Sub
-        assert_eq!(take_sync_dir_reads(), 1);
-        assert!(treeops::take_folder_reads() <= 1);
+        assert_eq!(listed.items.len(), 42);
+        let scan = listed.index_scan.unwrap();
+        assert_eq!(scan.entries.len(), 80);
+        assert_eq!(treeops::take_folder_reads(), 2);
+        assert_eq!(treeops::take_folder_paths(), [dir.clone(), sub.clone()]);
 
-        let scan = index_list::scan_index(&index);
         let mut info = FolderInfo::new(dir.clone());
         info.status = LoadStatus::Ready;
-        let _ = treeops::take_folder_reads();
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
-        // Batch checks across 40 entries in `Sub/` read `dir` and `Sub` at most once each.
-        assert!(treeops::take_folder_reads() <= 2);
+        assert_eq!(info.statuses.len(), 40);
+        assert_eq!(treeops::take_folder_reads(), 2);
+        assert_eq!(treeops::take_folder_paths(), [dir.clone(), sub.clone()]);
 
         // `TargetProbe::Ambiguous` never marks an entry as missing.
         let mut amb_info = FolderInfo::new(dir.clone());
         amb_info.status = LoadStatus::Ready;
         let amb_key = status_check_key(&dir, "Sub/d.md");
-        amb_info.statuses.insert(amb_key.clone(), false);
+        amb_info.statuses.insert(amb_key.clone(), StatusCheckOutcome {
+            key: amb_key.clone(), probe: TargetProbe::Missing, via_link: false, linked: None,
+        });
         let (changed, _) = apply_status_check_outcomes(
             &mut amb_info,
             vec![StatusCheckOutcome {
@@ -2529,8 +2549,9 @@ mod suite {
             Some(crate::watch::next_obs_gen()),
         );
         assert!(changed);
-        assert_eq!(amb_info.statuses.get(&amb_key), None);
-        assert_eq!(amb_info.resolved_targets.get(&amb_key), None);
+        assert_eq!(amb_info.present(&amb_key), None);
+        assert_eq!(amb_info.statuses[&amb_key].probe, TargetProbe::Ambiguous);
+        assert_eq!(amb_info.resolved(&amb_key), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2561,7 +2582,7 @@ mod suite {
                 page_count: None,
             },
         ]);
-        let mut resolved = resolve_subfolder(&sub_info, None).unwrap();
+        let mut resolved = resolve_subfolder(&sub_info).unwrap();
         let listed = HashSet::from([marklore_core::library::exact_path_key(&a_upper)]);
         let left = resolved.leave_out(sub_dir, Some(&sub_info), None, &listed);
         assert_eq!(left, 1);
@@ -3900,14 +3921,14 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
             assert!(e.ctx_menu.is_some());
-            assert_eq!(e.file_text(), text);
+            assert_eq!(e.note_text(), text);
         });
         vcx.simulate_mouse_up(beta_drop, MouseButton::Right, Modifiers::default());
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| {
-                assert_eq!(e.file_text(), text);
+                assert_eq!(e.note_text(), text);
                 e.close_ctx_menu(false, w, cx);
             });
         });
@@ -3924,12 +3945,12 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
             assert!(e.ctx_menu.is_none());
-            assert_eq!(e.file_text(), text);
+            assert_eq!(e.note_text(), text);
         });
         vcx.simulate_mouse_up(beta_drop, MouseButton::Middle, Modifiers::default());
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
-        vcx.update(|_, cx| assert_eq!(ed.read(cx).file_text(), text));
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).note_text(), text));
 
         // 3. Control: an uninterrupted left drag drops Alpha after Beta.
         vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
@@ -3937,7 +3958,7 @@ mod suite {
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|_, cx| {
-            assert_ne!(ed.read(cx).file_text(), text);
+            assert_ne!(ed.read(cx).note_text(), text);
         });
     }
 

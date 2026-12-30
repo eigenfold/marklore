@@ -1800,10 +1800,19 @@ pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option
             pos = line_start + before.len();
         }
     }
-    let mut col = 0usize;
-    for ch in text[line_start..pos].chars() {
-        col += if ch == '\t' { 4 - (col % 4) } else { 1 };
-    }
+    list_item_prefix(&text[line_start..], pos - line_start).content
+}
+
+pub(crate) struct ItemPrefix {
+    pub marker: Range<usize>,
+    pub gap_end: usize,
+    pub indent: usize,
+    pub content: usize,
+}
+
+/// The marker bytes and both columns, relative to the start of this line.
+pub(crate) fn list_item_prefix(text: &str, pos: usize) -> ItemPrefix {
+    let mut col = crate::codeblock::column_after(0, &text[..pos]);
     let bytes = text.as_bytes();
     let mut i = pos;
     while i < bytes.len() {
@@ -1819,6 +1828,8 @@ pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option
             _ => break,
         }
     }
+    let start = i;
+    let indent = col;
     if i < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') {
         col += 1;
         i += 1;
@@ -1832,9 +1843,10 @@ pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option
             col += marker_len;
             i = d + 1;
         } else {
-            return col;
+            return ItemPrefix { marker: start..start, gap_end: start, indent, content: col };
         }
     }
+    let marker = start..i;
     let after_marker = col;
     let mut ws_cols = 0usize;
     while i < bytes.len() {
@@ -1853,11 +1865,14 @@ pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option
             _ => break,
         }
     }
-    if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r') || ws_cols >= 5 {
-        after_marker + 1
+    // Empty items and indented code consume one column of padding.
+    // The rest of that whitespace belongs to the body.
+    let (content, gap_end) = if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r') || ws_cols >= 5 {
+        (after_marker + 1, marker.end + usize::from(i > marker.end))
     } else {
-        after_marker + ws_cols.max(1)
-    }
+        (after_marker + ws_cols.max(1), i)
+    };
+    ItemPrefix { marker, gap_end, indent, content }
 }
 
 /// Appends `line` to `out` with up to `max_cols` leading indentation columns

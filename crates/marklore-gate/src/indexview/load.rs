@@ -168,16 +168,6 @@ pub(super) fn scan_has_open_subfolders(
     false
 }
 
-#[cfg(test)]
-thread_local! {
-    static SYNC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn take_sync_dir_reads() -> usize {
-    SYNC_DIR_READS.with(|c| c.replace(0))
-}
-
 pub(super) fn visible_own_excerpt_targets_cold_in(
     folders: &mut treeops::Listings,
     scan: &IndexScan,
@@ -230,7 +220,7 @@ pub(super) fn read_note_meta(path: &Path, need_excerpt: bool) -> (Option<String>
 pub(super) struct FolderListResult {
     pub(super) items: Vec<FolderChild>,
     pub(super) index_path: Option<PathBuf>,
-    pub(super) index_text: Option<String>,
+    pub(super) index_scan: Option<std::sync::Arc<IndexScan>>,
     pub(super) all_meta_loaded: bool,
     pub(super) has_case_temps: bool,
 }
@@ -319,13 +309,9 @@ pub(super) fn list_folder_sync_in(
     let folder = resolve_library_path_in(folders, library_root, folder)
         .one()
         .ok_or_else(|| std::io::Error::other("folder outside library or linked"))?;
-    #[cfg(test)]
-    SYNC_DIR_READS.with(|c| c.set(c.get() + 1));
     let mut raw_entries: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut has_case_temps = false;
-    for entry in fs::read_dir(&folder)? {
-        let entry = entry?;
-        let raw_name = entry.file_name();
+    for raw_name in folders.read_names(&folder)? {
         let name = raw_name.to_string_lossy().into_owned();
         if treeops::is_case_rename_temp_name(&name) {
             has_case_temps = true;
@@ -358,14 +344,12 @@ pub(super) fn list_folder_sync_in(
     } else {
         None
     };
-    let index_text = index_path.as_ref().and_then(|p| {
-        open_index_texts
-            .and_then(|m| m.get(&path_lower(p)).cloned())
-            .or_else(|| marklore_core::library::read_text_capped(p).ok())
+    let index_scan = index_path.as_ref().and_then(|p| {
+        let live = open_index_texts.and_then(|m| m.get(&path_lower(p)));
+        folders.index_page(p, live.map(String::as_str))
     });
     let sub_excerpt_names = if include_index && excerpt_names.is_none() {
-        index_text.as_deref().map(|txt| {
-            let scan = index_list::scan_index(txt);
+        index_scan.as_ref().map(|scan| {
             scan.runs
                 .iter()
                 .flat_map(|r| r.roots.iter())
@@ -407,7 +391,10 @@ pub(super) fn list_folder_sync_in(
             let need_excerpt = need_meta
                 && !treeops::is_index_name(&name)
                 && wanted_excerpts.is_none_or(|set| set.contains(&lower));
-            let (title, heading, excerpt) = if need_meta {
+            let (title, heading, excerpt) = if need_meta && index_path.as_ref() == Some(&path) {
+                let title = index_scan.as_ref().and_then(|p| treeops::leading_heading(&p.source)).map(|h| h.title);
+                (title.clone(), title, None)
+            } else if need_meta {
                 read_note_meta(&path, need_excerpt)
             } else {
                 all_meta_loaded = false;
@@ -432,7 +419,7 @@ pub(super) fn list_folder_sync_in(
     Ok(FolderListResult {
         items,
         index_path,
-        index_text,
+        index_scan,
         all_meta_loaded,
         has_case_temps,
     })
@@ -505,16 +492,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
         let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        if let Some(te) = this_ed.title_edit_mut() {
-            te.stand_at(te.place_in(&scan), &scan);
-        }
-        // Without its entry a field is there only for the words typed into it or a rename under way.
-        let drop_empty = this_ed
-            .title_edit()
-            .is_some_and(|te| !te.listed && !te.queued && !te.has_typed());
-        if drop_empty {
-            *this_ed.title_edit_slot() = None;
-        }
+        this_ed.relocate_title(Some(&scan), None, cx);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
@@ -1180,7 +1158,6 @@ pub(super) fn start_folder_load(this_ed: &mut Editor, folder_path: PathBuf, cx: 
                         info.status = LoadStatus::Ready;
                         info.has_presented = true;
                         info.statuses.clear();
-                        info.resolved_targets.clear();
                         info.checking.clear();
                     }
                     Err(_) => {
@@ -1288,7 +1265,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
                     Ok(listed) => {
                         sub.set_items(listed.items);
                         sub.index_path = listed.index_path;
-                        sub.index_text = listed.index_text;
+                        sub.index_scan = listed.index_scan;
                         sub.seeded_tree_gen = None;
                         sub.status = LoadStatus::Ready;
                     }
@@ -1694,16 +1671,13 @@ pub(super) fn prepare_open_subfolders_bg(
             let name = p.file_name()?;
             resolve_child_in_library_in(st.folders, st.library_root, &sub_dir, name).one()
         });
-        let index_text = index_path.as_ref().and_then(|p| {
-            st.open_index_texts
-                .get(&path_lower(p))
-                .cloned()
-                .or_else(|| marklore_core::library::read_text_capped(p).ok())
+        let index_scan = index_path.as_ref().and_then(|p| {
+            let live = st.open_index_texts.get(&path_lower(p));
+            st.folders.index_page(p, live.map(String::as_str))
         });
-        let (wanted_excerpts, wanted_meta) = if let Some(txt) = index_text.as_deref() {
-            let sub_scan = index_list::scan_index(txt);
+        let (wanted_excerpts, wanted_meta) = if let Some(sub_scan) = &index_scan {
             let ex = visible_scan_excerpt_targets(
-                &sub_scan,
+                sub_scan,
                 level_next,
                 next_scope,
                 true,
@@ -1778,7 +1752,7 @@ pub(super) fn prepare_open_subfolders_bg(
         let mut sub = SubfolderInfo::new(sub_dir);
         sub.set_items(items);
         sub.index_path = index_path;
-        sub.index_text = index_text;
+        sub.index_scan = index_scan;
         sub.seeded_tree_gen = seeded_tree_gen;
         sub.stale = seeded_stale;
         sub.status = LoadStatus::Ready;
@@ -1802,38 +1776,10 @@ pub(super) fn prepare_open_subfolders_bg(
             return;
         }
         let entry = &scan.entries[i];
-        let is_local = index_list::is_local_href(&entry.href);
         let explicit_idx = explicit_folder_index_name(&entry.href);
-        let child = if nested {
-            sub_info.and_then(|s| s.child(entry.name.as_deref()))
-        } else {
-            st.info.child(entry.name.as_deref())
-        }
-        .cloned();
-
-        let is_folder = index_list::folder_entry(&entry.href, |n| {
-            if nested {
-                sub_info.and_then(|s| s.child(Some(n))).is_some_and(|c| c.directory)
-            } else {
-                st.info.child(Some(n)).is_some_and(|c| c.directory)
-            }
-        });
-
         let s_key = status_check_key(owner_folder, &entry.href);
-        let status_missing = st.info.statuses.get(&s_key).copied() == Some(false);
-        let missing = if !is_local {
-            false
-        } else if explicit_idx.is_some() {
-            if entry.name.is_some() {
-                child.is_none() || status_missing
-            } else {
-                status_missing
-            }
-        } else if let Some(n) = entry.name.as_deref() {
-            child.is_none() && !index_list::is_attachment(n)
-        } else {
-            status_missing
-        };
+        let (child, missing, is_folder) = match_entry(entry, &s_key, Some(st.info), sub_info, nested);
+        let child = child.cloned();
         let can_follow_sub = is_folder
             && child.is_some()
             && !(explicit_idx.is_some() && missing)
@@ -1933,11 +1879,7 @@ pub(super) fn prepare_open_subfolders_bg(
         if let Some(sub) = sub_clone.filter(|s| s.status == LoadStatus::Ready) {
             let mut next_anc = ancestors.clone();
             next_anc.insert(path_lower(&c.path));
-            let live_idx_txt = sub
-                .index_path
-                .as_ref()
-                .and_then(|p| st.open_index_texts.get(&path_lower(p)).cloned());
-            if let Some(res) = resolve_subfolder(&sub, live_idx_txt) {
+            if let Some(res) = resolve_subfolder(&sub) {
                 if let Some(sub_scan) = &res.scan {
                     for &rk in &res.roots {
                         walk_scan(
@@ -2066,7 +2008,7 @@ pub(super) fn start_status_checks(this_ed: &mut Editor,
         }
         for (key, path, file_only) in requests {
             if info.checking.insert(key.clone()) {
-                info.status_targets.insert(key.clone(), (path_lower(&path), path.clone(), file_only, 0, false));
+                register_target(info, &key, &path, file_only);
                 ix.status_queue.push_back((key, path, file_only));
             }
         }
@@ -2077,6 +2019,12 @@ pub(super) fn start_status_checks(this_ed: &mut Editor,
     }
 }
 
+pub(super) fn register_target(info: &mut FolderInfo, key: &str, path: &Path, file_only: bool) {
+    info.status_targets.entry(key.to_owned())
+        .or_insert_with(|| (path_lower(path), path.to_owned(), file_only, 0));
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct StatusCheckOutcome {
     pub(super) key: String,
     pub(super) probe: TargetProbe,
@@ -2094,44 +2042,16 @@ pub(super) fn apply_status_check_outcomes(
     let mut any_changed = false;
     let mut retarget = false;
     for outcome in outcomes {
-        let StatusCheckOutcome { key, probe, via_link, linked } = outcome;
-        let (status_changed, resolved_changed) = match probe {
-            TargetProbe::Found { path: real, .. } => {
-                let prev_status = info.statuses.insert(key.clone(), true);
-                let prev_resolved = info.resolved_targets.insert(key.clone(), real.clone());
-                (prev_status != Some(true), prev_resolved.as_ref() != Some(&real))
-            }
-            TargetProbe::Missing => {
-                let prev_status = info.statuses.insert(key.clone(), false);
-                let prev_resolved = info.resolved_targets.remove(&key);
-                (prev_status != Some(false), prev_resolved.is_some())
-            }
-            TargetProbe::Ambiguous => {
-                let prev_status = info.statuses.remove(&key);
-                let prev_resolved = info.resolved_targets.remove(&key);
-                (prev_status.is_some(), prev_resolved.is_some())
-            }
-        };
-        let folder_changed = match linked {
-            Some(linked) => {
-                info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked)
-            }
-            None => info.linked_folders.remove(&key).is_some(),
-        };
-        let mut via_changed = false;
-        if let Some(target) = info.status_targets.get_mut(&key) {
-            if let Some(obs_gen) = batch_obs_gen {
-                target.3 = obs_gen;
-            }
-            if target.4 != via_link {
-                target.4 = via_link;
-                via_changed = true;
-            }
+        let key = &outcome.key;
+        if let Some(target) = info.status_targets.get_mut(key)
+            && let Some(obs_gen) = batch_obs_gen
+        {
+            target.3 = obs_gen;
         }
-        retarget |= status_changed || batch_obs_gen.is_some() || via_changed;
-        if status_changed || resolved_changed || via_changed || folder_changed {
-            any_changed = true;
-        }
+        let changed = info.statuses.get(key) != Some(&outcome);
+        any_changed |= changed;
+        retarget |= changed || batch_obs_gen.is_some();
+        info.statuses.insert(key.clone(), outcome);
     }
     (any_changed, retarget)
 }
@@ -2192,6 +2112,10 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             if path_lower(&info.folder_path) != path_lower(&folder_path) {
                 return;
             }
+            // A change during the read invalidates that target alone.
+            let results: Vec<_> = results.into_iter().filter(|r| {
+                info.checking.contains(&r.key) && !ix.status_queue.iter().any(|(k, ..)| k == &r.key)
+            }).collect();
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
             let (any_changed, retarget) =
                 apply_status_check_outcomes(info, results, batch_obs_gen);
@@ -2448,20 +2372,11 @@ pub(super) fn seed_visible_status_checks_with_roots_in(
             TargetProbe::Ambiguous | TargetProbe::Missing => None,
         };
         info.checking.insert(s_key.clone());
-        info.status_targets.insert(
-            s_key.clone(),
-            (
-                path_lower(&resolved),
-                resolved.clone(),
-                explicit_idx.is_some(),
-                crate::watch::next_obs_gen(),
-                via_link,
-            ),
-        );
+        register_target(info, &s_key, &resolved, explicit_idx.is_some());
         outcomes.push(StatusCheckOutcome { key: s_key, probe, via_link, linked });
         checked += 1;
     }
-    let _ = apply_status_check_outcomes(info, outcomes, None);
+    let _ = apply_status_check_outcomes(info, outcomes, Some(crate::watch::next_obs_gen()));
 }
 
 /// The folder a checked local link reaches (#T308), at any depth: the folder

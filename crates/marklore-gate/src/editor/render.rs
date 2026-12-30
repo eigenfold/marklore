@@ -104,8 +104,18 @@ impl BlockHost for EditorHost<'_> {
         }
     }
 
-    fn code_look(&self, path: &TextPath, block: &CodeBlock, _style: &TextStyle) -> CodeLook {
-        self.ed.code_look(path, block)
+    fn code_look(
+        &self,
+        path: &TextPath,
+        block: &CodeBlock,
+        id: Option<marklore_core::BlockId>,
+        _style: &TextStyle,
+    ) -> CodeLook {
+        self.ed.code_look(path, block, id)
+    }
+
+    fn raw_code_look(&self, path: &TextPath, block: &CodeBlock, _style: &TextStyle) -> CodeLook {
+        self.ed.raw_code_look(path, block)
     }
 
     fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -131,7 +141,7 @@ impl BlockHost for EditorHost<'_> {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
             Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
-                if ed.is_raw_block_open(path) && !ed.doc.is_html_image_line(path) =>
+                if ed.is_raw_block_open(path) && !ed.is_html_image_line_cached(path) =>
             {
                 Some(ed.render_open_raw_block(this, path, source))
             }
@@ -197,9 +207,10 @@ impl BlockHost for EditorHost<'_> {
                 popup: ed.ai_marks.popup.clone(),
                 rects: ed.ai_marks.raw_rects.clone(),
                 pressed: ed.ai_marks.pressed_raw.clone(),
-                has_dialog: ed.shell_modal_open || ed.modal_dialog.is_some(),
+                has_dialog: ed.has_l3_modal(),
             }),
             table_hits: Some(&ed.table_hits),
+            doc_rev: Some(ed.doc_rev()),
             note: ed.note_table(path),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
@@ -231,7 +242,7 @@ impl BlockHost for EditorHost<'_> {
         };
         let columns = matches!(block, Block::Columns(_));
         let is_text_shell = matches!(block, Block::Paragraph(_) | Block::Heading { .. } | Block::List { .. } | Block::Quote(_) | Block::Details { .. })
-            || ed.doc.is_html_image_line(path);
+            || ed.is_html_image_line_cached(path);
         let core = if ((is_text_shell || columns) && !ed.node_covers(path))
             || ed.is_math_open(path)
             || ed.is_raw_block_open(path)
@@ -258,7 +269,7 @@ impl BlockHost for EditorHost<'_> {
                     let (hits, hit_path) = (ed.math_edit.atom_hits.clone(), path.clone());
                     wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
                 }
-                let overlay = if visual == AtomSelVisual::Covered && ed.doc.raw_html_has_text_slots(path) {
+                let overlay = if visual == AtomSelVisual::Covered && ed.raw_html_has_text_slots_cached(path) {
                     AtomSelVisual::None
                 } else {
                     visual
@@ -288,6 +299,35 @@ impl BlockHost for EditorHost<'_> {
 }
 
 impl Editor {
+    pub(crate) fn sync_footnotes_with(&mut self, touch: Option<crate::sections::EditTouch>) {
+        if self.footnotes_rev == self.doc_rev {
+            return;
+        }
+        let step = self.footnotes_rev.wrapping_add(1) == self.doc_rev;
+        let spared = step
+            && touch.is_some_and(|t| {
+                t.rev == self.doc_rev
+                    && t.old_hi == t.new_hi
+                    && self.footnotes.edit_spares_index(&self.doc, t.lo, t.new_hi)
+            });
+        let shifted = spared
+            || (step
+                && touch.is_some_and(|t| {
+                    t.rev == self.doc_rev
+                        && std::sync::Arc::make_mut(&mut self.footnotes)
+                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
+                }));
+        if !shifted {
+            self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
+        }
+        self.footnotes_rev = self.doc_rev;
+    }
+
+    pub(crate) fn sync_footnotes(&mut self) {
+        let touch = self.outline_touch;
+        self.sync_footnotes_with(touch);
+    }
+
     pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
         if !self.modes.is_read() || self.footnotes.is_empty() {
             return None;
@@ -300,20 +340,78 @@ impl Editor {
             .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor))
     }
 
-    pub(super) fn estimate_note_heights(&self) -> Vec<Pixels> {
+    pub(crate) fn effective_column_width(&self, list_w: f32, col_w: f32) -> f32 {
+        let pane_w = list_w - crate::shell_style::layout::NOTE_PAD_X * 2.0;
+        if pane_w > crate::shell_style::layout::NOTE_MIN_COL_W {
+            col_w.min(pane_w)
+        } else {
+            col_w
+        }
+    }
+
+    pub(crate) fn block_width_and_badge_slot(
+        &self,
+        ix: usize,
+        list_w: f32,
+        eff_col_w: f32,
+        indent: f32,
+    ) -> (f32, f32, crate::backlinks::BadgeSlot) {
+        let badge_slot = if list_w > 1.0 {
+            crate::backlinks::badge_slot(list_w, eff_col_w, &self.doc, ix)
+        } else {
+            crate::backlinks::BadgeSlot::None
+        };
+        let reserve_right = match badge_slot {
+            crate::backlinks::BadgeSlot::ReservedRight { width } => width,
+            _ => 0.0,
+        };
+        let body_w = (eff_col_w - indent - reserve_right).max(crate::shell_style::layout::NOTE_MIN_COL_W);
+        (body_w, reserve_right, badge_slot)
+    }
+
+    pub(crate) fn block_usable_width(&self, ix: usize, list_w: f32, eff_col_w: f32, indent: f32) -> f32 {
+        self.block_width_and_badge_slot(ix, list_w, eff_col_w, indent).0
+    }
+
+    pub(crate) fn usable_width_changed(&self, old_list_w: f32, new_list_w: f32) -> bool {
+        let font_px = f32::from(self.style.size);
+        let col_w = crate::settings::with_current(|s| s.column_width_px(font_px));
+        let old_eff = self.effective_column_width(old_list_w, col_w);
+        let new_eff = self.effective_column_width(new_list_w, col_w);
+        if (old_eff - new_eff).abs() > 0.5 {
+            return true;
+        }
+        let narrow = |lw: f32, eff: f32| {
+            lw > 1.0 && ((lw - eff) * 0.5).max(0.0) < crate::shell_style::layout::BACKLINK_BADGE_MARGIN_MIN
+        };
+        narrow(old_list_w, old_eff) != narrow(new_list_w, new_eff)
+    }
+
+    pub(super) fn estimate_note_heights(&self, rows: std::ops::Range<usize>) -> Vec<Pixels> {
         let font_px = f32::from(self.style.size);
         let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
-        let col_w = crate::settings::current().column_width_px(font_px);
+        let col_w = crate::settings::with_current(|s| s.column_width_px(font_px));
+        let list_w = self.live_list_width(None);
+        let eff_col_w = self.effective_column_width(list_w, col_w);
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
         let footnotes = crate::linkpreview::footnotes_now(self);
         let is_read = self.modes.is_read();
         let fn_host = (!self.is_index_view()).then(|| self.footnote_host_list_item()).flatten();
+        let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
+            self.code_look(path, block, id)
+        };
+        let view = crate::sections::EstimateView {
+            code_look: &code_look,
+            details_folded: &crate::sections::default_details_folded,
+            hide_footnote_defs: is_read,
+        };
         crate::sections::estimate_block_heights(
             &block_refs,
             &self.places,
+            rows,
             font_px,
             self.style.line_height,
-            col_w,
+            |ix, indent| self.block_usable_width(ix, list_w, eff_col_w, indent),
             top_inset,
             |ix| f32::from(self.last_visible_bottom_pad(ix)),
             |ix, anchor| {
@@ -321,8 +419,60 @@ impl Editor {
                 let carries = fn_host == Some(ix);
                 crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
             },
-            &|path, block| self.code_look(path, block),
+            &view,
         )
+    }
+
+    /// One entry point when display state (mode, wrap, fold, diagram source/zoom,
+    /// or pane width) changes for all rows (`None`) or a specific block range.
+    pub(crate) fn reestimate_rows(
+        &mut self,
+        rows: Option<std::ops::Range<usize>>,
+        keep_reading_line: bool,
+    ) {
+        if self.is_index_view() {
+            match rows {
+                None => self.list.remeasure(),
+                Some(range) => {
+                    for ix in range {
+                        if let Some(item_ix) = self.block_to_list_item(ix)
+                            && item_ix < self.list.item_count()
+                        {
+                            if keep_reading_line {
+                                self.capture_reading_pin(ix);
+                            }
+                            self.list.remeasure_items(item_ix..item_ix + 1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        match rows {
+            None => {
+                if self.doc.blocks.is_empty() || self.list.item_count() != self.doc.blocks.len() {
+                    return;
+                }
+                let hints = self.estimate_note_heights(0..self.doc.blocks.len());
+                self.modes.estimated_list_w = self.live_list_width(None);
+                self.modes.estimated_page_h = self.viewport_height(None);
+                crate::scrollbar::replace_item_height_hints(&self.list, hints);
+            }
+            Some(range) => {
+                let len = self.doc.blocks.len().min(self.list.item_count());
+                let start = range.start.min(len);
+                let end = range.end.min(len);
+                if start >= end {
+                    return;
+                }
+                if keep_reading_line {
+                    self.capture_reading_pin(start);
+                }
+                for (ix, height) in (start..end).zip(self.estimate_note_heights(start..end)) {
+                    self.list.remeasure_item_as(ix, height);
+                }
+            }
+        }
     }
 
     /// Recomputes section places and height estimates after body size or layout changes,
@@ -337,9 +487,10 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let hints = self.estimate_note_heights();
-        crate::scrollbar::forget_heights(&self.list);
-        crate::scrollbar::set_item_height_hints(&self.list, hints);
+        if let Some(owner_id) = self.modes.folds.owner_id() {
+            crate::diagram_view::clear_editor_host_widths(owner_id);
+        }
+        self.reestimate_rows(None, false);
     }
 
     /// The places of the blocks and the text size they are for, unless the text
@@ -412,16 +563,13 @@ impl Editor {
         }
         let place = self.places.get(ix).copied().unwrap_or_default();
         let bottom_pad = self.last_visible_bottom_pad(ix);
-        let col_w = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let col_w_f = crate::settings::with_current(|s| s.column_width_px(f32::from(self.style.size)));
+        let col_w = px(col_w_f);
         let list_w = self.live_list_width(Some(window));
-        let pane_w = px(list_w - crate::shell_style::layout::NOTE_PAD_X * 2.0);
-        let eff_col_w = if pane_w > px(crate::shell_style::layout::NOTE_MIN_COL_W) { col_w.min(pane_w) } else { col_w };
-        let badge_slot = crate::backlinks::badge_slot(list_w, f32::from(eff_col_w), &self.doc, ix);
-        let reserve_right = match badge_slot {
-            crate::backlinks::BadgeSlot::ReservedRight { width } => width,
-            _ => 0.0,
-        };
-        let body_w = (eff_col_w - px(place.indent) - px(reserve_right)).max(px(crate::shell_style::layout::NOTE_MIN_COL_W));
+        let eff_col_w = px(self.effective_column_width(list_w, col_w_f));
+        let (body_w, reserve_right, badge_slot) =
+            self.block_width_and_badge_slot(ix, list_w, f32::from(eff_col_w), place.indent);
+        let body_w = px(body_w);
         if is_read_fn_def && show_footnotes {
             let fn_el = self.render_footnotes_section(this, ix, eff_col_w, window);
             return div()
@@ -681,7 +829,7 @@ impl Editor {
 
     pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
         if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
-            Self::bottom_pad_for_viewport(self.viewport_h)
+            Self::bottom_pad_for_viewport(self.viewport_height(None))
         } else {
             px(0.0)
         }
@@ -710,19 +858,58 @@ impl Editor {
         self.focus_origin_subs = Some((handles, subs));
     }
 
-    pub(crate) fn stop_drag_and_autoscroll(&mut self) {
-        self.stop_drag();
-        self.autoscroll_task = None;
-    }
-
     #[cfg(test)]
     pub(crate) fn has_autoscroll_task(&self) -> bool {
-        self.autoscroll_task.is_some()
+        self.autoscroll.is_some() && self.autoscroll_frame
     }
 
-    #[cfg(test)]
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
+    }
+    /// Closes every transient editor float after the page under them actually
+    /// scrolled or changed size (text zoom or inline diagram zoom).
+    pub(crate) fn dismiss_floating_on_viewport_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::smooth_scroll::note_scroll_effect();
+        if self.has_peek_wait() {
+            self.stop_peek_waits(cx);
+        }
+        if let Some(pk) = self.note_peek().cloned() {
+            let page = cx.entity_id();
+            pk.update(cx, |p, cx| p.close_contents(Some(page), cx));
+        }
+        if self.link_hover.is_pointer_active()
+            || self.is_preview_visible(cx)
+            || self.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
+        {
+            self.dismiss_link_tooltip(false, cx);
+            self.dismiss_link_preview(false, cx);
+            if self.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
+                self.close_backlinks_card(cx);
+            }
+        }
+        if self.ctx_menu.is_some() {
+            self.close_ctx_menu(true, window, cx);
+        }
+        if self.breadcrumb.has_open_menu() {
+            self.close_breadcrumb_menu(cx);
+        }
+        if self.link_box.is_some() {
+            self.close_link_box(true, window, cx);
+        }
+        if self.color_picker.open.is_some() {
+            self.close_color_picker(true, window, cx);
+        }
+        if self.bubble.is_shown() {
+            if self.bubble.focus.is_focused(window) {
+                window.focus(&self.focus, cx);
+            }
+            self.bubble.clear_shown();
+            cx.notify();
+        }
     }
 }
 
@@ -740,6 +927,20 @@ impl Render for Editor {
         self.sync_math_pop_focus(window, cx);
         self.reconcile_breadcrumb_focus(window, cx);
         self.sync_focus_origin_subs(window, cx);
+        if self.drag.leave_subs.is_none() {
+            let focus = self.focus.clone();
+            let blur = cx.on_blur(&focus, window, |e, _, cx| {
+                if e.stop_drag() {
+                    cx.notify();
+                }
+            });
+            let activation = cx.observe_window_activation(window, |e, window, cx| {
+                if !window.is_window_active() && e.stop_drag() {
+                    cx.notify();
+                }
+            });
+            self.drag.leave_subs = Some([blur, activation]);
+        }
         if !self.doc.blocks.is_empty() {
             self.smooth_scroll.warm_ahead_if_idle(window);
         }
@@ -875,7 +1076,7 @@ impl Render for Editor {
                 &mut self.places,
             );
             for i in changed {
-                self.remeasure_doc_block(i);
+                self.reestimate_rows(Some(i..i + 1), false);
             }
             self.places_rev = self.doc_rev;
             crate::trace::end(t_places, "places", "");
@@ -887,7 +1088,7 @@ impl Render for Editor {
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
-        if self.shell_modal_open {
+        if self.has_l3_modal() {
             self.clear_pressed_mark();
         }
         self.queue_caret_reveal();
@@ -995,6 +1196,10 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
+                if e.stop_drag() {
+                    cx.notify();
+                    return;
+                }
                 if e.cancel_image_gesture(cx) {
                     return;
                 }
@@ -1060,6 +1265,7 @@ impl Render for Editor {
                         ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let up_mouse = ctx_mouse.clone();
+                        let esc_ed = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
                             if ev.button != MouseButton::Left {
@@ -1114,7 +1320,7 @@ impl Render for Editor {
                                     e.list.viewport_bounds(),
                                     e.ctx_menu.is_some(),
                                     e.has_dismissible_float(cx),
-                                    e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.diagram_viewer.is_some(),
+                                    e.has_l3_modal(),
                                 )
                             };
                             if has_dialog {
@@ -1202,6 +1408,24 @@ impl Render for Editor {
                         });
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
+                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || ev.keystroke.key != "escape"
+                                || ev.keystroke.modifiers.modified()
+                                || !esc_ed.read(cx).focus.is_focused(window)
+                            {
+                                return;
+                            }
+                            if esc_ed.update(cx, |e, cx| {
+                                let stopped = e.stop_drag();
+                                if stopped {
+                                    cx.notify();
+                                }
+                                stopped
+                            }) {
+                                cx.stop_propagation();
+                            }
+                        });
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 if mover.read(cx).index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
@@ -1218,9 +1442,10 @@ impl Render for Editor {
                             if !crate::smooth_scroll::is_capture(phase) {
                                 return;
                             }
-                            if zoomer.read(cx).has_peek_wait() {
-                                zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
-                            }
+                            let wheel = crate::smooth_scroll::ctrl_wheel_action_at(
+                                ev,
+                                cx.background_executor().now(),
+                            );
                             // The diagram viewer takes the wheel itself (zoom).
                             if zoomer.read(cx).diagram_viewer.is_some() {
                                 return;
@@ -1228,7 +1453,13 @@ impl Render for Editor {
                             if zoomer.read(cx).preview_contains(ev.position, cx) {
                                 return;
                             }
-                            if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
+                            if zoomer.read(cx).backlinks.repair_dialog.as_ref().is_some_and(|dlg| {
+                                dlg.bounds.get().is_some_and(|b| b.contains(&ev.position))
+                                    || dlg.scroll.bounds().contains(&ev.position)
+                            }) {
+                                return;
+                            }
+                            if zoomer.read(cx).has_l3_modal() {
                                 cx.stop_propagation();
                                 return;
                             }
@@ -1239,71 +1470,57 @@ impl Render for Editor {
                             {
                                 return;
                             }
-                            let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
-                            if ctrl
+                            if wheel != crate::smooth_scroll::CtrlWheel::Pass
                                 && zoomer.update(cx, |e, _| {
                                     e.sync_cached_hit_positions();
                                     let bodies = e.drag_state().diagram_bodies.borrow();
-                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, ctrl)
+                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, true)
                                 })
                             {
                                 return;
                             }
-                            if {
-                                let e = zoomer.read(cx);
-                                e.link_hover.is_pointer_active()
-                                    || e.is_preview_visible(cx)
-                                    || e.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
-                            } {
-                                zoomer.update(cx, |e, cx| {
-                                    e.dismiss_link_tooltip(false, cx);
-                                    e.dismiss_link_preview(false, cx);
-                                    if e.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
-                                        e.close_backlinks_card(cx);
+                            match wheel {
+                                crate::smooth_scroll::CtrlWheel::Swallow => {
+                                    // The narrow library overlays this editor. Its wheel must reach the tree.
+                                    if editor_hit.should_handle_scroll(window) {
+                                        cx.stop_propagation();
                                     }
-                                });
-                            }
-                            if zoomer.read(cx).ctx_menu.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_ctx_menu(true, window, cx));
-                            }
-                            if zoomer.read(cx).breadcrumb.has_open_menu() {
-                                zoomer.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
-                            }
-                            if zoomer.read(cx).link_box.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_link_box(true, window, cx));
-                            }
-                            if zoomer.read(cx).color_picker.open.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_color_picker(true, window, cx));
-                            }
-                            if zoomer.read(cx).bubble.is_shown() {
-                                zoomer.update(cx, |e, cx| {
-                                    if e.bubble.focus.is_focused(window) {
-                                        window.focus(&e.focus, cx);
+                                }
+                                crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                                    if !editor_hit.should_handle_scroll(window) {
+                                        return;
                                     }
-                                    e.bubble.clear_shown();
-                                    cx.notify();
-                                });
-                            }
-                            // The narrow library overlays this editor. Its wheel must reach the tree.
-                            if !editor_hit.should_handle_scroll(window) { return; }
-                            if crate::keys::primary_or_ctrl(&ev.modifiers) {
-                                cx.stop_propagation();
-                                if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                    zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
-                                }
-                            } else {
-                                let view = zoomer.read(cx).list.viewport_bounds();
-                                if !view.contains(&ev.position) {
-                                    return;
-                                }
-                                // Wheel notches glide on the spring; touchpad
-                                // input is smoothed to an even pace per frame
-                                // (Electron's setting 触控板、滚轮与滚动条).
-                                if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                     cx.stop_propagation();
-                                    let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                    zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
-                                    smooth.scroll_wheel(delta, motion, window, cx);
+                                    zoomer.update(cx, |e, cx| {
+                                        let before = e.body_size;
+                                        e.step_body_size(step, cx);
+                                        if e.body_size != before {
+                                            e.dismiss_floating_on_viewport_change(window, cx);
+                                        }
+                                    });
+                                }
+                                crate::smooth_scroll::CtrlWheel::Pass => {
+                                    // The narrow library overlays this editor. Its wheel must reach the tree.
+                                    if !editor_hit.should_handle_scroll(window) {
+                                        return;
+                                    }
+                                    let view = zoomer.read(cx).list.viewport_bounds();
+                                    if !view.contains(&ev.position) {
+                                        return;
+                                    }
+                                    // Wheel notches glide on the spring; touchpad
+                                    // input is smoothed to an even pace per frame
+                                    // (Electron's setting 触控板、滚轮与滚动条).
+                                    if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
+                                        cx.stop_propagation();
+                                        let smooth = zoomer.read(cx).smooth_scroll.clone();
+                                        if smooth.scroll_wheel(delta, motion, window, cx) {
+                                            zoomer.update(cx, |e, cx| {
+                                                e.note_manual_scroll(cx);
+                                                e.dismiss_floating_on_viewport_change(window, cx);
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -1370,14 +1587,38 @@ impl Render for Editor {
                                     move |bounds, window, cx| {
                                         list_h.set(f32::from(bounds.size.height));
                                         let width = f32::from(bounds.size.width);
-                                        if !live && width > 1.0 && (width - pre.read(cx).last_list_w).abs() > 0.5 {
-                                            pre.update(cx, |e, _| {
-                                                e.last_list_w = width;
-                                                if previous_w > 1.0 {
-                                                    e.list.remeasure();
-                                                }
-                                                e.begin_hit_frame(width);
-                                            });
+                                        if !live && width > 1.0 {
+                                            let (prev_last, prev_est, is_index) = {
+                                                let ed = pre.read(cx);
+                                                (ed.last_list_w, ed.modes.estimated_list_w, ed.is_index_view())
+                                            };
+                                            let list_w_changed = (width - prev_last).abs() > 0.5;
+                                            let est_w_changed = !is_index && pre.read(cx).usable_width_changed(prev_est, width);
+                                            let est_h_changed = !is_index && {
+                                                let ed = pre.read(cx);
+                                                (ed.viewport_height(None) - ed.modes.estimated_page_h).abs() > 0.5
+                                            };
+                                            if list_w_changed || est_w_changed || est_h_changed {
+                                                pre.update(cx, |e, _| {
+                                                    e.last_list_w = width;
+                                                    if est_w_changed {
+                                                        crate::diagram_view::clear_editor_host_widths(pre.entity_id());
+                                                    }
+                                                    if est_w_changed || est_h_changed {
+                                                        e.reestimate_rows(None, false);
+                                                    } else {
+                                                        if !is_index {
+                                                            e.modes.estimated_list_w = width;
+                                                        }
+                                                        if list_w_changed && previous_w > 1.0 {
+                                                            e.list.remeasure();
+                                                        }
+                                                    }
+                                                    if list_w_changed {
+                                                        e.begin_hit_frame(width);
+                                                    }
+                                                });
+                                            }
                                         }
                                         let bands_to_bump = {
                                             let ed = pre.read(cx);

@@ -18,11 +18,69 @@ use crate::rawdraw::codetoolbar::{CodeLook, code_card_height};
 pub const HEAD_SCALE: [f32; 6] = [1.85, 1.5, 1.25, 1.1, 1.0, 0.95];
 pub const HEAD_SCALE_COMPACT: [f32; 6] = [1.6, 1.32, 1.15, 1.05, 1.0, 0.94];
 
-pub fn head_scale() -> [f32; 6] {
-    match crate::settings::current().reading_style {
+pub fn head_scale_for(reading_style: crate::settings::ReadingStyle) -> [f32; 6] {
+    match reading_style {
         crate::settings::ReadingStyle::Compact => HEAD_SCALE_COMPACT,
         _ => HEAD_SCALE,
     }
+}
+
+pub fn head_scale() -> [f32; 6] {
+    crate::settings::with_current(|s| head_scale_for(s.reading_style))
+}
+
+/// Settings snapshot read once per height-estimation batch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EstimateStyle {
+    pub font_px: f32,
+    pub line_height: f32,
+    pub reading_style: crate::settings::ReadingStyle,
+    pub code_line_height: f32,
+    pub head_scales: [f32; 6],
+    pub ui_xs_size: f32,
+    pub ui_sm: crate::shell_style::typography::TypeStep,
+}
+
+impl EstimateStyle {
+    pub(crate) fn from_settings(
+        s: &crate::settings::Settings,
+        font_px: f32,
+        line_height: f32,
+    ) -> Self {
+        let ui = crate::shell_style::ui_scale_for(s.ui_size);
+        Self {
+            font_px,
+            line_height,
+            reading_style: s.reading_style,
+            code_line_height: s.code_line_height(),
+            head_scales: head_scale_for(s.reading_style),
+            ui_xs_size: ui.xs.size,
+            ui_sm: ui.sm,
+        }
+    }
+
+    pub(crate) fn current(font_px: f32, line_height: f32) -> Self {
+        crate::settings::with_current(|s| Self::from_settings(s, font_px, line_height))
+    }
+}
+
+/// Whether `block` contains any fenced code block that could be a Mermaid diagram.
+pub(crate) fn block_has_diagram(block: &Block) -> bool {
+    match block {
+        Block::Raw { kind: RawKind::Code, source, .. } => crate::diagram::may_be_mermaid(source),
+        Block::List { items, .. } => items.iter().any(|it| it.blocks.iter().any(block_has_diagram)),
+        Block::Quote(children) | Block::Details { children, .. } => children.iter().any(block_has_diagram),
+        Block::Columns(cols) => cols.iter().any(|c| c.blocks.iter().any(block_has_diagram)),
+        _ => false,
+    }
+}
+
+fn is_footnote_def_block(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::Raw { kind: RawKind::Other, source, .. }
+            if marklore_core::footnotes::is_footnote_def_source(source)
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,10 +160,16 @@ enum BlockShape {
 
 impl BlockShape {
     fn of(b: &Block) -> Self {
+        // Only what stands aside of a note's text has one of these three shapes.
+        if TitleRole::of(b) == TitleRole::Aside {
+            return match b {
+                Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
+                b if is_anchor(b) => Self::Anchor,
+                _ => Self::RawDefinition,
+            };
+        }
         match b {
             Block::Heading { level, .. } => Self::Heading(*level),
-            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
-            b if is_anchor(b) => Self::Anchor,
             Block::Paragraph(inl) => {
                 if marklore_core::images::is_image_line(inl) {
                     Self::ImagePara
@@ -142,9 +206,7 @@ impl BlockShape {
                         Self::RawHtmlOther
                     }
                 }
-                RawKind::FrontMatter => Self::FrontMatter,
-                RawKind::Other if TitleRole::of(b) == TitleRole::Aside => Self::RawDefinition,
-                RawKind::IndexRun | RawKind::Other => Self::RawOther,
+                RawKind::FrontMatter | RawKind::IndexRun | RawKind::Other => Self::RawOther,
             },
         }
     }
@@ -161,6 +223,7 @@ impl BlockShape {
 }
 
 impl Sig {
+    /// The role `BlockShape::of` was given for the block.
     fn title_role(self) -> TitleRole {
         match self {
             Self::Head(level) => TitleRole::Heading(level),
@@ -732,36 +795,47 @@ pub(crate) fn undrawn_row_height(
 pub(crate) fn estimate_block_heights(
     blocks: &[&Block],
     places: &[Place],
+    rows: std::ops::Range<usize>,
     font_px: f32,
     line_height: f32,
-    col_w: f32,
+    row_width: impl Fn(usize, f32) -> f32,
     top_inset: f32,
     bottom_pad: impl Fn(usize) -> f32,
     undrawn: impl Fn(usize, bool) -> Option<Pixels>,
-    code_look: CodeLooks<'_>,
+    view: &EstimateView<'_>,
 ) -> Vec<Pixels> {
-    blocks
-        .iter()
-        .enumerate()
-        .map(|(ix, block)| {
-            let place = places.get(ix).copied().unwrap_or_default();
-            if let Some(h) = undrawn(ix, place.anchor) {
-                return h;
-            }
-            let eff_w = (col_w - place.indent).max(120.0);
-            let body = block_height_hint_for(block, TextPath::top(ix), font_px, line_height, eff_w, code_look);
-            let first_pad = if ix == 0 { top_inset } else { 0.0 };
-            px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
-        })
-        .collect()
+    let est = EstimateStyle::current(font_px, line_height);
+    rows.map(|ix| {
+        let place = places.get(ix).copied().unwrap_or_default();
+        if let Some(h) = undrawn(ix, place.anchor) {
+            return h;
+        }
+        let eff_w = row_width(ix, place.indent);
+        let body = block_height_hint_in(blocks[ix], TextPath::top(ix), &est, eff_w, view);
+        let first_pad = if ix == 0 { top_inset } else { 0.0 };
+        px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
+    })
+    .collect()
 }
 
-/// How a code block is shown, by its path.
-pub(crate) type CodeLooks<'a> = &'a dyn Fn(&TextPath, &CodeBlock) -> CodeLook;
+/// How a code block is shown, by its path and optional block identity.
+pub(crate) type CodeLooks<'a> =
+    &'a dyn Fn(&TextPath, &CodeBlock, Option<marklore_core::BlockId>) -> CodeLook;
+
+pub(crate) fn default_details_folded(_: &TextPath, folded: bool) -> bool {
+    folded
+}
+
+/// View-specific display state needed by height estimation.
+pub(crate) struct EstimateView<'a> {
+    pub code_look: CodeLooks<'a>,
+    pub details_folded: &'a dyn Fn(&TextPath, bool) -> bool,
+    pub hide_footnote_defs: bool,
+}
 
 /// A code block as a view that only shows it draws it, on a page of the usual scale.
-fn read_only_code(font_px: f32) -> impl Fn(&TextPath, &CodeBlock) -> CodeLook {
-    move |_, block| CodeLook::read_only(block, font_px, 0.0, 1.0)
+fn read_only_code(font_px: f32) -> impl Fn(&TextPath, &CodeBlock, Option<marklore_core::BlockId>) -> CodeLook {
+    move |_, block, _| CodeLook::read_only(block, font_px, 0.0, 1.0)
 }
 
 pub(crate) fn block_height_hint(
@@ -770,32 +844,48 @@ pub(crate) fn block_height_hint(
     line_height: f32,
     eff_w: f32,
 ) -> f32 {
-    block_height_hint_for(block, TextPath::top(0), font_px, line_height, eff_w, &read_only_code(font_px))
+    let est = EstimateStyle::current(font_px, line_height);
+    let look = read_only_code(font_px);
+    let view = EstimateView {
+        code_look: &look,
+        details_folded: &default_details_folded,
+        hide_footnote_defs: false,
+    };
+    block_height_hint_in(block, TextPath::top(0), &est, eff_w, &view)
 }
 
-pub(crate) fn block_height_hint_for(
+pub(crate) fn block_height_hint_in(
+    block: &Block,
+    path: TextPath,
+    est: &EstimateStyle,
+    eff_w: f32,
+    view: &EstimateView<'_>,
+) -> f32 {
+    block_height_hint_capped(block, path, est, eff_w, view, None)
+}
+
+pub(crate) fn block_height_hint_capped(
     block: &Block,
     mut path: TextPath,
-    font_px: f32,
-    line_height: f32,
+    est: &EstimateStyle,
     eff_w: f32,
-    code_look: CodeLooks<'_>,
+    view: &EstimateView<'_>,
+    limit: Option<f32>,
 ) -> f32 {
-    let scales = head_scale();
-    estimate_block_body(block, &mut path, font_px, line_height, eff_w, &scales, code_look)
+    estimate_block_body(block, &mut path, est, eff_w, view, limit)
 }
 
-/// The height of the item `i` of `items` in a row of its own, `eff_w` wide with its marker.
-pub(crate) fn list_item_height_hint(
+/// The height of item `i` of `items` in a row of its own, `eff_w` wide with its marker.
+pub(crate) fn list_item_height_hint_in(
     items: &[ListItem],
     i: usize,
-    font_px: f32,
-    line_height: f32,
+    mut path: TextPath,
+    est: &EstimateStyle,
     eff_w: f32,
+    view: &EstimateView<'_>,
 ) -> f32 {
-    let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
-    let (path, look) = (&mut TextPath::top(0), read_only_code(font_px));
-    estimate_list_item(items, i, path, font_px, line_height, inner_w, &head_scale(), &look)
+    let inner_w = (eff_w - 1.6 * est.font_px).max(NESTED_MIN_W);
+    estimate_list_item(items, i, &mut path, est, inner_w, view, None)
 }
 
 /// One item with the gap to the item before it; `inner_w` is the width beside the marker.
@@ -804,25 +894,62 @@ fn estimate_list_item(
     items: &[ListItem],
     i: usize,
     path: &mut TextPath,
-    font_px: f32,
-    line_height: f32,
+    est: &EstimateStyle,
     inner_w: f32,
-    scales: &[f32; 6],
-    code_look: CodeLooks<'_>,
+    view: &EstimateView<'_>,
+    limit: Option<f32>,
 ) -> f32 {
-    let rs = crate::settings::with_current(|s| s.reading_style);
+    let rs = est.reading_style;
     let item = &items[i];
-    let mut total = if i > 0 { list_item_gap(&items[i - 1], item, rs, font_px) } else { 0.0 };
+    let mut total = if i > 0 { list_item_gap(&items[i - 1], item, rs, est.font_px) } else { 0.0 };
     if item.blocks.is_empty() {
-        total += font_px * line_height;
+        total += est.font_px * est.line_height;
     }
     for (j, b) in item.blocks.iter().enumerate() {
+        if limit.is_some_and(|l| total >= l) {
+            break;
+        }
         if j > 0 {
-            total += list_child_gap(&item.blocks[j - 1], b, rs, font_px);
+            total += list_child_gap(&item.blocks[j - 1], b, rs, est.font_px);
         }
         path.steps.push(Step::List(i, j));
-        total += estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+        let left = limit.map(|l| (l - total).max(0.0));
+        total += estimate_block_body(b, path, est, inner_w, view, left);
         path.steps.pop();
+    }
+    total
+}
+
+fn estimate_quote(
+    children: &[Block],
+    path: &mut TextPath,
+    est: &EstimateStyle,
+    eff_w: f32,
+    view: &EstimateView<'_>,
+    limit: Option<f32>,
+) -> f32 {
+    let qm = crate::blockdraw::quote_metrics(est.font_px);
+    let inner_w = qm.inner_w(eff_w);
+    let mut total = qm.pad_y * 2.0;
+    let mut shown = 0usize;
+    for (j, b) in children.iter().enumerate() {
+        if limit.is_some_and(|l| total >= l) {
+            return total;
+        }
+        if view.hide_footnote_defs && is_footnote_def_block(b) {
+            continue;
+        }
+        if shown > 0 {
+            total += qm.gap;
+        }
+        path.steps.push(Step::Quote(j));
+        let left = limit.map(|l| (l - total).max(0.0));
+        total += estimate_block_body(b, path, est, inner_w, view, left);
+        path.steps.pop();
+        shown += 1;
+    }
+    if shown == 0 {
+        total += est.font_px * est.line_height;
     }
     total
 }
@@ -830,12 +957,13 @@ fn estimate_list_item(
 fn estimate_block_body(
     block: &Block,
     path: &mut TextPath,
-    font_px: f32,
-    line_height: f32,
+    est: &EstimateStyle,
     eff_w: f32,
-    scales: &[f32; 6],
-    code_look: CodeLooks<'_>,
+    view: &EstimateView<'_>,
+    limit: Option<f32>,
 ) -> f32 {
+    let font_px = est.font_px;
+    let line_height = est.line_height;
     match block {
         Block::Paragraph(inlines) => {
             if marklore_core::images::is_image_line(inlines) {
@@ -845,48 +973,48 @@ fn estimate_block_body(
             }
         }
         Block::Heading { level, content } => {
-            let h_fs = font_px * scales[((*level).clamp(1, 6) - 1) as usize];
+            let h_fs = font_px * est.head_scales[((*level).clamp(1, 6) - 1) as usize];
             estimate_inlines_height(content, h_fs, 1.3, eff_w)
         }
         Block::List { items, .. } => {
             let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
             let mut total = 0.0;
             for i in 0..items.len() {
-                total += estimate_list_item(items, i, path, font_px, line_height, inner_w, scales, code_look);
-            }
-            total.max(font_px * line_height)
-        }
-        Block::Quote(children) => {
-            let inner_w = (eff_w - 16.0).max(NESTED_MIN_W);
-            let mut total = 0.5 * font_px;
-            for (j, b) in children.iter().enumerate() {
-                if j > 0 {
-                    total += 0.5 * font_px;
+                if limit.is_some_and(|l| total >= l) {
+                    break;
                 }
-                path.steps.push(Step::Quote(j));
-                total += estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
-                path.steps.pop();
+                let left = limit.map(|l| (l - total).max(0.0));
+                total += estimate_list_item(items, i, path, est, inner_w, view, left);
             }
             total.max(font_px * line_height)
         }
+        Block::Quote(children) => estimate_quote(children, path, est, eff_w, view, limit),
         Block::Details { fold, children } => {
             let inner_w = (eff_w - DETAILS_INSET).max(NESTED_MIN_W);
             let summary = match children.first() {
                 Some(b) => {
                     path.steps.push(Step::Details(0));
-                    let h = estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+                    let h = estimate_block_body(b, path, est, inner_w, view, limit);
                     path.steps.pop();
                     h
                 }
                 None => font_px * line_height,
             };
-            if fold.folded || children.len() <= 1 {
+            if (view.details_folded)(path, fold.folded) || children.len() <= 1 {
                 summary
             } else {
+                let gap = crate::blockdraw::details_body_gap_for(font_px, est.reading_style);
                 let mut total = summary;
                 for (i, b) in children.iter().enumerate().skip(1) {
+                    if limit.is_some_and(|l| total >= l) {
+                        break;
+                    }
+                    if view.hide_footnote_defs && is_footnote_def_block(b) {
+                        continue;
+                    }
                     path.steps.push(Step::Details(i));
-                    total += font_px + estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+                    let left = limit.map(|l| (l - total - gap).max(0.0));
+                    total += gap + estimate_block_body(b, path, est, inner_w, view, left);
                     path.steps.pop();
                 }
                 total
@@ -899,23 +1027,63 @@ fn estimate_block_body(
         Block::Columns(cols) => {
             let shares: Vec<Option<f32>> = cols.iter().map(|c| c.width_share()).collect();
             let (widths, stacked) = marklore_core::columns::widths(&shares, eff_w);
-            let mut heights = Vec::with_capacity(cols.len());
+            let mut stacked_sum = 0.0f32;
+            let mut max_h = 0.0f32;
             for ((ci, c), cw) in cols.iter().enumerate().zip(widths) {
-                let mut h = 0.0f32;
-                for (bi, b) in c.blocks.iter().enumerate() {
-                    path.steps.push(Step::Column(ci, bi));
-                    h += estimate_block_body(b, path, font_px, line_height, cw, scales, code_look);
-                    path.steps.pop();
+                if stacked && limit.is_some_and(|l| stacked_sum >= l) {
+                    return stacked_sum;
                 }
-                heights.push(h);
+                let col_limit = limit.map(|l| if stacked { (l - stacked_sum).max(0.0) } else { l });
+                let mut h = 0.0f32;
+                let mut below = 0.0f32;
+                let mut first_shown = true;
+                let last_shown = c
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, b)| !(view.hide_footnote_defs && is_footnote_def_block(b)))
+                    .map(|(bi, _)| bi);
+                for (bi, b) in c.blocks.iter().enumerate() {
+                    if col_limit.is_some_and(|l| h >= l) {
+                        break;
+                    }
+                    if view.hide_footnote_defs && is_footnote_def_block(b) {
+                        continue;
+                    }
+                    let (above, after, image) =
+                        crate::blockdraw::column_block_gaps(b, font_px, marklore_core::imglayout::is_html_image_line);
+                    if !first_shown {
+                        h += above.max(below);
+                    }
+                    first_shown = false;
+                    path.steps.push(Step::Column(ci, bi));
+                    let left = col_limit.map(|l| (l - h).max(0.0));
+                    h += estimate_block_body(b, path, est, cw, view, left);
+                    path.steps.pop();
+                    below = if Some(bi) == last_shown && !image { 0.0 } else { after };
+                }
+                if below > 0.0 {
+                    h += below;
+                }
+                if stacked {
+                    stacked_sum += h;
+                } else {
+                    max_h = max_h.max(h);
+                    if limit.is_some_and(|l| max_h >= l) {
+                        return max_h;
+                    }
+                }
             }
-            if stacked { heights.into_iter().sum::<f32>() } else { heights.into_iter().fold(0.0f32, f32::max) }.max(font_px * line_height)
+            (if stacked { stacked_sum } else { max_h }).max(font_px * line_height)
         }
-        Block::Raw { kind, source, .. } => match kind {
+        Block::Raw { id, kind, source, .. } => match kind {
             RawKind::FrontMatter => 40.0,
             RawKind::Rule => font_px * 1.5,
             RawKind::Code => marklore_core::codeblock::parse(source)
-                .map_or(font_px * line_height, |code| code_card_height(source, &code, code_look(path, &code), font_px, eff_w)),
+                .map_or(font_px * line_height, |code| {
+                    code_card_height(source, &code, (view.code_look)(path, &code, Some(id.0)), est, eff_w)
+                }),
             RawKind::Table => {
                 let non_empty = source.lines().filter(|l| !l.trim().is_empty()).count();
                 let rows = non_empty.saturating_sub(1).max(1) as f32;
@@ -930,8 +1098,23 @@ fn estimate_block_body(
                     source.lines().count().max(1) as f32 * font_px * line_height
                 }
             }
-            RawKind::Quote | RawKind::IndexRun | RawKind::Other => {
-                source.lines().count().max(1) as f32 * (font_px * 0.85 * 1.5) + font_px * 0.5
+            RawKind::IndexRun => 0.0,
+            RawKind::Quote => match marklore_core::rawview::parse(RawKind::Quote, source) {
+                marklore_core::rawview::RawView::Quote(children) => {
+                    estimate_quote(&children, path, est, eff_w, view, limit)
+                }
+                _ => crate::rawdraw::raw_source_height(source, font_px, line_height, eff_w),
+            },
+            RawKind::Other => {
+                if marklore_core::footnotes::is_footnote_def_source(source) {
+                    if view.hide_footnote_defs {
+                        0.0
+                    } else {
+                        crate::blockdraw::footnote_def_height(source, font_px, eff_w)
+                    }
+                } else {
+                    crate::rawdraw::raw_source_height(source, font_px, line_height, eff_w)
+                }
             }
         },
     }
@@ -1021,7 +1204,8 @@ fn estimate_inlines_walk(
 #[cfg(test)]
 mod tests {
     use super::{
-        block_height_hint, block_height_hint_for, estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint, places,
+        EstimateStyle, EstimateView, block_height_hint, block_height_hint_in, default_details_folded,
+        estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint_in, places,
         read_only_code,
     };
     use crate::rawdraw::codetoolbar::CodeLook;
@@ -1099,13 +1283,19 @@ mod tests {
         let long = format!("```\n{}\n```", "a".repeat(2000));
         let many = format!("```rust\n{}```", "a\n".repeat(40));
         let diagram = "```mermaid\ngraph TD\nA-->B\n```";
+        let est = EstimateStyle::current(16.0, 1.7);
         let height = |source: &str, change: fn(&mut CodeLook)| {
-            let look = |_: &TextPath, block: &CodeBlock| {
+            let look = |_: &TextPath, block: &CodeBlock, _: Option<marklore_core::BlockId>| {
                 let mut look = CodeLook::read_only(block, 16.0, 0.0, 1.0);
                 change(&mut look);
                 look
             };
-            block_height_hint_for(&Block::raw(source.to_string(), RawKind::Code), TextPath::top(0), 16.0, 1.7, 680.0, &look)
+            let view = EstimateView {
+                code_look: &look,
+                details_folded: &default_details_folded,
+                hide_footnote_defs: false,
+            };
+            block_height_hint_in(&Block::raw(source.to_string(), RawKind::Code), TextPath::top(0), &est, 680.0, &view)
         };
         for (what, h, expected) in [
             ("a line that does not wrap", height(&long, |look| look.wrap = false), 67.0 + 22.176),
@@ -1133,8 +1323,17 @@ mod tests {
             ed.update(cx, |e, _| {
                 let refs: Vec<Block> = e.doc.blocks.iter().map(|entry| entry.block.clone()).collect();
                 let heights = |e: &crate::editor::Editor| {
+                    let est = EstimateStyle::current(16.0, 1.7);
+                    let look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
+                        e.code_look(path, block, id)
+                    };
+                    let view = EstimateView {
+                        code_look: &look,
+                        details_folded: &default_details_folded,
+                        hide_footnote_defs: false,
+                    };
                     [0, 1].map(|i| {
-                        block_height_hint_for(&refs[i], TextPath::top(i), 16.0, 1.7, 680.0, &|path, block| e.code_look(path, block))
+                        block_height_hint_in(&refs[i], TextPath::top(i), &est, 680.0, &view)
                     })
                 };
                 e.editable = true;
@@ -1212,16 +1411,23 @@ mod tests {
 
         let blocks = [&short_h, &long_p, &code, &table, &math, &list, &folded, &open];
         let p = places(&blocks, 16.0);
+        let look = read_only_code(16.0);
+        let view = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: false,
+        };
         let h = estimate_block_heights(
             &blocks,
             &p,
+            0..blocks.len(),
             16.0,
             1.7,
-            680.0,
+            |_, indent| (680.0 - indent).max(120.0),
             0.0,
             |_| 0.0,
             |_, anchor| super::undrawn_row_height(anchor, false, false, false),
-            &read_only_code(16.0),
+            &view,
         );
         assert_eq!(h.len(), blocks.len());
         assert!(h[0] < h[1], "short heading {:?} < long para {:?}", h[0], h[1]);
@@ -1250,27 +1456,35 @@ mod tests {
         let d = para("Trailing footnote carrier.");
         let blocks = [&a, &b, &c, &d];
         let p = places(&blocks, 16.0);
+        let look = read_only_code(16.0);
+        let view = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: false,
+        };
         let h_no_pad = estimate_block_heights(
             &blocks,
             &p,
+            0..blocks.len(),
             16.0,
             1.7,
-            680.0,
+            |_, indent| (680.0 - indent).max(120.0),
             0.0,
             |_| 0.0,
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
-            &read_only_code(16.0),
+            &view,
         );
         let h_padded = estimate_block_heights(
             &blocks,
             &p,
+            0..blocks.len(),
             16.0,
             1.7,
-            680.0,
+            |_, indent| (680.0 - indent).max(120.0),
             40.0,
             |ix| if ix == 3 { 80.0 } else { 0.0 },
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
-            &read_only_code(16.0),
+            &view,
         );
         let added = |ix: usize| f32::from(h_padded[ix] - h_no_pad[ix]);
         assert!((added(0) - 40.0).abs() < 0.001, "{}", added(0));
@@ -1423,7 +1637,14 @@ mod tests {
             ListItem::new(None, vec![para("four"), math.clone()]),
             ListItem::new(None, vec![para("five")]),
         ];
-        let hint = |i: usize| list_item_height_hint(&items, i, n, 1.7, 680.0);
+        let est = EstimateStyle::current(n, 1.7);
+        let look = read_only_code(n);
+        let view = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: false,
+        };
+        let hint = |i: usize| list_item_height_hint_in(&items, i, TextPath::top(0), &est, 680.0, &view);
         let line = hint(0);
         let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} for {b}");
         near(hint(1) - line, list_item_gap(&items[0], &items[1], rs, n));
@@ -1449,5 +1670,237 @@ mod tests {
         assert_eq!(large.idle_unmeasured(), 0);
         large.splice(10..11, 2);
         assert_eq!(large.idle_unmeasured(), 2);
+    }
+
+    #[test]
+    fn quote_columns_and_raw_arms_match_drawing_owners() {
+        let est = EstimateStyle::current(16.0, 1.7);
+        let look = read_only_code(16.0);
+        let shown_fns = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: false,
+        };
+        let hidden_fns = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: true,
+        };
+
+        // Quote uses quote_metrics padding and gap (same for Block::Quote and RawKind::Quote).
+        let qm = crate::blockdraw::quote_metrics(16.0);
+        let quote = Block::Quote(vec![para("one"), para("two")]);
+        let qh = super::block_height_hint_in(&quote, TextPath::top(0), &est, 600.0, &shown_fns);
+        let expected_q = qm.pad_y * 2.0 + 16.0 * 1.7 * 2.0 + qm.gap;
+        assert!((qh - expected_q).abs() < 0.1, "quote: {qh} vs {expected_q}");
+        let raw_q = Block::raw("> one\n>\n> two", RawKind::Quote);
+        let rqh = super::block_height_hint_in(&raw_q, TextPath::top(0), &est, 600.0, &shown_fns);
+        assert!((rqh - expected_q).abs() < 0.1, "raw quote: {rqh} vs {expected_q}");
+
+        // Columns include inter-block gaps matching column_block_gaps.
+        let cols_doc = marklore_core::Document::open(
+            "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nA\n\nB\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nC\n\n</div>\n</div>\n",
+        );
+        let ch = super::block_height_hint_in(&cols_doc.blocks[0].block, TextPath::top(0), &est, 600.0, &shown_fns);
+        let expected_col = 16.0 * 1.7 * 2.0 + 16.0;
+        assert!((ch - expected_col).abs() < 0.1, "columns: {ch} vs {expected_col}");
+
+        // IndexRun takes 0; Other footnote def respects hide_footnote_defs; plain Other uses raw_source_height.
+        let idx_run = Block::raw("<!-- index -->", RawKind::IndexRun);
+        assert_eq!(super::block_height_hint_in(&idx_run, TextPath::top(0), &est, 600.0, &shown_fns), 0.0);
+        let fn_def = Block::raw("[^1]: Footnote body", RawKind::Other);
+        assert_eq!(super::block_height_hint_in(&fn_def, TextPath::top(0), &est, 600.0, &hidden_fns), 0.0);
+        let fn_h = super::block_height_hint_in(&fn_def, TextPath::top(0), &est, 600.0, &shown_fns);
+        assert!((fn_h - crate::blockdraw::footnote_def_height("[^1]: Footnote body", 16.0, 600.0)).abs() < 0.01);
+        let other = Block::raw("line1\nline2", RawKind::Other);
+        let other_h = super::block_height_hint_in(&other, TextPath::top(0), &est, 600.0, &shown_fns);
+        assert!((other_h - crate::rawdraw::raw_source_height("line1\nline2", 16.0, 1.7, 600.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn capped_estimate_stops_early_in_a_large_list() {
+        let est = EstimateStyle::current(16.0, 1.7);
+        let look = read_only_code(16.0);
+        let view = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hide_footnote_defs: false,
+        };
+        let items: Vec<ListItem> = (0..200)
+            .map(|i| ListItem::new(None, vec![Block::raw(format!("```rust\nlet x = {i};\n```"), RawKind::Code)]))
+            .collect();
+        let list = Block::List { start: None, marker: '-', tight: false, items };
+        let capped = super::block_height_hint_capped(&list, TextPath::top(0), &est, 600.0, &view, Some(250.0));
+        let full = super::block_height_hint_in(&list, TextPath::top(0), &est, 600.0, &view);
+        assert!(capped >= 250.0, "capped={capped}");
+        assert!(capped < full * 0.1, "expected early stop well below full={full}, got {capped}");
+    }
+
+    #[cfg(feature = "shot")]
+    mod height_estimates {
+        use crate::editor::Editor;
+        use crate::editor::state_tests::test_editor;
+        use crate::modes::Mode;
+        use gpui::{Context, Entity, IntoElement, ListOffset, ParentElement, Render, Styled, VisualTestContext, Window, div, px};
+        use marklore_core::edit::TextPath;
+
+        struct Pane {
+            editor: Entity<Editor>,
+            width: f32,
+        }
+
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(div().w(px(self.width)).h_full().child(self.editor.clone()))
+            }
+        }
+
+        fn draw_frames(vcx: &mut VisualTestContext, count: usize) {
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            for _ in 0..count {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    break;
+                }
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+            }
+        }
+
+        #[test]
+        fn offscreen_rows_follow_mode_fold_wrap_and_pane_width() {
+            let mut text = String::new();
+            for i in 0..40 {
+                text.push_str(&format!("Spacer paragraph {i}.\n\n"));
+            }
+            let code_row = 40usize;
+            let wrap_row = 41usize;
+            let cols_row = 42usize;
+            text.push_str(&format!("```rust\n{}```\n\n", "a\n".repeat(40)));
+            text.push_str(&format!("```rust\n{}\n```\n\n", "w".repeat(200)));
+            text.push_str(
+                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n",
+            );
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(|_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = pane.read_with(vcx, |p, _| p.editor.clone());
+            vcx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+            draw_frames(vcx, 2);
+
+            // 1. Bare test editor opens in Read mode: off-screen 40-line code block is folded.
+            let read_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("folded code hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let read_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("code row measured").size.height));
+            assert!((read_est - read_drawn).abs() <= 24.0, "read folded: est={read_est} drawn={read_drawn}");
+
+            // 2. Scroll back to top and switch Read -> Edit: off-screen estimate grows immediately.
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                    e.set_mode(Mode::Edit, w, cx);
+                });
+            });
+            draw_frames(vcx, 2);
+            let edit_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("edit code hint").1));
+            assert!(edit_est > read_est + 200.0, "mode switch must unfold off-screen code: read={read_est} edit={edit_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let edit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("edit code measured").size.height));
+            assert!((edit_est - edit_drawn).abs() <= 24.0, "edit unfolded: est={edit_est} drawn={edit_drawn}");
+
+            // 3. Switch back to Read, unfold row 40 via code_open + reestimate_rows.
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                    e.set_mode(Mode::Read, w, cx);
+                    assert!(e.set_code_open(&TextPath::top(code_row), true));
+                    e.reestimate_rows(Some(code_row..code_row + 1), false);
+                });
+            });
+            draw_frames(vcx, 2);
+            let open_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("open code hint").1));
+            assert!((open_est - edit_est).abs() <= 1.0, "open code in Read must match Edit: open={open_est} edit={edit_est}");
+
+            // 4. Toggle wrap off on off-screen row 41.
+            let wrap_on_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap on hint").1));
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    assert!(e.set_code_wrapped(&TextPath::top(wrap_row), false));
+                    e.reestimate_rows(Some(wrap_row..wrap_row + 1), false);
+                });
+            });
+            let wrap_off_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap off hint").1));
+            assert!(wrap_off_est < wrap_on_est, "unwrapping long line must reduce estimate: on={wrap_on_est} off={wrap_off_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let wrap_off_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap off measured").size.height));
+            assert!((wrap_off_est - wrap_off_drawn).abs() <= 24.0, "wrap off: est={wrap_off_est} drawn={wrap_off_drawn}");
+
+            // 5. Resize pane narrower while columns row is off-screen.
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let cols_wide_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("wide cols hint").1));
+            pane.update(vcx, |p, cx| {
+                p.width = 360.0;
+                cx.notify();
+            });
+            draw_frames(vcx, 3);
+            let cols_narrow_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("narrow cols hint").1));
+            assert!(cols_narrow_est > cols_wide_est, "narrow pane must stack/grow columns: wide={cols_wide_est} narrow={cols_narrow_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: cols_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let cols_narrow_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("narrow cols measured").size.height));
+            assert!((cols_narrow_est - cols_narrow_drawn).abs() <= 48.0, "narrow cols: est={cols_narrow_est} drawn={cols_narrow_drawn}");
+        }
+
+        #[test]
+        fn diagram_height_before_and_after_compile_and_zoom() {
+            let mut text = String::new();
+            for i in 0..40 {
+                text.push_str(&format!("Spacer paragraph {i}.\n\n"));
+            }
+            let diag_row = 40usize;
+            text.push_str("```mermaid\ngraph TD\nA-->B\nB-->C\nC-->D\n```\n");
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(|_, cx| {
+                let editor = test_editor("Diagram.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = pane.read_with(vcx, |p, _| p.editor.clone());
+            vcx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+            // 1. Before compile finishes: assert pending placeholder estimate == first drawn height alone.
+            let pending_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("pending diagram hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            let pending_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("pending diagram measured").size.height));
+            assert!((pending_est - pending_drawn).abs() <= 1.0, "before compile: est={pending_est} drawn={pending_drawn}");
+
+            // 2. After compile finishes: record fit height, scroll away, apply 2x inline zoom,
+            //    and verify the off-screen estimate updates and matches the drawn height.
+            draw_frames(vcx, 4);
+            let fit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled diagram measured").size.height));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                assert!(crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(diag_row), Some(2.0), cx));
+            });
+            let zoomed_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("zoomed diagram hint").1));
+            assert!(zoomed_est > fit_drawn, "2x zoom must exceed fit height: fit={fit_drawn} zoomed={zoomed_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let zoomed_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("zoomed diagram measured").size.height));
+            assert!((zoomed_est - zoomed_drawn).abs() <= 1.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
+        }
     }
 }

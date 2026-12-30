@@ -843,14 +843,10 @@ impl OwnerFolds {
         let (cur_h, start_opacity, natural_h) = if let Some((h, _, nat)) = prior {
             (h.max(collapsed_h), 1.0, nat.or(known_open_h))
         } else if target_expanded {
-            // A section's collapse hint may be a viewport estimate. Its rows
-            // can also reflow while folded without changing the document.
-            // Measure the rebuilt clip on a fresh expansion, not on reversal.
-            let nat = known_open_h.or_else(|| match &key {
-                FoldKey::Section(_) => None,
-                _ => self.last_heights.get(&key).copied(),
-            });
-            (collapsed_h, 1.0, nat)
+            // A fold's rows can reflow (font size, width, reading style) while
+            // collapsed without changing the document revision. Measure the
+            // rebuilt body on a fresh expansion, not on reversal.
+            (collapsed_h, 1.0, known_open_h)
         } else {
             let open_h = known_open_h.or_else(|| self.last_heights.get(&key).copied());
             if let Some(open_h) = open_h {
@@ -2947,6 +2943,20 @@ mod tests {
         assert!(o.start(1, 0, a.clone(), true, 2, 2..3, 0.0, Some(300.0), 800.0, true));
         let res = o.step(2, 0, 0, true, Some(tick(2, 2, period)));
         assert_eq!(res.settled, vec![a]);
+    }
+
+    #[test]
+    fn expanding_details_remeasures_instead_of_reusing_stale_height() {
+        let period = Duration::from_secs_f64(1.0 / DEFAULT_REFRESH_HZ);
+        let key = FoldKey::Details(marklore_core::edit::TextPath::top(0));
+        let mut owner = OwnerFolds::default();
+        assert!(owner.start(1, 0, key.clone(), false, 0, 0..1, 0.0, Some(300.0), 800.0, true));
+        for seq in 1..=20 {
+            owner.step(1, 0, 0, true, Some(tick(seq, seq, period)));
+        }
+        assert!(owner.active.is_empty());
+        assert!(owner.start(1, 0, key.clone(), true, 0, 0..1, 0.0, None, 800.0, true));
+        assert!(owner.active[&key].frame().need_measure, "reopening details must remeasure");
     }
 
     #[test]

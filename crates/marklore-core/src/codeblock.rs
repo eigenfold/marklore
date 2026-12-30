@@ -682,9 +682,7 @@ impl Document {
 
     /// A code block of the note, or a code box lent from a raw block's reading.
     pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
-        self.code_shown_at_with(p, |_, kind, source| {
-            crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(kind, source))
-        })
+        self.code_shown_at_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     pub(crate) fn code_flat(&self, p: &TextPath) -> Option<Flat> {

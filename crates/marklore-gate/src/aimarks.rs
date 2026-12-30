@@ -612,7 +612,7 @@ impl Shell {
                         // What a selection takes in raw HTML is a text of the note like any other.
                         let mut raw_hits = positions.raw_rich(&ed.doc, at);
                         raw_hits.retain(|(raw_path, number, range)| {
-                            let selectable = ed.doc.raw_html_slots(raw_path).is_some_and(|texts| *number < texts.slots.len());
+                            let selectable = ed.raw_html_slots_cached(raw_path).is_some_and(|texts| *number < texts.slots.len());
                             if selectable {
                                 rich.push((marklore_core::Document::raw_html_path(raw_path, *number), range.clone()));
                             }
@@ -1611,7 +1611,7 @@ impl Shell {
         }
         let (text, anchor, look) = {
             let ed = editor.read(cx);
-            (ed.file_text(), ed.nav_anchor(None), review::RowLook::of(ed))
+            (ed.note_text(), ed.nav_anchor(None), review::RowLook::of(ed))
         };
         let focus = self.ai_marks.proposals.update(cx, |p, cx| {
             p.enter_review(tab_id, path, &text, Some(anchor), look, id, cx)
@@ -1647,7 +1647,7 @@ impl Shell {
             return;
         };
         let proposals = self.ai_marks.proposals.read(cx);
-        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).file_text()) {
+        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).note_text()) {
             return;
         }
         let elsewhere = window.focused(cx).filter(|focus| !proposals.review_holds(focus, cx));
@@ -1874,7 +1874,7 @@ impl Shell {
                     let tab = &self.tabs[ix];
                     tab.untitled
                         && !tab.dirty
-                        && tab.editor().is_some_and(|e| e.read(cx).file_text().is_empty())
+                        && tab.editor().is_some_and(|e| e.read(cx).note_text().is_empty())
                 };
                 if clean {
                     self.remove(ix, window, cx);
@@ -2051,7 +2051,7 @@ impl Shell {
         };
         let (before_exact, own) = {
             let e = ed.read(cx);
-            (e.file_text(), e.has_changes())
+            (e.note_text(), e.has_changes())
         };
         let plan = match self.ai_marks.proposals.read(cx).plan_finish_for(&before_exact, &prop) {
             Ok(plan) => plan,
@@ -2112,7 +2112,7 @@ impl Shell {
                 let open = shell.tabs.iter().any(|t| t.editor_id() == Some(tab_id));
                 let fits = {
                     let e = ed.read(cx);
-                    accepted_edit_fits(open, &e.file, &file_now, &e.file_text(), &before_exact)
+                    accepted_edit_fits(open, &e.file, &file_now, &e.note_text(), &before_exact)
                 };
                 if !fits {
                     shell.ai_marks.proposals.update(cx, |p, cx| p.set_busy(false, cx));
@@ -3913,6 +3913,23 @@ mod tests {
                 })
                 .unwrap();
         }
+        // Append overflow marks to whichever note group sorts second in `Store::all_marks`
+        // so both headings remain inside `panel_b` at scroll offset 0 while the panel overflows.
+        let overflow = store
+            .all_marks()
+            .unwrap()
+            .last()
+            .and_then(|v| v["file"].as_str())
+            .map(PathBuf::from)
+            .expect("second mark group");
+        store
+            .change_marks(&overflow, |list| {
+                for i in 0..20 {
+                    list.push(serde_json::json!({"id": format!("extra-{i}"), "quote": "Overflow text.", "text": "More context to overflow panel"}));
+                }
+                Ok(())
+            })
+            .unwrap();
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
@@ -4007,7 +4024,7 @@ mod tests {
         let heading = vcx.debug_bounds("ai-marks-note:b.md").expect("the heading of the marked note");
         let gone_heading = vcx.debug_bounds("ai-marks-note:gone.md").expect("the heading of the missing note");
         for at in [point(heading.left() + px(20.0), heading.bottom() + px(20.0)), gone_heading.center()] {
-            assert!(panel_b.contains(&at));
+            assert!(panel_b.contains(&at), "at={at:?} panel_b={panel_b:?} heading={heading:?} gone={gone_heading:?}");
             hover(vcx, at);
             assert_eq!(shown(vcx), None);
         }
@@ -4041,6 +4058,25 @@ mod tests {
         assert_eq!(shown(vcx), Some(Some(ContentsSurface::AiMarks)));
         vcx.simulate_event(ScrollEvent {
             position: heading.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (Some(Some(ContentsSurface::AiMarks)), true), "Ctrl+touchpad keeps card open");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: heading.center(),
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (Some(Some(ContentsSurface::AiMarks)), true), "upward wheel at top keeps card open");
+        vcx.simulate_event(ScrollEvent {
+            position: heading.center(),
             delta: ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
@@ -4048,6 +4084,14 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!((shown(vcx), has_panel(vcx)), (None, true));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.panel_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
 
         // A press on the card leaves the panel open; the card closes with it.
         hover(vcx, heading.center());

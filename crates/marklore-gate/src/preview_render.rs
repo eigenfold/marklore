@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -111,6 +111,10 @@ pub(crate) struct PreviewHost<'a> {
     pub(crate) in_footnote: Option<usize>,
     /// The folds the reader opened or closed here; any other is as the note has it.
     pub(crate) details_folds: Option<&'a HashMap<TextPath, bool>>,
+    /// Code blocks unfolded by the reader inside this preview card.
+    pub(crate) code_open: Option<&'a HashSet<TextPath>>,
+    /// Code blocks with line wrapping turned off inside this preview card.
+    pub(crate) code_unwrapped: Option<&'a HashSet<TextPath>>,
     pub(crate) prop_unfolded: bool,
     pub(crate) prop_more_open: bool,
     /// The view whose folds move here; `None` where they only show how they are.
@@ -141,6 +145,8 @@ impl<'a> PreviewHost<'a> {
             footnotes,
             in_footnote: None,
             details_folds: None,
+            code_open: None,
+            code_unwrapped: None,
             prop_unfolded: false,
             prop_more_open: false,
             folds: None,
@@ -200,8 +206,32 @@ impl BlockHost for PreviewHost<'_> {
             .into_any_element()
     }
 
-    fn code_look(&self, _path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
-        CodeLook::read_only(block, f32::from(style.size), self.viewport_h, style.page_scale)
+    fn code_look(
+        &self,
+        path: &TextPath,
+        block: &CodeBlock,
+        _id: Option<marklore_core::BlockId>,
+        style: &TextStyle,
+    ) -> CodeLook {
+        CodeLook::for_preview(
+            block,
+            self.code_open.is_some_and(|s| s.contains(path)),
+            !self.code_unwrapped.is_some_and(|s| s.contains(path)),
+            f32::from(style.size),
+            self.viewport_h,
+            style.page_scale,
+        )
+    }
+
+    fn details_folded(&self, path: &TextPath, default_folded: bool) -> bool {
+        self.details_folds
+            .and_then(|folds| folds.get(path))
+            .copied()
+            .unwrap_or(default_folded)
+    }
+
+    fn preview_peek(&self) -> Option<WeakEntity<NotePeek>> {
+        self.peek()
     }
 
     fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
@@ -291,6 +321,7 @@ impl BlockHost for PreviewHost<'_> {
                 code_highlights: Some(Rc::clone(&highlights)),
                 ..PreviewFlatElement::new(Flat::clone(&flat), path.clone(), style.clone(), self)
             };
+            let peek = self.peek();
             parts.code = Some(Box::new(move |style: &TextStyle| {
                 let shown = PreviewFlatElement {
                     style: crate::codeedit::readonly_code_style(style),
@@ -299,6 +330,7 @@ impl BlockHost for PreviewHost<'_> {
                 };
                 crate::rawdraw::codetoolbar::CodeCard {
                     editor: None,
+                    peek: peek.clone(),
                     path: text.path.clone(),
                     editable: false,
                     paint_rev: 0,

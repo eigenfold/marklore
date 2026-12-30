@@ -85,7 +85,6 @@ pub fn with_image_entry(
     mut items: Vec<MenuEntry>,
     in_table: bool,
     editable: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
     if in_table {
         return items;
@@ -95,7 +94,7 @@ pub fn with_image_entry(
         label: t("插入图片"),
         shortcut: "",
         action: CtxAction::InsertImage,
-        disabled: !editable || composing,
+        disabled: !editable,
     };
     let at = items
         .iter()
@@ -545,7 +544,7 @@ impl Editor {
         if s.path != e.path
             || self.doc.is_code(&s.path)
             || self.doc.is_frontmatter(&s.path)
-            || self.doc.is_local_raw_block(&s.path)
+            || self.is_local_raw_block_cached(&s.path)
             || self.doc.is_math_display(&s.path)
             || !marklore_core::clipboard::is_paste_link_url(text)
         {
@@ -1012,7 +1011,7 @@ impl Editor {
         };
         let path = match self.node_selection() {
             Some(Some(path)) if textless(path) => path.clone(),
-            None if self.anchor.is_none() && self.doc.flat(&self.caret.path).is_none() => self.caret.path.clone(),
+            None if self.anchor.is_none() && self.flat_cached(&self.caret.path).is_none() => self.caret.path.clone(),
             _ => return None,
         };
         self.checkpoint_isolated();
@@ -1101,9 +1100,9 @@ mod tests {
 
     #[test]
     fn context_menu_includes_insert_image_outside_tables() {
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let with_tbl = with_table_entries(base.clone(), false, true, false);
-        let items = with_image_entry(with_tbl, false, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let with_tbl = with_table_entries(base.clone(), false, true);
+        let items = with_image_entry(with_tbl, false, true);
         let labels: Vec<&str> = items
             .iter()
             .map(|e| match e {
@@ -1115,8 +1114,8 @@ mod tests {
         assert_eq!(find_entry_by_name(&items, "插入图片"), Some(1));
         assert_eq!(find_entry_by_name(&items, "insert-image"), Some(1));
 
-        let in_tbl = with_table_entries(base, true, true, false);
-        let in_tbl_with_img = with_image_entry(in_tbl.clone(), true, true, false);
+        let in_tbl = with_table_entries(base, true, true);
+        let in_tbl_with_img = with_image_entry(in_tbl.clone(), true, true);
         assert_eq!(in_tbl_with_img.len(), in_tbl.len());
     }
 

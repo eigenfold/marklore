@@ -85,7 +85,7 @@ pub enum TableSpot {
 
 /// Table context-menu entries grouped into compact submenus so the top-level
 /// menu has at most 3 dividers, plus `插入表格` outside tables.
-pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<MenuEntry> {
+pub fn table_entries(in_table: bool, editable: bool) -> Vec<MenuEntry> {
     use TableAction::*;
     let item = |a: TableAction| {
         let (id, label, _) = a.names();
@@ -94,13 +94,13 @@ pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<Men
             label,
             shortcut: "",
             action: CtxAction::Table(a),
-            disabled: !editable || composing,
+            disabled: !editable,
         }
     };
     if !in_table {
         return vec![item(InsertTable)];
     }
-    let disabled = !editable || composing;
+    let disabled = !editable;
     vec![
         MenuEntry::Submenu {
             id: "ctx-table-rows-cols",
@@ -128,12 +128,12 @@ pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<Men
 
 /// The menu with the table entries put after the link entries (Electron's
 /// place) and before cut, copy, paste and select all, after a line.
-pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: bool, composing: bool) -> Vec<MenuEntry> {
+pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: bool) -> Vec<MenuEntry> {
     let at = items
         .iter()
         .position(|e| matches!(e, MenuEntry::Item { action: CtxAction::Cut, .. }))
         .unwrap_or(items.len());
-    let mut block = table_entries(in_table, editable, composing);
+    let mut block = table_entries(in_table, editable);
     block.push(MenuEntry::Separator);
     items.splice(at..at, block);
     items
@@ -273,9 +273,9 @@ impl Editor {
         let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev()) else {
             return false;
         };
-        let open = self.doc.open_raw_block();
+        let open = self.doc.open_raw_block_id();
         self.doc = ready.doc;
-        self.doc.set_open_raw_block(open);
+        self.doc.set_open_raw_block_id(open);
         self.caret = ready.caret;
         true
     }
@@ -337,7 +337,7 @@ impl Editor {
         cell: Option<(TextPath, usize, usize)>,
         hit: Option<&TextPath>,
     ) -> (Vec<MenuEntry>, Option<TableSpot>) {
-        let items = with_table_entries(items, cell.is_some(), self.editable, self.marked.is_some());
+        let items = with_table_entries(items, cell.is_some(), self.editable);
         let spot = match cell {
             Some((path, row, col)) => TableSpot::Cell { path, row, col },
             None => TableSpot::After(hit.cloned().unwrap_or_else(|| {
@@ -521,8 +521,8 @@ mod tests {
 
     #[test]
     fn table_entries_in_electrons_order_before_the_edit_entries() {
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let in_table_menu = with_table_entries(base.clone(), true, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let in_table_menu = with_table_entries(base.clone(), true, true);
         assert_eq!(
             labels(&in_table_menu),
             ["行与列", "列对齐", "删除表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
@@ -534,17 +534,17 @@ mod tests {
         assert!(divider_count <= 3, "expected <= 3 top-level dividers, got {divider_count}");
 
         assert_eq!(
-            labels(&with_table_entries(base, false, true, false)),
+            labels(&with_table_entries(base, false, true)),
             ["插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
         // After the link entries.
-        let with_link = build_entries_with_link(true, true, true, false, None, true);
+        let with_link = build_entries_with_link(true, true, true, None, true);
         assert_eq!(
-            labels(&with_table_entries(with_link, false, true, false)),
+            labels(&with_table_entries(with_link, false, true)),
             ["添加链接…", "---", "插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
         // A note opened read-only: shown, not usable.
-        let off = table_entries(true, false, false);
+        let off = table_entries(true, false);
         assert!(off.iter().all(|e| matches!(
             e,
             MenuEntry::Separator | MenuEntry::Item { disabled: true, .. } | MenuEntry::Submenu { disabled: true, .. }
@@ -554,8 +554,8 @@ mod tests {
     #[test]
     fn every_table_action_is_reachable_via_submenu_or_top_level() {
         use TableAction::*;
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let menu = with_table_entries(base, true, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let menu = with_table_entries(base, true, true);
         for action in [RowAbove, RowBelow, ColumnLeft, ColumnRight, AlignLeft, AlignCenter, AlignRight, DeleteRow, DeleteColumn, DeleteTable] {
             assert!(
                 find_entry_path(&menu, action.alias()).is_some(),
@@ -646,5 +646,46 @@ mod tests {
             assert!(!placed.steps.is_empty(), "table escaped top-level for {src:?}");
             assert!(doc.table_cells(&placed).is_some());
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn commit_prepared_table_paste_keeps_open_raw_block_by_id_after_shift() {
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::editor::state_tests::test_style();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                "TablePaste.md".into(),
+                "Top\n\n<div>raw</div>\n\n<div>raw</div>\n".into(),
+                None,
+                style,
+                "test",
+                18,
+                std::path::PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                e.open_raw_block(TextPath::top(1), w, cx);
+                let raw_id = e.doc.open_raw_block_id();
+                assert!(raw_id.is_some());
+                let mut shifted = e.doc.clone();
+                let tbl = marklore_core::Block::raw(
+                    marklore_core::table::NEW_TABLE,
+                    marklore_core::RawKind::Table,
+                );
+                shifted.blocks.insert(0, Entry::new(tbl, None));
+                let mut prepared = Some(PreparedTablePaste {
+                    doc: shifted,
+                    caret: Caret { path: TextPath { block: 0, steps: vec![], cell: Some((0, 0)) }, at: 0 },
+                    doc_rev: e.doc_rev(),
+                });
+                assert!(e.commit_prepared_table_paste(&mut prepared));
+                assert_eq!(e.doc.open_raw_block_id(), raw_id);
+                assert_eq!(e.doc.open_raw_block(), Some(TextPath::top(2)));
+            });
+        });
     }
 }

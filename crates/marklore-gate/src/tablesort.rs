@@ -141,7 +141,7 @@ impl TableSorts {
         walk_blocks(doc, |_, block, _| {
             #[cfg(test)]
             LOOKED_AT.set(LOOKED_AT.get() + 1);
-            if let Block::Raw { id, kind: RawKind::Table, source } = block
+            if let Block::Raw { id, kind: RawKind::Table, source, .. } = block
                 && self.sorted.get(&id.get()).is_some_and(|sort| sort.text == *source)
             {
                 alive.insert(id.get());
@@ -174,7 +174,7 @@ thread_local! {
 
 fn id_and_source<'a>(doc: &'a Document, table: &TextPath) -> Option<(BlockId, &'a str)> {
     match doc.node(table) {
-        Some(Block::Raw { id, kind: RawKind::Table, source }) => Some((id.get(), source)),
+        Some(Block::Raw { id, kind: RawKind::Table, source, .. }) => Some((id.get(), source)),
         _ => None,
     }
 }
@@ -361,7 +361,7 @@ mod tests {
         sorts.follow(doc);
         let mut paths = Vec::new();
         walk_blocks(doc, |path, block, _| {
-            if let Block::Raw { id, kind: RawKind::Table, source } = block
+            if let Block::Raw { id, kind: RawKind::Table, source, .. } = block
                 && sorts.sorted.get(&id.get()).is_some_and(|s| s.text == *source)
             {
                 paths.push(path.clone());
@@ -392,13 +392,24 @@ mod tests {
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(0)]);
         doc = adopt(&mut doc, &format!("{OTHER}\n{NAMES}"));
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(1)]);
-        let table = doc.blocks[1].block.clone();
-        doc.blocks[1].block = Block::Quote(vec![table]);
-        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(1) };
+        doc = adopt(&mut doc, &format!("> {}\n", NAMES.trim_end().replace('\n', "\n> ")));
+        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(0) };
         assert_eq!(sorted(&doc, &mut sorts), [inside]);
         let gone = Document::open(OTHER);
         assert!(sorted(&gone, &mut sorts).is_empty());
         assert_eq!(sorts.version(), 2);
+
+        // Point 7: a unique table moved into a quote keeps its sort even when
+        // another table replaces its old top-level slot.
+        let mut doc = Document::open(&format!("{NAMES}\nMid\n"));
+        let mut sorts = TableSorts::default();
+        sort_names(&mut sorts, &doc, 0);
+        let moved = adopt(
+            &mut doc,
+            &format!("{OTHER}\nMid\n\n> {}\n", NAMES.trim_end().replace('\n', "\n> ")),
+        );
+        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(2) };
+        assert_eq!(sorted(&moved, &mut sorts), [inside]);
     }
 
     /// Of two tables with the same text, the one that was sorted stays sorted

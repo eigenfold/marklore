@@ -463,10 +463,10 @@ pub(crate) fn is_sync_dirty(
 pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
     is_sync_dirty(
         e.is_dirty(),
-        e.marked.is_some(),
+        e.marked.is_some() || e.has_composition_before(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
-        e.has_index_inline_edit(),
+        e.has_pending_index_input(),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
         e.modes.source_pending(),
     ) || e.image_box_typed(cx)
@@ -594,7 +594,7 @@ pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> boo
 pub fn uncovered_targets<'a>(
     want: &BTreeSet<(PathBuf, bool)>,
     reports_hidden: bool,
-    targets: impl Iterator<Item = (&'a Path, TargetRule, bool, u64, bool)>,
+    targets: impl Iterator<Item = (&'a Path, TargetRule, Option<bool>, u64, bool)>,
 ) -> BTreeMap<(PathBuf, TargetRule), TargetExpect> {
     let watched: Vec<(String, bool)> = want.iter().map(|(w, recursive)| (watch_key(w), *recursive)).collect();
     let mut out: BTreeMap<(PathBuf, TargetRule), TargetExpect> = BTreeMap::new();
@@ -914,7 +914,7 @@ impl Shell {
             .collect();
         tabs.extend(self.nav_history.paths().into_iter().map(|p| (p, false, Vec::new())));
         let mut want = desired_disk_watches(&roots, &tabs);
-        let index_targets: Vec<(PathBuf, TargetRule, bool, u64, bool)> = self
+        let index_targets: Vec<(PathBuf, TargetRule, Option<bool>, u64, bool)> = self
             .tabs
             .iter()
             .filter_map(|t| t.editor())
@@ -933,7 +933,7 @@ impl Shell {
                     .map(|f| (f, false)),
             );
         }
-        let all_targets: Vec<(&Path, TargetRule, bool, u64, bool)> = index_targets
+        let all_targets: Vec<(&Path, TargetRule, Option<bool>, u64, bool)> = index_targets
             .iter()
             .map(|(p, rule, was, obs_gen, via)| (p.as_path(), rule.clone(), *was, *obs_gen, *via))
             .chain(
@@ -1555,7 +1555,7 @@ impl Shell {
         if !self.disk.conflicts.contains_key(&id) {
             return;
         }
-        if ed.read(cx).title_edit().is_some_and(|te| te.queued) {
+        if ed.read(cx).title_edit().is_some_and(|te| te.renaming()) {
             self.show_toast(t("正在改名，暂未加载磁盘版本"), false, cx);
             return;
         }
@@ -1622,7 +1622,7 @@ impl Shell {
                         revision(e, cx) != confirmed,
                         e.modes.source_pending(),
                         e.has_active_input_blocking_reload(cx),
-                        e.title_edit().is_some_and(|te| te.queued),
+                        e.title_edit().is_some_and(|te| te.renaming()),
                     )
                 };
                 if stale_rev || source_pending || blocked_input {
@@ -1661,7 +1661,7 @@ impl Shell {
     /// "另存我的副本": opens Save As prefilled with the note's folder and name,
     /// as Electron's `save(true, doc)` (`src/document-sync.js:187-189`).
     pub(crate) fn conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_l3_modal(cx) || self.tree_dialog.is_some() {
+        if self.blocks_shell_keys(cx) {
             return;
         }
         let Some(ix) = self.active else { return };
@@ -1875,7 +1875,7 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
                     Some(_) => "shown",
                     None => "none",
                 };
-                let text = e.file_text();
+                let text = e.note_text();
                 let head: String = text.chars().take(60).collect::<String>().replace('\n', "⏎");
                 let watched = s.disk.watcher.as_ref().map(|w| w.watched().len()).unwrap_or(0);
                 format!(
@@ -1985,7 +1985,7 @@ mod tests {
         cx.run_until_parked();
         shell.update(&mut cx, |s, _, cx| {
             assert!(!s.disk.differs(id));
-            assert_eq!(s.tabs[s.index_of(id).unwrap()].editor().unwrap().read(cx).file_text(), "fresh\n");
+            assert_eq!(s.tabs[s.index_of(id).unwrap()].editor().unwrap().read(cx).note_text(), "fresh\n");
         }).unwrap();
     }
 
@@ -2424,7 +2424,7 @@ mod tests {
         for reports_hidden in [true, false] {
             let polled = uncovered_targets(
                 &want, reports_hidden,
-                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
+                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, Some(*was), 1, false)),
             );
             let expected: &[(&str, bool)] = if reports_hidden {
                 &[
@@ -2617,27 +2617,27 @@ mod tests {
         let polled = uncovered_targets(
             &want, true,
             [
-                (p.as_path(), TargetRule::Badge, false, 1, false),
-                (p.as_path(), TargetRule::Badge, true, 2, false),
+                (p.as_path(), TargetRule::Badge, Some(false), 1, false),
+                (p.as_path(), TargetRule::Badge, Some(true), 2, false),
             ]
             .into_iter(),
         );
         let mut known = HashMap::new();
         assert_eq!(
-            crate::watch::target_changes(&mut known, &polled, |_, _| (true, false)),
+            crate::watch::target_changes(&mut known, &polled, |_, _| (Some(true), false)),
             vec![crate::watch::Change { path: p.clone(), action: Action::Added }]
         );
         let polled_rev = uncovered_targets(
             &want, true,
             [
-                (p.as_path(), TargetRule::Badge, true, 1, false),
-                (p.as_path(), TargetRule::Badge, false, 2, false),
+                (p.as_path(), TargetRule::Badge, Some(true), 1, false),
+                (p.as_path(), TargetRule::Badge, Some(false), 2, false),
             ]
             .into_iter(),
         );
         let mut known_rev = HashMap::new();
         assert_eq!(
-            crate::watch::target_changes(&mut known_rev, &polled_rev, |_, _| (false, false)),
+            crate::watch::target_changes(&mut known_rev, &polled_rev, |_, _| (Some(false), false)),
             vec![crate::watch::Change { path: p, action: Action::Removed }]
         );
     }
@@ -3001,8 +3001,8 @@ mod tests {
         let polled = uncovered_targets(
             &want, true,
             [
-                (via.as_path(), rule.clone(), true, 1, true),
-                (normal.as_path(), rule.clone(), true, 1, false),
+                (via.as_path(), rule.clone(), Some(true), 1, true),
+                (normal.as_path(), rule.clone(), Some(true), 1, false),
             ]
             .into_iter(),
         );
@@ -3089,7 +3089,7 @@ mod tests {
         cx.run_until_parked();
         let (follow_after_edit, checks_after_edit, text_after_edit) = shell
             .update(&mut cx, |s, _, cx| {
-                let text = s.editor().unwrap().read(cx).file_text();
+                let text = s.editor().unwrap().read(cx).note_text();
                 (s.disk.follow_disk_calls, s.disk.disk_checks, text)
             })
             .unwrap();
@@ -3144,12 +3144,12 @@ mod tests {
                 assert_ne!(ed.read(cx).saved_rev(), rev);
                 std::fs::write(&note, text(3)).unwrap();
                 s.apply_disk_read(ed.entity_id(), note.clone(), rev, Disk::Text(text(1)), w, cx);
-                ed.read(cx).file_text()
+                ed.read(cx).note_text()
             })
             .unwrap();
         assert_eq!(shown, text(2));
         cx.run_until_parked();
-        let shown = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).file_text()).unwrap();
+        let shown = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).note_text()).unwrap();
         assert_eq!(shown, text(3));
     }
 
@@ -3187,7 +3187,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         let (checks_after, text) = shell
-            .update(&mut cx, |s, _, cx| (s.disk.disk_checks, s.editor().unwrap().read(cx).file_text()))
+            .update(&mut cx, |s, _, cx| (s.disk.disk_checks, s.editor().unwrap().read(cx).note_text()))
             .unwrap();
         assert_eq!(checks_after, checks_before);
         assert_eq!(text, "# Note\n\nv1\n");
@@ -3379,9 +3379,9 @@ mod tests {
                 );
 
                 let c_ed = s.hydrate_tab(c_ix, w, cx).unwrap();
-                assert_eq!(c_ed.read(cx).file_text(), "# Clean\n");
+                assert_eq!(c_ed.read(cx).note_text(), "# Clean\n");
                 let d_ed = s.hydrate_tab(d_ix, w, cx).unwrap();
-                assert_eq!(d_ed.read(cx).file_text(), "# Draft\n\nunsaved\n");
+                assert_eq!(d_ed.read(cx).note_text(), "# Draft\n\nunsaved\n");
                 assert!(s.tabs[d_ix].dirty);
                 assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
 
@@ -3412,7 +3412,7 @@ mod tests {
                 assert!(s.tabs[gd_pos].untitled);
                 assert!(s.tabs[gd_pos].dirty);
                 assert_eq!(
-                    s.tabs[gd_pos].editor().unwrap().read(cx).file_text(),
+                    s.tabs[gd_pos].editor().unwrap().read(cx).note_text(),
                     "# Gone Draft\n\nkeep me\n"
                 );
 
@@ -3526,13 +3526,13 @@ mod tests {
                 assert_eq!(s.tabs[a_ix].lazy_state().unwrap().path, a);
                 assert_eq!(s.tabs[b_ix].path, b);
                 assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file, b);
-                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file_text(), "# New B\n");
+                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).note_text(), "# New B\n");
                 let sess = s.capture_session(cx).unwrap();
                 let saved_paths: Vec<_> = sess.tabs.iter().map(|t| t.path.clone()).collect();
                 assert!(saved_paths.contains(&a) && saved_paths.contains(&b), "{saved_paths:?}");
                 assert!(!saved_paths.contains(&a_bak) && !saved_paths.contains(&b_bak), "{saved_paths:?}");
                 let a_ed = s.hydrate_tab(a_ix, w, cx).unwrap();
-                assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
+                assert_eq!(a_ed.read(cx).note_text(), "# New A\n");
             })
             .unwrap();
         drop(cx);
@@ -3620,7 +3620,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 assert_eq!(s.tabs[0].path, a);
                 assert_eq!(a_ed.read(cx).file, a);
-                assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
+                assert_eq!(a_ed.read(cx).note_text(), "# New A\n");
             })
             .unwrap();
 
@@ -3649,7 +3649,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 assert_eq!(s.tabs[1].path, b);
                 assert_eq!(b_ed.read(cx).file, b);
-                assert_eq!(b_ed.read(cx).file_text(), "# B\n\nunsaved\n");
+                assert_eq!(b_ed.read(cx).note_text(), "# B\n\nunsaved\n");
                 assert!(s.disk.conflicts.contains_key(&b_ed.entity_id()));
             })
             .unwrap();
@@ -3706,7 +3706,7 @@ mod tests {
                 assert!(s.disk.held_batch.is_none());
                 assert_eq!(s.tabs[3].path, d_moved);
                 assert_eq!(d_ed.read(cx).file, d_moved);
-                assert_eq!(d_ed.read(cx).file_text(), "# D\n\nunsaved\n");
+                assert_eq!(d_ed.read(cx).note_text(), "# D\n\nunsaved\n");
                 assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
             })
             .unwrap();
@@ -3794,7 +3794,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 assert_eq!(s.tabs[0].path, a);
                 assert_eq!(a_ed.read(cx).file, a);
-                assert_eq!(a_ed.read(cx).file_text(), "# A\n");
+                assert_eq!(a_ed.read(cx).note_text(), "# A\n");
                 assert!(s.disk.missing.contains(&a_ed.entity_id()));
             })
             .unwrap();
@@ -3818,7 +3818,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 assert_eq!(s.tabs[1].path, dirty);
                 assert_eq!(dirty_ed.read(cx).file, dirty);
-                assert_eq!(dirty_ed.read(cx).file_text(), "# Dirty\n\nunsaved\n");
+                assert_eq!(dirty_ed.read(cx).note_text(), "# Dirty\n\nunsaved\n");
                 assert!(s.disk.missing.contains(&dirty_ed.entity_id()));
             })
             .unwrap();

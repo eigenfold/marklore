@@ -13,6 +13,8 @@ mod hover;
 mod load;
 mod render;
 mod slots;
+mod title;
+pub(crate) use title::{RenameFollow, RenameRequest, TitleEditState};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "shot"))]
@@ -185,18 +187,12 @@ pub(crate) struct FolderInfo {
     pub(super) by_name: FolderNames,
     pub(crate) excerpts: HashMap<String, String>,
     pub(crate) asked: HashSet<String>,
-    pub(crate) statuses: HashMap<String, bool>,
+    statuses: HashMap<String, load::StatusCheckOutcome>,
     pub(crate) checking: HashSet<String>,
-    /// The folders linked deeper than a direct child (#T308), by status key:
-    /// loaded with the status checks, kept until re-checked.
-    pub(crate) linked_folders: HashMap<String, LinkedFolder>,
     /// The path each status key checks, lowercased: a change there, inside
     /// the folder or not, checks it again (#T349); the path itself, `file_only`,
-    /// the monotonic observation generation for target polling (#T358, #T368),
-    /// and whether a directory ancestor under a library root is a link.
-    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
-    /// The resolved on-disk path for each present status key, keeping disk spelling.
-    pub(crate) resolved_targets: HashMap<String, PathBuf>,
+    /// and the observation generation of its last published result.
+    status_targets: HashMap<String, (String, PathBuf, bool, u64)>,
     pub(crate) version: u64,
 }
 
@@ -225,9 +221,7 @@ impl FolderInfo {
             asked: HashSet::new(),
             statuses: HashMap::new(),
             checking: HashSet::new(),
-            linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
-            resolved_targets: HashMap::new(),
             version: 0,
         }
     }
@@ -241,6 +235,25 @@ impl FolderInfo {
             removed = true;
         }
         removed
+    }
+
+    fn resolved(&self, key: &str) -> Option<&PathBuf> {
+        match &self.statuses.get(key)?.probe {
+            TargetProbe::Found { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    fn linked(&self, key: &str) -> Option<&LinkedFolder> {
+        self.statuses.get(key)?.linked.as_ref()
+    }
+
+    fn present(&self, key: &str) -> Option<bool> {
+        match &self.statuses.get(key)?.probe {
+            TargetProbe::Found { .. } => Some(true),
+            TargetProbe::Missing => Some(false),
+            TargetProbe::Ambiguous => None,
+        }
     }
 
     pub(super) fn set_children(&mut self, children: Vec<FolderChild>) {
@@ -274,7 +287,8 @@ pub(crate) struct SubfolderInfo {
     pub(crate) status: LoadStatus,
     pub(crate) folder_path: PathBuf,
     pub(crate) index_path: Option<PathBuf>,
-    pub(crate) index_text: Option<String>,
+    pub(crate) index_scan: Option<std::sync::Arc<IndexScan>>,
+    live_scan: Option<std::sync::Arc<IndexScan>>,
     pub(crate) items: Vec<FolderChild>,
     pub(super) by_name: FolderNames,
     pub(crate) seeded_tree_gen: Option<u64>,
@@ -287,7 +301,8 @@ impl SubfolderInfo {
             status: LoadStatus::Loading,
             folder_path,
             index_path: None,
-            index_text: None,
+            index_scan: None,
+            live_scan: None,
             items: Vec::new(),
             by_name: FolderNames::default(),
             seeded_tree_gen: None,
@@ -436,6 +451,11 @@ pub(crate) enum IndexSlot {
         block_ix: Option<usize>,
     },
     Entry(Box<EntryRowData>),
+    Body {
+        block_ix: Option<usize>,
+        level: usize,
+        text: String,
+    },
     NewPageRow {
         level: usize,
         ancestor_rails: Vec<(usize, String)>,
@@ -461,66 +481,13 @@ impl IndexSlot {
     pub(crate) fn block_ix(&self) -> Option<usize> {
         match self {
             Self::Prose { block_ix, .. } => Some(*block_ix),
-            Self::RunHeader { block_ix, .. }
+            Self::Body { block_ix, .. }
+            | Self::RunHeader { block_ix, .. }
             | Self::RunFooter { block_ix, .. }
             | Self::NewPageRow { block_ix, .. } => *block_ix,
             Self::Entry(r) => r.block_ix,
             _ => None,
         }
-    }
-}
-
-pub(crate) struct TitleEditState {
-    /// The row the field is in while its entry is `listed`.
-    pub(crate) ix_id: String,
-    /// Whether the entry is in the page's list. Without it the field stands above the list.
-    pub(crate) listed: bool,
-    /// The list the entry was last seen in, its place there, and its title when the field opened.
-    pub(crate) seen: Rc<index_list::IndexScan>,
-    pub(crate) entry_index: usize,
-    pub(crate) entry_title: String,
-    /// What the field opened with, in writable form (`index_list::writable_title`).
-    pub(crate) orig_writable: Option<String>,
-    pub(crate) draft: String,
-    /// True while a note/folder rename for this title is queued or awaiting confirmation.
-    pub(crate) queued: bool,
-    /// The kind of row the title is in.
-    pub(crate) kind: crate::indexrow::RowKind,
-    pub(crate) input: Entity<FindInput>,
-    pub(crate) _left_subs: [Subscription; 2],
-}
-
-impl TitleEditState {
-    /// Where the entry stands in `now`. None when it is not there for certain, or has another
-    /// title than when the field opened.
-    pub(super) fn place_in(&self, now: &index_list::IndexScan) -> Option<usize> {
-        let at = index_list::same_entry(&self.seen, self.entry_index, now)?;
-        (now.entries[at].title == self.entry_title).then_some(at)
-    }
-
-    /// The entry is at `at` of `now`. The place it was last seen at stays when it is nowhere,
-    /// so that it is found when it comes back.
-    pub(super) fn stand_at(&mut self, at: Option<usize>, now: &Rc<index_list::IndexScan>) {
-        self.listed = at.is_some();
-        if let Some(at) = at {
-            self.ix_id = slots::own_row_id(now.entries[at].line);
-            self.entry_index = at;
-            self.seen = now.clone();
-        }
-    }
-
-    /// The new writable title in `typed`; None when it is empty or folds to what the field opened with.
-    pub(super) fn new_title(&self, typed: &str) -> Option<String> {
-        let next = index_list::writable_title(typed)?;
-        (Some(next.as_str()) != self.orig_writable.as_deref()).then_some(next)
-    }
-
-    pub(super) fn has_typed(&self) -> bool {
-        self.new_title(&self.draft).is_some()
-    }
-
-    pub(super) fn is_in_row(&self, ix_id: &str) -> bool {
-        self.listed && self.ix_id == ix_id
     }
 }
 
@@ -867,9 +834,8 @@ impl IndexViewState {
             f.asked.clear();
             f.excerpts.clear();
             f.statuses.clear();
+            f.status_targets.clear();
             f.checking.clear();
-            f.linked_folders.clear();
-            f.resolved_targets.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();
@@ -903,7 +869,6 @@ impl IndexViewState {
                 info.excerpts.clear();
                 info.asked.clear();
                 info.statuses.clear();
-                info.resolved_targets.clear();
                 info.checking.clear();
                 info.version += 1;
                 self.excerpt_queue.clear();
@@ -1014,7 +979,6 @@ impl IndexViewState {
                         f.excerpts.clear();
                         f.asked.clear();
                         f.statuses.clear();
-                        f.resolved_targets.clear();
                         f.checking.clear();
                         f.version += 1;
                     }
@@ -1040,7 +1004,6 @@ impl IndexViewState {
                         if dir_lowers.iter().any(|d| d == &f_low) {
                             f.stale = true;
                             f.statuses.clear();
-                            f.resolved_targets.clear();
                             f.checking.clear();
                             f.version += 1;
                             root_touched = true;
@@ -1049,7 +1012,6 @@ impl IndexViewState {
                             // prepared may hold the descendant's listing from before.
                             f.stale = true;
                             f.statuses.clear();
-                            f.resolved_targets.clear();
                             f.checking.clear();
                             for c in &mut f.children {
                                 if c.directory {
@@ -1215,7 +1177,7 @@ const PREP_CHANGES_MAX: usize = 1024;
 fn stale_status_keys(info: &FolderInfo, changed: Option<&[String]>) -> Vec<String> {
     info.status_targets
         .iter()
-        .filter(|(_, (t, _, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
+        .filter(|(_, (t, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -1359,6 +1321,43 @@ pub(super) fn strip_library_prefix(root: &Path, path: &Path) -> Option<PathBuf> 
     }
 }
 
+/// One match for the preload walk and the drawn row, including whether the
+/// containing folder has actually been listed.
+fn match_entry<'a>(
+    entry: &index_list::IndexListEntry,
+    key: &str,
+    info: Option<&'a FolderInfo>,
+    sub: Option<&'a SubfolderInfo>,
+    nested: bool,
+) -> (Option<&'a FolderChild>, bool, bool) {
+    let listing = if nested {
+        sub.filter(|s| s.status == LoadStatus::Ready).map(|s| (&s.by_name, s.items.as_slice()))
+    } else {
+        info.filter(|f| f.status == LoadStatus::Ready).map(|f| (&f.by_name, f.children.as_slice()))
+    };
+    let direct = listing.zip(entry.name.as_deref()).map(|((names, items), n)| {
+        names.resolve(n).map(|ix| &items[ix])
+    });
+    let child = direct.as_ref().and_then(|m| match m {
+        index_list::FolderMatch::One(c) => Some(*c),
+        _ => None,
+    });
+    let ambiguous = matches!(direct, Some(index_list::FolderMatch::Ambiguous))
+        || info.and_then(|f| f.statuses.get(key)).is_some_and(|o| o.probe == TargetProbe::Ambiguous);
+    let checked_missing = info.and_then(|f| f.present(key)) == Some(false);
+    let missing = entry.address.target.place == Place::Relative && !ambiguous && (
+        if explicit_folder_index_name(&entry.href).is_some() {
+            checked_missing || (listing.is_some() && entry.name.is_some() && child.is_none())
+        } else if let Some(name) = &entry.name {
+            listing.is_some() && child.is_none() && !index_list::is_attachment(name)
+        } else {
+            listing.is_some() && checked_missing
+        }
+    );
+    let folder = index_list::folder_entry(&entry.href, |_| child.is_some_and(|c| c.directory));
+    (child, missing, folder)
+}
+
 /// Three-way result of probing an index-page link target on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetProbe {
@@ -1369,7 +1368,7 @@ pub(crate) enum TargetProbe {
 
 /// Evaluates an index-page link target on disk using `folders`, keeping
 /// `Ambiguous` distinct from `Missing`.
-pub(super) fn probe_index_link_target_in(
+pub(crate) fn probe_index_link_target_in(
     folders: &mut treeops::Listings,
     library_root: Option<&Path>,
     path: &Path,
@@ -1734,7 +1733,7 @@ impl Editor {
         self.restore(snap, cx);
         if let Some(before) = before {
             let change = index_list::difference(&before, &self.written_text());
-            actions::lead_title_edit(self, &before, change.as_ref());
+            actions::lead_title_edit(self, &before, change.as_ref(), cx);
         }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
@@ -2105,13 +2104,10 @@ impl Editor {
     }
 
     pub(crate) fn try_index_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.is_index_view() {
-            return false;
-        }
         if actions::cancel_index_inline_edits(self, true, window, cx) {
             return true;
         }
-        if self.index_view.as_mut().is_some_and(IndexViewState::close_relocate) {
+        if self.is_index_view() && self.index_view.as_mut().is_some_and(IndexViewState::close_relocate) {
             cx.notify();
             return true;
         }
@@ -2377,25 +2373,18 @@ impl Editor {
     /// The paths this index page's link marks checked, with their rule,
     /// observed status, observation generation, and whether a directory
     /// ancestor under a library root is a link (#T358, #T368).
-    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64, bool)> {
+    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, Option<bool>, u64, bool)> {
         let Some(f) = self.index_view.as_ref().filter(|_| self.is_index_view()).and_then(|ix| ix.folder.as_ref()) else {
             return Vec::new();
         };
         f.status_targets
             .iter()
-            .filter_map(|(key, (_, path, file_only, obs_gen, via_link))| {
-                f.statuses.get(key).map(|&was| {
-                    (
-                        path.clone(),
-                        crate::watch::TargetRule::IndexLink {
-                            library_root: self.library_root.clone(),
-                            file_only: *file_only,
-                        },
-                        was,
-                        *obs_gen,
-                        *via_link,
-                    )
-                })
+            .filter_map(|(key, (_, path, file_only, obs_gen))| {
+                use crate::watch::TargetRule;
+                let outcome = f.statuses.get(key)?;
+                let library_root = self.library_root.clone();
+                let rule = TargetRule::IndexLink { library_root, file_only: *file_only };
+                Some((path.clone(), rule, f.present(key), *obs_gen, outcome.via_link))
             })
             .collect()
     }
@@ -2821,19 +2810,26 @@ impl Editor {
         self.unfinished_index_title().is_some()
     }
 
-    pub(crate) fn reconcile_title_edit_after_replace(&mut self) {
-        actions::reconcile_title_edit_after_replace(self);
+    /// Typed on the page and not handed in yet. A frozen title belongs to its rename.
+    pub(crate) fn has_pending_index_input(&self) -> bool {
+        matches!(self.unfinished_index_title(), Some(s) if s != UnfinishedTitle::Renaming)
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
+    }
+
+    pub(crate) fn reconcile_title_edit_after_replace(&mut self, cx: &mut Context<Self>) {
+        actions::reconcile_title_edit_after_replace(self, cx);
     }
 
     pub(crate) fn settle_index_rename(
         &mut self,
-        input_id: gpui::EntityId,
+        request: &RenameRequest,
         committed: bool,
         focus_field: bool,
+        follow: Option<RenameFollow<'_>>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        actions::settle_index_rename(self, input_id, committed, focus_field, window, cx)
+        actions::settle_index_rename(self, request, committed, focus_field, follow, window, cx)
     }
 
     /// The title being typed whose entry is not in the list, for the place above the list.

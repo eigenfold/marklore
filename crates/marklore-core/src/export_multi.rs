@@ -17,7 +17,7 @@ use crate::export::{
     render_markdown_body, render_properties_card_with_title_mode, resolve_exported_fragment,
     skip_event, with_export_events,
 };
-use crate::htmltarget::ExportedTargets;
+use crate::htmltarget::HtmlTargets;
 use crate::slug::{HeadingTable, heading_text_with_image_alt};
 
 #[path = "export_folder.rs"]
@@ -953,7 +953,7 @@ pub(crate) struct PrescannedNote {
     pub(crate) doc: Option<crate::Document>,
     pub(crate) footnote_index: Option<crate::footnotes::FootnoteIndex>,
     pub(crate) footnote_ref_counts: Vec<u32>,
-    pub(crate) html_targets: ExportedTargets,
+    pub(crate) html_targets: HtmlTargets,
 }
 
 pub(crate) fn prescan_note(
@@ -984,7 +984,7 @@ pub(crate) fn prescan_note(
         .iter()
         .map(|e| e.refs.len() as u32)
         .collect();
-    let html_targets = ExportedTargets::of(&doc);
+    let html_targets = HtmlTargets::of(&doc);
     let title_source =
         resolve_note_title(front, leading_title(&doc), note.index_label.as_deref(), &fallback_name);
     let min_body_heading = with_export_events(rest_src, |events| {
@@ -1293,7 +1293,7 @@ pub fn export_multi_html_document_with_assets(
                     note_src: Some(&pre.markdown),
                     note_doc: Some(doc),
                     footnote_index: note_footnotes[note_idx].take(),
-                    own_html_targets: ExportedTargets::default(),
+                    own_html_targets: HtmlTargets::default(),
                     headings: Vec::new(),
                     warnings: std::mem::take(&mut warnings),
                     left_out_images,

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use marklore_core::edit::{TextPath, frontmatter_field_texts};
+use marklore_core::edit::{Step, TextPath, frontmatter_field_texts};
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
@@ -414,7 +414,6 @@ fn index_entries() {
             assert_eq!(seen(index_list::scan_index(&edited)), after, "{what}: {edited}");
         }
         // Renaming and removing each unique local note entry works identically.
-        let twins = treeops::CaseTwins::read::<&Path>([]);
         for i in 0..want.len() {
             let entry = &scan.entries[i];
             let edit = index_list::remove_entry(text, i).unwrap_or_else(|| panic!("remove {what} [{i}] returned None"));
@@ -441,27 +440,8 @@ fn index_entries() {
                 "remove prefix bytes {what} [{i}]"
             );
             if entry.children.is_empty() {
-                let mut exp = String::from(scan.bom);
-                let mut lines: Vec<(&str, &str)> = scan
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, _)| *k < entry.line || *k > entry.end_line)
-                    .map(|(_, l)| (l.text.as_str(), l.eol.as_str()))
-                    .collect();
-                let len = lines.len();
-                for (_, eol) in lines.iter_mut().take(len.saturating_sub(1)) {
-                    if eol.is_empty() {
-                        *eol = scan.eol;
-                    }
-                }
-                if let Some((_, last_eol)) = lines.last_mut() {
-                    *last_eol = "";
-                }
-                for (t, eol) in lines {
-                    exp.push_str(t);
-                    exp.push_str(eol);
-                }
+                let tail = scan.lines.get(entry.end_line + 1).map_or(text.len(), |l| l.start);
+                let exp = format!("{}{}", &text[..prefix_bytes], &text[tail..]);
                 assert_eq!(edit.text, exp, "remove leaf bytes {what} [{i}]");
             } else {
                 let tail_start_line = entry.end_line + 1;
@@ -496,19 +476,19 @@ fn index_entries() {
         }
         for i in (0..want.len()).filter(|&k| want[k].1.ends_with(".md")) {
             let target = want[i].1;
-            let same_ci = want.iter().filter(|e| e.1.to_lowercase() == target.to_lowercase()).count();
-            if same_ci == 1 {
-                let renamed = treeops::rename_in_index(text, Path::new("/lib"), target, "renamed-target.md", &twins, Some("Renamed")).unwrap();
-                let r_names: Vec<_> = index_list::scan_index(&renamed)
-                    .entries
-                    .into_iter()
-                    .map(|e| (e.depth, e.name.unwrap_or_default(), e.title))
-                    .collect();
-                let mut exp: Vec<_> = want.iter().map(|&(d, n, t)| (d, n.to_string(), t.to_string())).collect();
-                exp[i].1 = "renamed-target.md".to_string();
-                exp[i].2 = "Renamed".to_string();
-                assert_eq!(r_names, exp, "rename {what}: {renamed}");
-            }
+            let twins = want.iter().map(|e| e.1)
+                .filter(|&other| other != target && other.to_lowercase() == target.to_lowercase())
+                .fold(no_twins(), |twins, other| twins.with(Path::new("/lib"), other));
+            let renamed = treeops::rename_in_index(text, Path::new("/lib"), target, "renamed-target.md", &twins, Some("Renamed")).unwrap();
+            let r_names: Vec<_> = index_list::scan_index(&renamed)
+                .entries
+                .into_iter()
+                .map(|e| (e.depth, e.name.unwrap_or_default(), e.title))
+                .collect();
+            let mut exp: Vec<_> = want.iter().map(|&(d, n, t)| (d, n.to_string(), t.to_string())).collect();
+            exp[i].1 = "renamed-target.md".to_string();
+            exp[i].2 = "Renamed".to_string();
+            assert_eq!(r_names, exp, "rename {what}: {renamed}");
             let by_name = treeops::remove_entry(text, target)
                 .unwrap_or_else(|| panic!("treeops::remove_entry {what} ({target}) returned None"));
             let exact_idx = index_list::entry_of(&scan.entries, target).unwrap();
@@ -566,6 +546,73 @@ fn index_entries() {
     }
 }
 
+#[test]
+fn whole_index_edits() {
+    let dir = fresh("index-edits");
+    let root = dir.join("lib");
+    fs::create_dir(&root).unwrap();
+    for name in ["a.md", "b.md", "c.md", "d.md", "new.md"] {
+        fs::write(root.join(name), "").unwrap();
+    }
+    for row in rows(include_str!("fixtures/rules/index-edits.tsv")) {
+        let [before, name, action, after, outline] = row[..] else { panic!("{row:?}") };
+        for eol in ["\n", "\r\n"] {
+            for last in ["", eol] {
+                let page = |s| written(s).replace('\n', eol) + last;
+                let text = page(before);
+                let want = page(after);
+                let scan = index_list::scan_index(&text);
+                let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                let i = at(name);
+                use index_list::Place;
+                let edit = match action {
+                    "title" => index_list::retitle_entry(&text, i, "New"),
+                    "address" => index_list::relink_entry(&text, i, "new.md"),
+                    "remove" => index_list::remove_entry(&text, i),
+                    "insert" => index_list::insert_entry(&text, "New", "new.md", Some(i), Place::Into),
+                    "in" => index_list::indent_entry(&text, i),
+                    "out" => index_list::outdent_entry(&text, i),
+                    "after-a" => index_list::move_entry(&text, i, at("a.md"), Place::After),
+                    _ => panic!("{row:?}"),
+                }.unwrap();
+                assert_eq!(edit.text, want, "{row:?}");
+                let entries = index_list::scan_index(&edit.text).entries;
+                let got: Vec<_> = entries.iter().map(|e| {
+                    format!("{}:{}", e.title, e.parent.map_or("-", |p| entries[p].title.as_str()))
+                }).collect();
+                assert_eq!(got.join(" "), outline, "{row:?}");
+                for e in &scan.entries {
+                    if action == "remove" && e.index == i {
+                        assert_eq!(edit.entry_map.map(i), None);
+                    } else {
+                        let new = &entries[edit.entry_map.map(e.index).unwrap()];
+                        assert_eq!(new.title, if action == "title" && e.index == i { "New" } else { &e.title });
+                    }
+                }
+                let tree = match action {
+                    "title" => treeops::rename_in_index(&text, &root, name, name, &no_twins(), Some("New")),
+                    "address" => treeops::rename_in_index(&text, &root, name, "new.md", &no_twins(), Some("A")),
+                    "remove" => treeops::remove_entry(&text, name),
+                    "insert" => treeops::insert_entry(&text, "new.md", false, Some("New"), Some(name)),
+                    _ => {
+                        let op = match action {
+                            "in" => treeops::IndexEdit::Indent,
+                            "out" => treeops::IndexEdit::Outdent,
+                            "after-a" => treeops::IndexEdit::Drop { target: "a.md".into(), place: Place::After },
+                            _ => unreachable!(),
+                        };
+                        let path = root.join("SUMMARY.md");
+                        fs::write(&path, &text).unwrap();
+                        treeops::edit_tree_index(&root, &root, name, &op, &HashMap::new(), &dir.join("backups")).unwrap();
+                        Some(fs::read_to_string(path).unwrap())
+                    }
+                };
+                assert_eq!(tree.unwrap(), want, "{row:?}");
+            }
+        }
+    }
+}
+
 /// The whole index after one entry moved, on the index page and in the tree.
 #[test]
 fn index_moves() {
@@ -577,7 +624,7 @@ fn index_moves() {
         fs::write(root.join(name), "x\n").unwrap();
     }
     for row in rows(table) {
-        let [text, name, how, other, after] = row[..] else { panic!("{row:?}") };
+        let [text, name, how, other, after, outline] = row[..] else { panic!("{row:?}") };
         let (text, after) = (&written(text), written(after));
         let entries = index_list::scan_index(text).entries;
         let at = |name| index_list::entry_of(&entries, name).unwrap();
@@ -617,6 +664,11 @@ fn index_moves() {
             None => text.clone(),
         };
         assert_eq!(page_text, after, "{row:?}");
+        let moved = index_list::scan_index(&page_text).entries;
+        let parents: Vec<_> = moved.iter().map(|e| {
+            format!("{}:{}", e.title, e.parent.map_or("-", |p| moved[p].title.as_str()))
+        }).collect();
+        assert_eq!(parents.join(" "), outline, "{row:?}");
         let index = root.join("_目录.md");
         fs::write(&index, text).unwrap();
         treeops::edit_tree_index(&root, &root, name, &tree, &HashMap::new(), &backups).unwrap();
@@ -813,7 +865,7 @@ fn line_ends() {
         if way == "move" {
             let want = [
                 ("Done/A.md", own("A", "A", "A.md", "../Refs.md")),
-                ("_目录.md", index.replace("- [A](A.md)\r\n", "")),
+                ("_目录.md", index.replace("(A.md)", "(Done/A.md)")),
             ];
             check_line_ends(&root, &backups, out, "Done/A.md", &want, &before);
         } else {
@@ -1429,11 +1481,14 @@ fn html_anchors() {
             .collect();
         let doc = Document::open(&md);
         let taken = ctxanchor::collect_taken_anchor_ids(&doc);
-        let badges: Vec<String> = (0..doc.blocks.len()).flat_map(|b| backlinks::block_anchor_ids(&doc, b)).collect();
+        let places = htmltarget::HtmlTargets::of(&doc);
+        let placed = |name: &str| places.iter().find(|(n, _)| *n == name).map(|(_, place)| place.path.block);
+        let block = backlinks::block_for_line_col(&doc, &md, line, 1).unwrap();
         let big = format!("{md}\n\n{filler}\n");
         for (name, id) in &wanted {
             assert!(taken.contains(*name), "{what}: {name} is free");
-            assert!(badges.iter().any(|b| b == name), "{what}: no badge for {name} in {badges:?}");
+            assert_eq!(placed(name), Some(block), "{what}: the block of {name}");
+            assert!(htmltarget::block_has_target(&doc.blocks[block].block), "{what}: no badge for {name}");
             assert!(preview == "full" || htmltarget::html_has_target(&md, name), "{what}: {name} not read");
             match preview_scan::slice_for_preview(&big, Some(name)) {
                 preview_scan::ScanResult::Slice(s) => {
@@ -1446,7 +1501,7 @@ fn html_anchors() {
         }
         if no != "-" {
             assert!(!taken.contains(no), "{what}: {no} is taken");
-            assert!(!badges.iter().any(|b| b == no), "{what}: badge for {no}");
+            assert_eq!(placed(no), None, "{what}: badge for {no}");
             assert_eq!(
                 preview_scan::slice_for_preview(&big, Some(no)),
                 preview_scan::ScanResult::FallbackFull,
@@ -1455,7 +1510,7 @@ fn html_anchors() {
             none.push((ix, no.to_string()));
         }
         // A note's own links, in its own page.
-        let own: String = wanted.iter().map(|(name, _)| format!(" [own](#{name})")).collect();
+        let own: String = wanted.iter().map(|(name, _)| format!(" [to {name}](#{name})")).collect();
         let html = export::export_html_document(
             &format!("{md}\n\nlinks{own}\n"),
             &export::ExportOptions { name: "main.md".into(), ..Default::default() },
@@ -1466,7 +1521,10 @@ fn html_anchors() {
         .html;
         for (name, id) in &wanted {
             assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{what}: id {id} in {html}");
-            assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">own</a>")), "{what}: link to {name} in {html}");
+            assert!(
+                html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to {name}</a>")),
+                "{what}: link to {name} in {html}"
+            );
         }
         let path = src_dir.join(format!("r{ix}.md"));
         fs::write(&path, &md).unwrap();
@@ -1531,6 +1589,46 @@ fn html_anchors() {
             "folder: r{ix}#{name} in {links_html}"
         );
     }
+}
+
+/// A heading and an element may have one name: the first of them has it in
+/// the note, its export and the index of links alike. A name as earlier
+/// versions copied it still leads to its element.
+#[test]
+fn the_first_of_one_name_has_it() {
+    use marklore_core::{htmltarget::{HtmlTargets, Spot}, slug};
+    let element = "<a id=\"new\" name=\"old\"></a>x";
+    for (md, wanted) in [
+        (format!("## Old\n\n{element}\n"), "old"),
+        (format!("{element}\n\n## Old\n"), "new"),
+    ] {
+        let doc = Document::open(&md);
+        let headings = slug::HeadingTable::from_doc(&doc);
+        let targets = HtmlTargets::of(&doc);
+        let first = match targets.spot(&headings, "old") {
+            Some(Spot::Heading(h)) => h.id.clone(),
+            Some(Spot::Element(place)) => place.id.clone(),
+            None => panic!("{md}"),
+        };
+        assert_eq!(first, wanted, "{md}");
+        let html = exported(&format!("{md}\n[go](#old)\n"));
+        assert!(html.contains(&format!("<a href=\"#{wanted}\" rel=\"noreferrer\">go</a>")), "{html}");
+    }
+    let doc = Document::open("<a id=\"a&amp;b\"></a>x\n");
+    let targets = HtmlTargets::of(&doc);
+    assert_eq!(targets.by_old_name("a&amp;b").map(|place| place.id.as_str()), Some("a&b"));
+    assert_eq!(targets.by_old_name("a&b"), None);
+}
+
+fn exported(md: &str) -> String {
+    export::export_html_document(
+        md,
+        &export::ExportOptions { name: "main.md".into(), ..Default::default() },
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+    )
+    .unwrap()
+    .html
 }
 
 fn assert_unique_footnote_targets(html: &str, label: &str) {
@@ -2026,6 +2124,174 @@ fn code_blocks() {
         let texts = rawview::raw_texts_cached(RawKind::Code, &source);
         let slot = texts.get(0).unwrap_or_else(|| panic!("{what}: expected raw text slot"));
         assert_eq!((slot.lang.as_deref(), slot.flat.text.as_str()), (want_lang, want_text.as_str()), "{what}");
+    }
+}
+
+/// Raw-block judgement (`image_line`, `raw_html_*`, `local_raw`, `cell_path`,
+/// `is_folded_away`, `reveal_folds`, `flat`, `is_raw_block_open`) through both
+/// uncached `Document` methods and `*_with` backed by a per-block cache.
+#[test]
+fn raw_blocks() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let parse_bool = |s: &str, case: &str| match s {
+        "true" => true,
+        "false" => false,
+        other => panic!("{case}: invalid bool {other:?}"),
+    };
+    let parse_kind = |s: &str, case: &str| match s {
+        "html" => RawKind::Html,
+        "other" => RawKind::Other,
+        "rule" => RawKind::Rule,
+        other => panic!("{case}: invalid kind {other:?}"),
+    };
+    let parse_cell = |s: &str, base: &TextPath, case: &str| {
+        if s == "none" {
+            None
+        } else {
+            let (r, c) = s.split_once(',').unwrap_or_else(|| panic!("{case}: invalid cell {s:?}"));
+            Some(TextPath {
+                cell: Some((r.parse().unwrap(), c.parse().unwrap())),
+                ..base.clone()
+            })
+        }
+    };
+
+    let table = include_str!("fixtures/rules/raw-blocks.tsv");
+    for row in rows(table) {
+        let [
+            case,
+            kind_s,
+            nested_s,
+            source_s,
+            image_line_s,
+            atom_s,
+            block_s,
+            local_s,
+            has_slots_s,
+            slot_idx_s,
+            slot_text_s,
+            cell_s,
+            folded_s,
+            what,
+        ] = row[..]
+        else {
+            panic!("{row:?}");
+        };
+        let kind = parse_kind(kind_s, case);
+        let nested = parse_bool(nested_s, case);
+        let source = written(source_s);
+        let want_image = parse_bool(image_line_s, case);
+        let want_atom = parse_bool(atom_s, case);
+        let want_block = parse_bool(block_s, case);
+        let want_local = parse_bool(local_s, case);
+        let want_has_slots = parse_bool(has_slots_s, case);
+        let slot_idx: usize = slot_idx_s.parse().unwrap();
+        let want_slot_text = written(slot_text_s);
+        let want_folded = parse_bool(folded_s, case);
+
+        let raw = Block::raw(source.clone(), kind);
+        let top = if nested { Block::Quote(vec![raw]) } else { raw };
+        let mut doc = Document::open("");
+        doc.blocks = vec![Entry::new(top, None)];
+        let p = if nested {
+            TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None }
+        } else {
+            TextPath::top(0)
+        };
+        let sp = Document::raw_html_path(&p, slot_idx);
+        let want_cell = parse_cell(cell_s, &p, case);
+
+        let cache: RefCell<HashMap<TextPath, Rc<rawview::RawTexts>>> = RefCell::new(HashMap::new());
+        let misses = Cell::new(0usize);
+        let read = |rp: &TextPath, k: RawKind, src: &str| {
+            if let Some(hit) = cache.borrow().get(rp) {
+                return Rc::clone(hit);
+            }
+            misses.set(misses.get() + 1);
+            let parsed = Document::read_raw_texts_with_refs(doc.ref_defs_arc(), k, src);
+            cache.borrow_mut().insert(rp.clone(), Rc::clone(&parsed));
+            parsed
+        };
+
+        assert_eq!(doc.is_html_image_line_with(&p, read), want_image, "{case} ({what}): image_line_with");
+        assert_eq!(doc.is_html_image_line(&p), want_image, "{case} ({what}): image_line");
+        assert_eq!(doc.is_raw_html_atom_with(&p, read), want_atom, "{case} ({what}): atom_with");
+        assert_eq!(doc.is_raw_html_atom(&p), want_atom, "{case} ({what}): atom");
+        assert_eq!(doc.is_raw_html_block_with(&p, read), want_block, "{case} ({what}): block_with");
+        assert_eq!(doc.is_raw_html_block(&p), want_block, "{case} ({what}): block");
+        assert_eq!(doc.is_local_raw_block_with(&p, read), want_local, "{case} ({what}): local_with");
+        assert_eq!(doc.is_local_raw_block(&p), want_local, "{case} ({what}): local");
+        assert_eq!(doc.raw_html_has_text_slots_with(&p, read), want_has_slots, "{case} ({what}): has_slots_with");
+        assert_eq!(doc.raw_html_has_text_slots(&p), want_has_slots, "{case} ({what}): has_slots");
+        assert_eq!(doc.raw_html_slot_with(&sp, read).is_some(), want_atom, "{case} ({what}): raw_html_slot_with");
+        assert_eq!(doc.raw_html_slot(&sp).is_some(), want_atom, "{case} ({what}): raw_html_slot");
+        assert_eq!(doc.cell_path_with(&sp, read), want_cell, "{case} ({what}): cell_path_with");
+        assert_eq!(doc.cell_path(&sp), want_cell, "{case} ({what}): cell_path");
+        assert_eq!(doc.is_folded_away_with(&sp, read), want_folded, "{case} ({what}): is_folded_away_with");
+        assert_eq!(doc.is_folded_away(&sp), want_folded, "{case} ({what}): is_folded_away");
+
+        let info_with = doc.raw_html_slot_info_with(&sp, read);
+        let info = doc.raw_html_slot_info(&sp);
+        assert_eq!(
+            info_with.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
+            info.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
+            "{case} ({what}): raw_html_slot_info",
+        );
+        if want_atom && !want_slot_text.is_empty() {
+            assert_eq!(info.as_ref().map(|(_, _, s)| s.flat.text.as_str()), Some(want_slot_text.as_str()), "{case} ({what}): slot text");
+            assert_eq!(doc.flat_with(&sp, read).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat_with");
+            assert_eq!(doc.flat(&sp).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat");
+        }
+        let text_with = doc.raw_text_at_with(&sp, read);
+        let text = doc.raw_text_at(&sp);
+        assert_eq!(
+            text_with.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.clone())),
+            text.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.clone())),
+            "{case} ({what}): raw_text_at",
+        );
+        if !want_slot_text.is_empty() {
+            assert_eq!(
+                text.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.as_str())),
+                Some(want_slot_text.as_str()),
+                "{case} ({what}): raw_text_at text",
+            );
+        }
+        assert!(misses.get() <= 1, "{case} ({what}): cache missed {} times", misses.get());
+
+        if want_folded {
+            let mut d_cached = doc.clone();
+            let refs = std::sync::Arc::clone(d_cached.ref_defs_arc());
+            let reveal_read = |rp: &TextPath, k: RawKind, src: &str| {
+                if let Some(hit) = cache.borrow().get(rp) {
+                    return Rc::clone(hit);
+                }
+                let parsed = Document::read_raw_texts_with_refs(&refs, k, src);
+                cache.borrow_mut().insert(rp.clone(), Rc::clone(&parsed));
+                parsed
+            };
+            assert!(d_cached.reveal_folds_with(&sp, reveal_read), "{case} ({what}): reveal_folds_with");
+            assert!(!d_cached.is_folded_away_with(&sp, reveal_read), "{case} ({what}): unhidden after reveal_folds_with");
+
+            let mut d_plain = doc.clone();
+            assert!(d_plain.reveal_folds(&sp), "{case} ({what}): reveal_folds");
+            assert!(!d_plain.is_folded_away(&sp), "{case} ({what}): unhidden after reveal_folds");
+        }
+
+        if !nested {
+            let mut d_open = doc.clone();
+            d_open.set_open_raw_block(Some(p.clone()));
+            let want_open = want_local;
+            assert_eq!(d_open.is_raw_block_open(&p), want_open, "{case} ({what}): is_raw_block_open");
+            assert_eq!(d_open.is_raw_block_open_with(&p, read), want_open, "{case} ({what}): is_raw_block_open_with");
+            if want_open {
+                assert_eq!(d_open.raw_html_slot_with(&sp, read), None, "{case} ({what}): open slot hidden");
+                assert_eq!(d_open.raw_text_at_with(&sp, read).map(|_| ()), None, "{case} ({what}): open text_at hidden");
+                assert_eq!(d_open.flat_with(&p, read).map(|f| f.text), Some(source.clone()), "{case} ({what}): open flat");
+                assert_eq!(d_open.flat(&p).map(|f| f.text), Some(source), "{case} ({what}): open flat uncached");
+            }
+        }
     }
 }
 

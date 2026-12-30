@@ -81,6 +81,11 @@ impl TemplateInput {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> &gpui::ScrollHandle {
+        &self.scroll
+    }
+
     fn current_step(&self, ui: crate::shell_style::UiScale) -> crate::shell_style::typography::TypeStep {
         match self.kind {
             InputKind::Template => ui.sm,
@@ -189,6 +194,7 @@ impl TemplateInput {
 
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.drag.stop();
         let norm = crate::settings::normalize_property_template(&text);
         if self.buf.text == norm {
             return;
@@ -363,6 +369,10 @@ impl TemplateInput {
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
+        if key == "escape" && !mods.modified() && self.drag.stop() {
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" && self.marked.is_some() {
             self.cancel_composition(window, cx);
             cx.stop_propagation();

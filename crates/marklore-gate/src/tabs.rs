@@ -163,8 +163,7 @@ impl Tab {
     pub(crate) fn open_draft_text(&self, cx: &App) -> Option<String> {
         match &self.body {
             TabBody::Editor(ed) => {
-                let e = ed.read(cx);
-                e.has_changes().then(|| e.file_text())
+                ed.read(cx).open_page_draft()
             }
             TabBody::Lazy(st) => (!self.untitled && !st.generated)
                 .then(|| st.file_draft.as_ref().filter(|fd| fd.text != fd.base).map(|fd| fd.text.clone()))
@@ -176,7 +175,7 @@ impl Tab {
     /// The live in-memory text of a file-backed tab if present without loading from disk.
     pub(crate) fn in_memory_text(&self, cx: &App) -> Option<String> {
         match &self.body {
-            TabBody::Editor(ed) => Some(ed.read(cx).file_text()),
+            TabBody::Editor(ed) => Some(ed.read(cx).written_text()),
             TabBody::Lazy(st) => (!self.untitled && !st.generated)
                 .then(|| st.file_draft.as_ref().map(|fd| fd.text.clone()))
                 .flatten(),
@@ -503,7 +502,7 @@ impl Shell {
                     continue;
                 }
                 let applied_pair = if let Some(ed_ent) = tab.editor().cloned() {
-                    let live_before = ed_ent.read(cx).file_text();
+                    let live_before = ed_ent.read(cx).page_text();
                     let applied = ed_ent.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
                     skipped_conflicts += applied.skipped_conflicts;
                     Some((live_before, applied))

@@ -800,6 +800,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
         if t.mode != e.modes.mode {
             e.set_mode(t.mode, window, cx);
         }
+        e.reestimate_rows(None, false);
         if let Some(ix) = &mut e.index_view {
             ix.mark_dirty();
         }
@@ -830,7 +831,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                 src.update(cx, |s, _| s.scroll_to_offset_quiet(at));
             }
         }
-        if e.doc.is_folded_away(&e.caret.path) {
+        if e.is_folded_away_cached(&e.caret.path) {
             for k in 0..e.caret.path.steps.len() {
                 if let Step::Details(i) = e.caret.path.steps[k] {
                     let direct_summary = i == 0 && k + 1 == e.caret.path.steps.len();
@@ -858,10 +859,6 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                     }
                 }
             }
-        }
-        let n = e.list.item_count();
-        if n > 0 {
-            e.list.remeasure_items(0..n);
         }
         cx.notify();
     });
@@ -1398,6 +1395,8 @@ impl Shell {
         untitled: bool,
         cx: &mut Context<Self>,
     ) {
+        let open = self.has_shell_modal(cx);
+        editor.update(cx, |e, cx| e.sync_shell_modal(open, None, cx));
         let observer = self.observe_editor(&editor, cx);
         let tab = &mut self.tabs[ix];
         tab.path = path;
@@ -1949,11 +1948,9 @@ impl Shell {
         self.tree_menu = None;
         self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
-        }
         self.disk.closing = true;
         self.disk.quit_prompt = Some(prompt);
+        self.sync_shell_modal_open(Some(window), cx);
         self.message = None;
         self.dialog_focus.sync(true, &self.focus, window, cx);
         cx.notify();
@@ -1967,14 +1964,14 @@ impl Shell {
     ) {
         let Some(prompt) = self.disk.quit_prompt.take() else { return };
         self.dialog_focus.sync(false, &self.focus, window, cx);
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-        }
+        self.sync_shell_modal_open(None, cx);
         match choice {
             QuitChoice::Cancel => {
                 self.disk.closing = false;
                 self.disk.quit_after_close = false;
-                self.restore_focus(window, cx);
+                if !self.has_l3_modal(cx) {
+                    self.restore_focus(window, cx);
+                }
                 cx.notify();
             }
             // The question before was about the notes alone.

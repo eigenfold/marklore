@@ -167,7 +167,7 @@ pub(super) fn try_step(
             let target = {
                 let ed = handle.read(cx)?;
                 if let Some(t) = ed.title_edit() {
-                    Some(t.input.clone())
+                    Some(t.input().clone())
                 } else {
                     ed.index_view
                         .as_ref()
@@ -557,7 +557,7 @@ pub(super) async fn open_trace(
     loop {
         let idle = cx.update(|cx| {
             let Ok(shell) = root.read(cx) else { return true };
-            if shell.tree_ops_busy() {
+            if shell.tree_ops_running() {
                 return false;
             }
             let Some(ed_ent) = shell.editor() else { return true };
@@ -637,7 +637,7 @@ pub(super) async fn wait_idle(
     loop {
         let ready = cx.update(|cx| {
             let Ok(shell) = root.read(cx) else { return true };
-            if shell.tree_ops_busy() {
+            if shell.tree_ops_running() {
                 return false;
             }
             let Some(ed_ent) = shell.editor() else { return true };

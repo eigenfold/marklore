@@ -225,7 +225,7 @@ pub(crate) fn script_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut 
                 let ed = tab.editor().ok_or("active tab has no editor")?;
                 let tab_id = ed.entity_id();
                 let path = (!tab.untitled).then_some(tab.path.as_path());
-                let text = ed.read(cx).file_text();
+                let text = ed.read(cx).note_text();
                 let prop = shell
                     .ai_marks
                     .proposals
@@ -401,7 +401,7 @@ fn proposals_state(shell: &Shell, cx: &App) -> Value {
         "reason_scope": reason_scope,
         "busy": props.busy(),
         "note_dirty": ed.as_ref().is_some_and(|e| e.has_changes()),
-        "note_text": ed.as_ref().map(|e| e.file_text()),
+        "note_text": ed.as_ref().map(|e| e.note_text()),
         "active_path": shell.active_path().map(|p| p.to_string_lossy().into_owned()),
         "tab_count": shell.tabs.len(),
     })

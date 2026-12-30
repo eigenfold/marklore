@@ -16,7 +16,7 @@ use crate::export::{
     escape_html, render_markdown_body, render_properties_card,
     render_properties_card_with_title_mode, resolve_exported_fragment, validate_css,
 };
-use crate::htmltarget::ExportedTargets;
+use crate::htmltarget::HtmlTargets;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
 use crate::linktarget::{LinkTarget, Place};
@@ -1104,7 +1104,7 @@ pub(crate) fn stage_html_folder_with_assets(
             note_src: Some(&markdown),
             note_doc: Some(doc),
             footnote_index: note_footnotes[note_idx].take(),
-            own_html_targets: ExportedTargets::default(),
+            own_html_targets: HtmlTargets::default(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
             left_out_images,
@@ -1232,7 +1232,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 .iter()
                 .map(|e| e.refs.len() as u32)
                 .collect();
-            let idx_html_targets = ExportedTargets::of(&idx_doc);
+            let idx_html_targets = HtmlTargets::of(&idx_doc);
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let link = LinkTarget::read(raw_href);
@@ -1297,7 +1297,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 note_src: Some(&idx_md),
                 note_doc: Some(idx_doc),
                 footnote_index: Some(idx_fn_index),
-                own_html_targets: ExportedTargets::default(),
+                own_html_targets: HtmlTargets::default(),
                 headings: Vec::new(),
                 warnings: std::mem::take(&mut warnings),
                 left_out_images,

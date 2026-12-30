@@ -40,6 +40,9 @@ use savebase::SaveBaseline;
 #[cfg(test)]
 #[path = "editor_state_tests.rs"]
 pub(crate) mod state_tests;
+#[cfg(all(test, feature = "shot"))]
+#[path = "editor_raw_inner_tests.rs"]
+mod raw_inner_tests;
 
 #[path = "editor_events.rs"]
 mod events;
@@ -168,7 +171,7 @@ pub struct Editor {
     /// Where the pointer is while a drag is above or below the note's view
     /// (the view scrolls that way, the selection following).
     pub(crate) autoscroll: Option<Point<Pixels>>,
-    autoscroll_task: Option<gpui::Task<()>>,
+    autoscroll_frame: bool,
     /// The IME composition in the caret's block.
     pub marked: Option<Range<usize>>,
     composition_before: Option<Composition>,
@@ -220,8 +223,7 @@ pub struct Editor {
     pub(crate) prop_key_input: Entity<crate::find::FindInput>,
     pub(crate) prop_value_input: Entity<crate::find::FindInput>,
     pub(crate) modal_dialog: Option<crate::dialog::ModalDialog>,
-    /// Still `pub(crate)` because `export_ui.rs` and `tabbar_ext.rs` (other branches) write it directly.
-    pub(crate) shell_modal_open: bool,
+    shell_modal_open: bool,
     pub(crate) chrome_insets: Rc<std::cell::Cell<crate::shell_style::ChromeInsets>>,
     pub(crate) note_top_inset: Pixels,
     pub(crate) dialog_focus: crate::dialog::DialogFocus,
@@ -449,7 +451,7 @@ impl Editor {
             picked_inline: false,
             dragging: false,
             autoscroll: None,
-            autoscroll_task: None,
+            autoscroll_frame: false,
             reveal: 0,
             upstream: false,
             places,
@@ -556,8 +558,13 @@ impl Editor {
             drag: Default::default(),
             last_post_img_state: (false, 0),
         };
-        crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights());
+        ed.modes.folds.set_owner_id(cx.entity_id());
         ed.modes_opened(cx);
+        if ed.is_index_view() {
+            crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights(0..ed.doc.blocks.len()));
+        } else {
+            ed.reestimate_rows(None, false);
+        }
         #[cfg(feature = "shot")]
         {
             let editor_id = cx.entity_id();
@@ -588,9 +595,9 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
-        if self.is_diff() || self.has_active_input(cx) {
+        if self.is_diff() || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
-                text: if self.is_diff() { self.saved_text().clone() } else { self.file_text() },
+                text: if self.is_diff() { self.saved_text().clone() } else { self.page_text() },
                 applied_edits: Vec::new(),
                 skipped_conflicts: if self.is_diff() { 0 } else { patch.edits.len() },
             };
@@ -598,7 +605,7 @@ impl Editor {
         if !self.modes.is_source() && !self.modes.sync_echo_guard.get() {
             self.commit_pending_source(cx);
         }
-        let live_text = self.file_text();
+        let live_text = self.page_text();
         let applied = marklore_core::treeops::apply_draft_patch_preserving_edits(&live_text, patch);
         if applied.applied_edits.is_empty() {
             return applied;
@@ -616,6 +623,7 @@ impl Editor {
             self.undo.init_shadow(&self.doc, true, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
+            self.reconcile_title_edit_after_replace(cx);
             self.on_find_doc_edited(cx);
             cx.notify();
             return applied;
@@ -678,14 +686,14 @@ impl Editor {
         let old_hi = old.blocks.len() - tail;
         let new_hi = new.len() - tail;
         if !self.editable {
-            self.clear_raw_block_open();
+            self.doc.set_open_raw_block(None);
         } else if old_open.as_ref() == Some(&self.caret.path)
-            && let Some(new_open) = self.raw_block_open()
+            && let Some(new_open) = self.doc.open_raw_block()
         {
             self.caret.path = new_open;
         }
         self.caret = sanitize_caret(&self.doc, self.caret.clone());
-        self.dragging = false;
+        self.stop_drag();
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
@@ -705,6 +713,7 @@ impl Editor {
         self.upstream = false;
         self.sync_list_after_replace(lo, old_hi, new_hi);
         self.settle();
+        self.reconcile_title_edit_after_replace(cx);
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -747,9 +756,7 @@ impl Editor {
             window.focus(&self.focus, cx);
         }
         self.bubble.clear_shown();
-        self.dragging = false;
-        self.autoscroll = None;
-        self.autoscroll_task = None;
+        self.stop_drag();
         self.outline_target = None;
         self.outline_dirty = true;
         if self.stop_scrolling() {
@@ -810,23 +817,23 @@ impl Editor {
         cx.emit(event);
     }
 
-    pub(crate) fn set_shell_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.shell_modal_open = open;
-        cx.notify();
+    pub(crate) fn shell_modal_open(&self) -> bool { self.shell_modal_open }
+
+    pub(crate) fn sync_shell_modal(&mut self, open: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if open && !self.shell_modal_open && let Some(window) = window {
+            self.leave_tab(window, cx);
+        }
+        if self.shell_modal_open != open {
+            self.shell_modal_open = open;
+            cx.notify();
+        }
     }
 
-    pub(crate) fn begin_shell_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_tab(window, cx);
-        self.shell_modal_open = true;
-        cx.notify();
+    pub(crate) fn has_own_l3_modal(&self) -> bool {
+        self.modal_dialog.is_some() || self.backlinks.repair_dialog.is_some() || self.diagram_viewer.is_some()
     }
 
-    pub(crate) fn has_l3_modal(&self) -> bool {
-        self.shell_modal_open
-            || self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.toolbar.form.is_some()
-    }
+    pub(crate) fn has_l3_modal(&self) -> bool { self.shell_modal_open || self.has_own_l3_modal() }
 
     pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
@@ -961,7 +968,7 @@ impl Editor {
     }
 
     fn flat(&self) -> Flat {
-        self.doc.flat(&self.caret.path).unwrap_or_else(|| Flat::from_inlines(&[]))
+        self.flat_cached(&self.caret.path).unwrap_or_else(|| Flat::from_inlines(&[]))
     }
 
     /// After an edit: remeasure the blocks that changed and splice in the
@@ -1184,19 +1191,20 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || snap.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open().is_none()
-            && self.editable
-            && self.block_gap.is_none()
-            && self.quote_gap.is_none()
-            && snap.node_sel.is_none()
-            && self.doc.is_local_raw_block(&snap.caret.path)
-        {
-            self.set_raw_block_open(Some(snap.caret.path.clone()));
-        } else if self.raw_block_open().as_ref().is_some_and(|p| *p != snap.caret.path) {
-            self.clear_raw_block_open();
+        if !self.is_raw_block_open(&snap.caret.path) {
+            if self.raw_block_open().is_some() {
+                self.clear_raw_block_open();
+            } else if self.editable
+                && self.block_gap.is_none()
+                && self.quote_gap.is_none()
+                && snap.node_sel.is_none()
+                && self.is_local_raw_block_cached(&snap.caret.path)
+            {
+                self.set_raw_block_open(Some(snap.caret.path.clone()));
+            }
         }
-        self.caret = sanitize_caret(&self.doc, snap.caret);
-        self.anchor = snap.anchor.map(|a| sanitize_caret(&self.doc, a));
+        self.caret = self.sanitize_caret_cached(snap.caret);
+        self.anchor = snap.anchor.map(|a| self.sanitize_caret_cached(a));
         self.math_edit.closed_sole = snap
             .node_sel
             .as_ref()
@@ -1329,7 +1337,7 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| self.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open().as_ref().is_some_and(|p| self.caret.path != *p) {
+        if self.doc.has_open_raw_block_id() && !self.is_raw_block_open(&self.caret.path) {
             self.close_raw_block_quiet();
         }
         self.sync_open_math();
@@ -1341,7 +1349,7 @@ impl Editor {
     /// Redrawing an inline atom replaces its entire source outside history.
     /// Source-local edits remain undoable for as long as the source is open.
     fn discard_replaced_source_history(&mut self, path: &TextPath, changes: &[(Range<usize>, usize)]) {
-        let Some(flat) = self.doc.flat(path) else { return };
+        let Some(flat) = self.flat_cached(path) else { return };
         for (range, len) in changes {
             let Some(atom) = flat.atom_at(map_offset(range.start, changes)).filter(|atom| picked(atom)) else {
                 continue;
@@ -1508,8 +1516,13 @@ pub(crate) fn is_one_formula(flat: &Flat, range: &Range<usize>) -> bool {
     range.end == flat.next(range.start) && matches!(flat.atom_at(range.start), Some(Inline::Math { .. }))
 }
 
-pub(crate) fn sanitize_caret(doc: &Document, mut caret: Caret) -> Caret {
-    if let Some(flat) = doc.flat(&caret.path) {
+pub(crate) fn sanitize_caret(doc: &Document, caret: Caret) -> Caret {
+    sanitize_caret_with(doc, caret, |p| doc.flat(p))
+}
+
+/// `caret` on a place the note has, its texts read by `flat`.
+pub(crate) fn sanitize_caret_with(doc: &Document, mut caret: Caret, flat: impl FnOnce(&TextPath) -> Option<Flat>) -> Caret {
+    if let Some(flat) = flat(&caret.path) {
         caret.at = flat.text.floor_char_boundary(caret.at);
         return caret;
     }
@@ -1648,9 +1661,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let count = self.modes.preview_click_count(MouseButton::Left, raw_count);
-        let caret = sanitize_caret(&self.doc, caret);
+        let caret = self.sanitize_caret_cached(caret);
         let formula = formula.filter(|&at| {
-            self.doc.flat(&caret.path).is_some_and(|f| {
+            self.flat_cached(&caret.path).is_some_and(|f| {
                 at < f.text.len() && f.text.is_char_boundary(at) && f.atom_at(at).is_some()
             })
         });
@@ -1684,7 +1697,7 @@ impl Editor {
             && !shift
             && self.modes.is_read()
             && self.doc.frontmatter_card_slot(&caret.path).is_none()
-            && self.doc.raw_html_slot(&caret.path).is_none()
+            && self.raw_html_slot_cached(&caret.path).is_none()
             && (!crate::settings::current().reading_format || alt);
         if from_read {
             self.set_mode(crate::modes::Mode::Edit, window, cx);
@@ -1759,7 +1772,7 @@ impl Editor {
                     && !window.modifiers().control
                     && !window.modifiers().platform
                     && !self.is_settling_at_heading()
-                    && (self.doc.raw_html_slot(&caret.path).is_some()
+                    && (self.raw_html_slot_cached(&caret.path).is_some()
                         || (!self.editable && crate::detailsedit::details_fold_of_summary(&self.doc, &caret.path).is_some())))
                     .then(|| crate::quoteedit::PressedRange::inline_at(caret.clone(), caret.clone(), press_pos));
                 self.move_to_opts(caret, upstream, shift, false, cx);
@@ -1775,8 +1788,8 @@ impl Editor {
 
     /// The word at a caret (a double-click), or its whole block (triple).
     pub fn select_unit(&mut self, caret: Caret, word: bool, cx: &mut Context<Self>) {
-        let caret = sanitize_caret(&self.doc, caret);
-        let text = self.doc.flat(&caret.path).map(|f| f.text).unwrap_or_default();
+        let caret = self.sanitize_caret_cached(caret);
+        let text = self.flat_cached(&caret.path).map(|f| f.text).unwrap_or_default();
         let r = if word { crate::words::word_at(&text, caret.at) } else { 0..text.len() };
         self.move_to(Caret { path: caret.path.clone(), at: r.start }, false, cx);
         self.move_to(Caret { path: caret.path, at: r.end }, true, cx);
@@ -1789,8 +1802,8 @@ impl Editor {
         press_pos: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let caret = sanitize_caret(&self.doc, caret);
-        let text = self.doc.flat(&caret.path).map(|f| f.text).unwrap_or_default();
+        let caret = self.sanitize_caret_cached(caret);
+        let text = self.flat_cached(&caret.path).map(|f| f.text).unwrap_or_default();
         let r = if word { crate::words::word_at(&text, caret.at) } else { 0..text.len() };
         let start = Caret { path: caret.path.clone(), at: r.start };
         let end = Caret { path: caret.path, at: r.end };
@@ -1801,20 +1814,15 @@ impl Editor {
 
     pub fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_dragging = self.dragging;
-        self.dragging = false;
-        self.cells.press = None;
-        self.autoscroll = None;
-        self.autoscroll_task = None;
-        self.drag.last_pos = None;
-        self.drag.follows_page = false;
-        self.drag.gap_origin = None;
-        self.drag.before_draw = None;
-        self.drag.pending_drag_sample = None;
+        let pressed = self.pressed.take();
+        let math_pressed = self.math_edit.pressed.take();
+        self.stop_drag();
+        self.math_edit.pressed = math_pressed;
         if self.release_atom_press(window, cx) {
             return;
         }
         // A formula or footnote ref clicked, not dragged from: popover or in-place source.
-        if let Some(crate::quoteedit::PressedRange { start: s, moved: false, open_on_release: true, .. }) = self.pressed.take() {
+        if let Some(crate::quoteedit::PressedRange { start: s, moved: false, open_on_release: true, .. }) = pressed {
             if self.formula_selected().is_some_and(|c| c == s) {
                 if crate::settings::current().formula_edit.inline_uses_popover() {
                     self.open_math_inline(s.path, s.at, None, cx);
@@ -1834,14 +1842,14 @@ impl Editor {
                 return;
             }
             if self.sel().is_none()
-                && let Some((raw_path, _, info)) = self.doc.raw_html_slot_info(&s.path)
+                && let Some((raw_path, _, info)) = self.raw_html_slot_info_cached(&s.path)
             {
                 if !self.editable {
                     if let Some((detail_ix, default_open)) = info.details_summary {
                         self.toggle_html_details(&raw_path, detail_ix, default_open, cx);
                         return;
                     }
-                } else if self.doc.is_raw_html_block(&raw_path) {
+                } else if self.is_raw_html_block_cached(&raw_path) {
                     self.open_raw_block(raw_path, window, cx);
                     return;
                 }
@@ -1853,18 +1861,21 @@ impl Editor {
         }
     }
 
-    /// The pointer moved with a drag going on: past the top or bottom of the
-    /// view, scroll that way (as a browser does) until it comes back.
-    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+    /// The pointer moved with a drag going on: at or past the top or bottom
+    /// edge, scroll that way frame by frame until it comes back, the button is
+    /// let go, or the note ends.
+    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
-            self.autoscroll = None;
+            if self.stop_drag() {
+                cx.notify();
+            }
             return;
         }
         self.note_drag_position(ev, cx);
         let view = self.effective_drag_viewport();
-        let y = ev.position.y;
-        if y >= view.top() && y < view.bottom() {
+        if crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_none() {
             self.autoscroll = None;
+            self.drag.edge_track.reset();
             self.drag.pending_drag_sample = None;
             self.drag_pointer_in_viewport(ev.position, window, cx);
             return;
@@ -1877,67 +1888,56 @@ impl Editor {
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
         }
-        if self.autoscroll_task.is_none() {
-            self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                    let go = this.update(cx, |e, cx| e.autoscroll_step(cx)).unwrap_or(false);
-                    if !go {
-                        break;
-                    }
-                }
-            }));
-        }
+        self.step_edge_scroll(0.0, window, cx);
     }
 
-    /// One frame of autoscroll: scroll by how far the pointer is outside,
-    /// then schedule post-paint selection extension against the presented frame.
-    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(pos) = self.autoscroll.filter(|_| self.dragging) else {
-            self.autoscroll_task = None;
-            return false;
-        };
+    /// One frame of edge drag scroll using the real elapsed time since the last
+    /// frame; post-paint selection extension runs against the newly drawn frame.
+    fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.autoscroll.filter(|_| self.dragging) else { return };
         let view = self.effective_drag_viewport();
-        if view.size.height <= px(0.0) || (pos.y >= view.top() && pos.y < view.bottom()) {
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            return false;
+        let mut track = self.drag.edge_track;
+        let res = crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, &mut track, || {
+            if self.smooth_scroll.is_animating() {
+                self.smooth_scroll.cancel();
+            }
+        });
+        self.drag.edge_track = track;
+        match res {
+            crate::find::input_drag::EdgeStep::Inside => {
+                self.autoscroll = None;
+                return;
+            }
+            crate::find::input_drag::EdgeStep::AtEnd => {
+                self.drag.pending_drag_sample = Some(pos);
+                self.autoscroll = None;
+                cx.notify();
+                return;
+            }
+            crate::find::input_drag::EdgeStep::Wait => {}
+            crate::find::input_drag::EdgeStep::Scrolled { more } => {
+                self.outline_target = None;
+                self.outline_dirty = true;
+                self.drag.pending_drag_sample = Some(pos);
+                cx.notify();
+                if !more {
+                    self.autoscroll = None;
+                    return;
+                }
+            }
         }
-        let up = pos.y < view.top();
-        let out = if up { pos.y - view.top() } else { pos.y - view.bottom() };
-        let step = (f32::from(out) / 3.0).clamp(-60.0, 60.0);
-        let step = if up { step.min(-2.0) } else { step.max(2.0) };
-        self.outline_target = None;
-        self.outline_dirty = true;
-        if self.smooth_scroll.is_animating() {
-            self.smooth_scroll.cancel();
+        if self.autoscroll.is_none() || self.autoscroll_frame {
+            return;
         }
-        let before_top = self.list.logical_scroll_top();
-        // A note that fits has no end to be scrolled to (`None`).
-        let (_, content, shown) = self.list.estimated_scroll_metrics();
-        let already_clamped = (up && before_top.item_ix == 0 && before_top.offset_in_item <= px(0.0))
-            || (!up && (content <= shown || self.list.is_scrolled_to_end() == Some(true)));
-        if already_clamped {
-            self.drag.pending_drag_sample = Some(pos);
-            cx.notify();
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            return false;
-        }
-        self.list.scroll_by(px(step));
-        let after_top = self.list.logical_scroll_top();
-        let at_clamp = (up && after_top.item_ix == 0 && after_top.offset_in_item <= px(0.0))
-            || (!up && (self.list.is_scrolled_to_end() == Some(true) || after_top.item_ix >= self.list.item_count()))
-            || after_top == before_top;
-        self.drag.pending_drag_sample = Some(pos);
-        cx.notify();
-        if at_clamp {
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            false
-        } else {
-            true
-        }
+        self.autoscroll_frame = true;
+        let (this, since) = (cx.weak_entity(), cx.background_executor().now());
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |e, cx| {
+                e.autoscroll_frame = false;
+                let dt = (cx.background_executor().now() - since).as_secs_f32();
+                e.step_edge_scroll(dt, window, cx);
+            });
+        });
     }
 
     /// Deletes the selection, if any; gives the top-level blocks it was in.
@@ -2068,7 +2068,7 @@ impl Editor {
             if s.path == e.path
                 && !self.doc.is_code(&s.path)
                 && !self.doc.is_frontmatter(&s.path)
-                && !self.doc.is_local_raw_block(&s.path)
+                && !self.is_local_raw_block_cached(&s.path)
                 && !self.doc.is_math_display(&s.path)
                 && marklore_core::clipboard::is_paste_link_url(text)
             {
@@ -2088,6 +2088,17 @@ impl Editor {
                 return;
             }
             self.checkpoint(Kind::Other);
+        }
+        if let Some((s, e)) = self.sel()
+            && s.path == e.path
+            && self.is_local_raw_block_cached(&s.path)
+        {
+            let block = s.path.block;
+            self.anchor = None;
+            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
+            self.caret = self.doc.replace_raw_range(&s.path, s.at, e.at, text);
+            self.edited_span(block, block + 1, cx);
+            return;
         }
         let block = self.caret.path.block;
         let (mut lo, mut hi) = self.take_selection().unwrap_or((block, block + 1));
@@ -2116,13 +2127,78 @@ impl Editor {
     }
 
     pub(crate) fn has_changes(&self) -> bool {
-        (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
-            && (self.baseline.differs(&self.note_text()) || self.has_unfinished_index_title())
+        self.has_unfinished_index_title()
+            || (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
+                && self.baseline.differs(&self.note_text())
     }
 
     pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
-    pub(crate) fn title_edit_mut(&mut self) -> Option<&mut crate::indexview::TitleEditState> { self.index_title.as_mut() }
-    pub(crate) fn title_edit_slot(&mut self) -> &mut Option<crate::indexview::TitleEditState> { &mut self.index_title }
+    pub(crate) fn open_title_field(&mut self, field: crate::indexview::TitleEditState) {
+        self.index_title.get_or_insert(field);
+    }
+
+    pub(crate) fn give_up_title(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_title_if(|field| !field.renaming(), cx)
+    }
+
+    /// The only way the open field goes away.
+    fn close_title_if(
+        &mut self,
+        gone: impl FnOnce(&mut crate::indexview::TitleEditState) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(field) = self.index_title.take_if(gone) else { return false };
+        field.close(cx);
+        true
+    }
+
+    pub(crate) fn submit_title_rename(&mut self, cx: &mut Context<Self>) -> Option<crate::indexview::RenameRequest> {
+        self.index_title.as_mut()?.submit(cx)
+    }
+
+    pub(crate) fn finish_title_rename(
+        &mut self,
+        request: &crate::indexview::RenameRequest,
+        done: bool,
+        follow: Option<crate::indexview::RenameFollow<'_>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.index_title.as_ref().is_some_and(|f| f.waiting_for(request)) {
+            return false;
+        }
+        if done {
+            return self.close_title_if(|_| true, cx);
+        }
+        if let Some(field) = self.index_title.as_mut() {
+            field.retry(cx);
+        }
+        if let Some(f) = follow && self.is_index_view() {
+            let scan = std::rc::Rc::new(marklore_core::index_list::scan_index(&self.written_text()));
+            if let Some(field) = self.index_title.as_mut() {
+                field.follow_rename(&scan, &f);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn relocate_title(
+        &mut self,
+        scan: Option<&std::rc::Rc<marklore_core::index_list::IndexScan>>,
+        edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_title_if(|field| !field.relocate(scan, edit), cx);
+    }
+
+    /// A tree operation may take only changes to the page itself. A pending
+    /// title rename is a request on another file, even when it guards closing.
+    pub(crate) fn open_page_draft(&self) -> Option<String> {
+        if !self.dirty && self.composition_before.is_none() && !self.has_uncommitted_inline_edit() {
+            return None;
+        }
+        let text = self.page_text();
+        self.baseline.differs(&text).then_some(text)
+    }
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
@@ -2158,16 +2234,16 @@ impl Editor {
     }
     /// `bump_rev` with the undo shadow following the new revision.
     pub(crate) fn bump_rev_follow_shadow(&mut self) { let prev = self.bump_rev(); self.undo.follow_shadow_rev(prev, self.doc_rev); }
-    /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the note.
-    pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.note_text()); }
+    /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the written text.
+    pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.written_text()); }
     /// Backlink repair (tree-op queue) rewrote the file under unsaved edits: new baseline, file id cleared.
-    pub(crate) fn mark_saved_external(&mut self, text: String) { self.baseline.mark_saved_external(text); self.refresh_dirty(&self.file_text()); }
+    pub(crate) fn mark_saved_external(&mut self, text: String) { self.baseline.mark_saved_external(text); self.refresh_dirty(&self.written_text()); }
     /// A confirmed tree rewrite (move, rename, recycle or restore of this note or a folder above it) changed
     /// the file this note saved against: forget its identity so a later save never compares against a stale one.
     pub(crate) fn forget_saved_identity(&mut self) { self.baseline.forget_saved_id(); }
     /// Backlink repair rewrote a file with no unsaved edits: take its text whole, then clear the file id.
     pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if crate::extsync::editor_dirty_for_sync(self, cx) || self.has_changes() {
+        if !self.may_replace_from_outside(cx) {
             return false;
         }
         self.baseline.rebase_keep_id(text.to_string());
@@ -2180,10 +2256,6 @@ impl Editor {
     pub(crate) fn swap_generated_index_document(&mut self, doc: Document, saved: String) {
         if !self.is_generated_index() { return; }
         self.doc = doc; self.baseline.rebase_keep_id(saved); self.bump_rev();
-    }
-
-    pub(crate) fn file_text(&self) -> String {
-        self.note_text()
     }
 
     pub(crate) fn apply_proposal_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2243,7 +2315,7 @@ impl Editor {
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
             self.index_view = None;
-            self.reconcile_title_edit_after_replace();
+            self.reconcile_title_edit_after_replace(cx);
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2280,7 +2352,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.reconcile_title_edit_after_replace();
+        self.reconcile_title_edit_after_replace(cx);
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2288,7 +2360,6 @@ impl Editor {
         self.composition_before = None;
         self.anchor = None;
         self.quote_gap = None;
-        self.autoscroll_task = None;
         self.reset_pointer_and_hit_state();
         if !self.editable {
             self.clear_raw_block_open();
@@ -2315,8 +2386,12 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let hints = self.estimate_note_heights();
-        crate::scrollbar::set_item_height_hints(&self.list, hints);
+        if self.is_index_view() {
+            let hints = self.estimate_note_heights(0..self.doc.blocks.len());
+            crate::scrollbar::set_item_height_hints(&self.list, hints);
+        } else {
+            self.reestimate_rows(None, false);
+        }
         self.settle();
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -2484,7 +2559,8 @@ impl Editor {
         if self.is_diff() || !crate::settings::current().stamp_modified || !self.can_save() {
             return;
         }
-        let cur = self.note_text();
+        // A title still being typed is not on the page yet.
+        let cur = self.page_text();
         if cur == *self.saved_text() {
             return;
         }
@@ -2565,9 +2641,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        if !self.has_unfinished_index_title() && self.title_edit().is_some() {
-            self.commit_index_inline_edits(window, cx);
-        }
         self.commit_image_box(cx);
         self.commit_prop_edit_only(false, window, cx);
         self.flush_source_before_save(cx);
@@ -2605,7 +2678,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.baseline.record_save(text.to_string(), saved_id);
-        self.refresh_dirty(&self.note_text());
+        self.refresh_dirty(&self.written_text());
         self.notify_index_saved(text, cx);
         crate::breadcrumb::invalidate_breadcrumb_cache(Some(std::slice::from_ref(&self.file)));
         self.modes.save_failed = false;
@@ -2659,7 +2732,7 @@ impl Editor {
             &crate::backups_dir(),
         )?;
         self.baseline.record_save(text.clone(), Some(saved.and_then(|(_, id)| id)));
-        self.set_dirty(false);
+        self.refresh_dirty(&self.written_text());
         Ok(())
     }
 
@@ -2682,35 +2755,6 @@ impl Editor {
             new_hi,
             rev: self.doc_rev,
         });
-    }
-
-    pub(crate) fn sync_footnotes_with(&mut self, touch: Option<crate::sections::EditTouch>) {
-        if self.footnotes_rev == self.doc_rev {
-            return;
-        }
-        let step = self.footnotes_rev.wrapping_add(1) == self.doc_rev;
-        let spared = step
-            && touch.is_some_and(|t| {
-                t.rev == self.doc_rev
-                    && t.old_hi == t.new_hi
-                    && self.footnotes.edit_spares_index(&self.doc, t.lo, t.new_hi)
-            });
-        let shifted = spared
-            || (step
-                && touch.is_some_and(|t| {
-                    t.rev == self.doc_rev
-                        && std::sync::Arc::make_mut(&mut self.footnotes)
-                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
-                }));
-        if !shifted {
-            self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
-        }
-        self.footnotes_rev = self.doc_rev;
-    }
-
-    pub(crate) fn sync_footnotes(&mut self) {
-        let touch = self.outline_touch;
-        self.sync_footnotes_with(touch);
     }
 
     pub(crate) fn has_outline_target(&self) -> bool {
@@ -2763,7 +2807,7 @@ impl Editor {
         }
         // Electron's `jump` (`select: true`): in Edit mode the caret goes to
         // the heading's start. Set without a reveal, which would cut the glide.
-        if self.marked.is_none() && self.doc.flat(path).is_some() {
+        if self.marked.is_none() && self.flat_cached(path).is_some() {
             self.cells.sel = None;
             self.anchor = None;
             self.block_gap = None;

@@ -2290,7 +2290,7 @@ fn build(
         let ed = editor.read(cx);
         let flat = ed.preview_flat(
             path,
-            preset.cloned().unwrap_or_else(|| Rc::new(ed.doc.flat(path).unwrap_or_else(|| Flat::from_inlines(&[])))),
+            preset.cloned().unwrap_or_else(|| Rc::new(ed.flat_cached(path).unwrap_or_else(|| Flat::from_inlines(&[])))),
         );
         let images = has_image_atom(&flat).then(|| {
             let mut ctx = ed.image_context(path.block);
@@ -2574,7 +2574,7 @@ impl Element for TextBlock {
                 ed.link_box_bounds(),
                 ed.bubble_bounds(),
                 ed.color_picker_bounds(),
-                ed.modal_dialog.is_some(),
+                ed.has_l3_modal(),
                 !ed.ai_marks.spans.is_empty(),
                 ed.ai_marks.popup.clone(),
                 ed.node_selection() == Some(None),
@@ -2787,7 +2787,7 @@ impl Element for TextBlock {
                         let matched = ed.drag_state().pressed_mark.borrow().as_deref() == Some(id.as_str());
                         if matched {
                             *ed.drag_state().pressed_mark.borrow_mut() = None;
-                            if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
+                            if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.has_l3_modal() {
                                 let shell = ed.ai_marks.shell.clone();
                                 crate::aimarks::EditorMarks::open(shell, id, window, cx);
                             }

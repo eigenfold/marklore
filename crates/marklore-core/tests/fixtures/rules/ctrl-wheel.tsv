@@ -1,0 +1,13 @@
+case	ctrl	kind	dx	dy	action
+plain-lines-up	no	lines	0	1	pass
+plain-lines-down	no	lines	0	-3	pass
+plain-pixels-down	no	pixels	0	-40	pass
+ctrl-lines-up	yes	lines	0	1	zoom:+1
+ctrl-lines-down	yes	lines	0	-3	zoom:-1
+ctrl-pages-up	yes	pages	0	1	zoom:+1
+ctrl-pages-down	yes	pages	0	-1	zoom:-1
+ctrl-lines-sideways	yes	lines	2	0	swallow
+ctrl-lines-zero	yes	lines	0	0	swallow
+ctrl-pixels-up	yes	pixels	0	3	swallow
+ctrl-pixels-down	yes	pixels	0	-40	swallow
+ctrl-pixels-sideways	yes	pixels	12	0	swallow

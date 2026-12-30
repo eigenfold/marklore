@@ -7,10 +7,12 @@ use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
-use marklore_core::htmltarget::visit_html_targets;
+use marklore_core::footnotes::{is_footnote_anchor, FootnoteIndex};
+use marklore_core::htmltarget::{is_only_link_targets, lone_link_target, old_name, HtmlTarget, TargetLines};
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
 use marklore_core::slug::{HeadingAnchorSet, HeadingInfo, HeadingTable};
+use marklore_core::Document;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -29,7 +31,6 @@ pub static FENCE: LazyLock<Regex> = LazyLock::new(|| js::re(FENCE_SRC));
 // is followed by a character that is not a word character.
 // <a\b[^>]*>\s*<\/a>  (i)
 static EMPTY_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<a(?:>|[^>\w][^>]*>)\s*<\/a>"));
-static CLOSE_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/a>"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
 static BOLD_LEAD: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*)?\*\*(.+?)\*\*"));
@@ -202,30 +203,94 @@ impl Parsed {
     /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
     /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
-            || marklore_core::footnotes::is_footnote_anchor(&self.footnote_ref_counts, anchor)
-            || self.heading_anchors.contains(anchor)
+        has_anchor(&self.anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
     }
 }
 
-/// Adds the anchor of heading `h`; the anchors waiting in `pending` belong to it.
-fn push_heading(h: &HeadingInfo, anchors: &mut Vec<Anchor>, pending: &mut Vec<usize>) {
-    anchors.push(Anchor {
-        id: h.id.clone(),
-        heading_kind: true,
-        level: h.level as u32,
-        line: h.line,
-        label: js::utf16(&h.display),
-        section: String::new(),
-        heading: None,
-    });
-    mark_heading(h, anchors, pending);
+pub(crate) fn has_anchor(
+    anchors: &[Anchor],
+    headings: &HeadingAnchorSet,
+    footnote_ref_counts: &[u32],
+    anchor: &str,
+) -> bool {
+    let explicit = |name: &str| anchors.iter().any(|a| !a.heading_kind && a.id == name);
+    explicit(anchor)
+        || headings.contains(anchor)
+        || is_footnote_anchor(footnote_ref_counts, anchor)
+        || old_name(anchor).is_some_and(|name| explicit(&name))
 }
 
-/// The anchors waiting in `pending` lead to heading `h`.
-fn mark_heading(h: &HeadingInfo, anchors: &mut [Anchor], pending: &mut Vec<usize>) {
-    for a in pending.drain(..) {
-        anchors[a].heading = Some(h.id.clone());
+/// The headings and jump targets of a note, taken over line by line.
+struct Marks<'a> {
+    headings: &'a [HeadingInfo],
+    targets: &'a [(u32, HtmlTarget)],
+    anchors: Vec<Anchor>,
+    /// The anchors that wait for the text or the heading they lead to.
+    pending: Vec<usize>,
+    last: Option<&'a HeadingInfo>,
+}
+
+impl Marks<'_> {
+    /// Adds the anchors up to `line`, in the order they stand in the note.
+    fn read_to(&mut self, line: u32) {
+        loop {
+            let heading = self.headings.first().filter(|h| h.line <= line);
+            let target = self.targets.first().filter(|t| t.0 <= line);
+            match (heading, target) {
+                (Some(h), t) if t.map_or(true, |t| h.line <= t.0) => {
+                    self.anchors.push(Anchor {
+                        id: h.id.clone(),
+                        heading_kind: true,
+                        level: h.level as u32,
+                        line: h.line,
+                        label: js::utf16(&h.display),
+                        section: String::new(),
+                        heading: None,
+                    });
+                    self.last = Some(h);
+                    self.headings = &self.headings[1..];
+                    self.mark_heading();
+                }
+                (_, Some((line, target))) => {
+                    for id in target.names() {
+                        self.pending.push(self.anchors.len());
+                        self.anchors.push(Anchor {
+                            id: id.to_string(),
+                            heading_kind: false,
+                            level: 0,
+                            line: *line,
+                            label: Vec::new(),
+                            section: self.section().to_string(),
+                            heading: None,
+                        });
+                    }
+                    self.targets = &self.targets[1..];
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// The text of the heading read last.
+    fn section(&self) -> &str {
+        self.last.map_or("", |h| h.display.as_str())
+    }
+
+    /// The waiting anchors lead to the heading read last.
+    fn mark_heading(&mut self) {
+        for a in self.pending.drain(..) {
+            self.anchors[a].heading = self.last.map(|h| h.id.clone());
+        }
+    }
+
+    /// The waiting anchors lead to the text of `line`.
+    fn label(&mut self, line: &str) {
+        if !self.pending.is_empty() {
+            let label = anchor_label(line);
+            for a in self.pending.drain(..) {
+                self.anchors[a].label = label.clone();
+            }
+        }
     }
 }
 
@@ -234,15 +299,28 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     let lines = marklore_core::properties::split_lines(&body);
     let n = lines.len();
     let mut links = Vec::new();
-    let mut anchors: Vec<Anchor> = Vec::new();
-    let doc = marklore_core::Document::open(text);
+    let doc = Document::open(text);
     let heading_table = HeadingTable::from_doc_and_source(&doc, text);
-    let footnote_ref_counts: Box<[u32]> = marklore_core::footnotes::FootnoteIndex::build(&doc)
+    let footnote_ref_counts: Box<[u32]> = FootnoteIndex::build(&doc)
         .entries
         .iter()
         .map(|e| e.refs.len() as u32)
         .collect();
     let headings = heading_table.headings();
+    let target_lines = TargetLines::of(&doc, text);
+    let mut marks = Marks {
+        headings,
+        targets: &target_lines.targets,
+        anchors: Vec::new(),
+        pending: Vec::new(),
+        last: None,
+    };
+    // Those of blocks that hold jump targets and nothing to read.
+    let mut alone = vec![false; n];
+    for &(a, b) in &target_lines.alone {
+        let b = (b as usize).min(n);
+        alone[(a as usize - 1).min(b)..b].fill(true);
+    }
     let mut heading_lines = vec![false; n];
     // Those of headings that stand in no quote, list, fold or column.
     let mut own_lines = vec![false; n];
@@ -256,9 +334,6 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             }
         }
     }
-    let mut h_ix = 0usize;
-    let mut section = String::new();
-    let mut pending: Vec<usize> = Vec::new();
     // Paragraph boundaries for snippets: blank lines, headings and fences.
     let bound: Vec<bool> = lines
         .iter()
@@ -292,50 +367,16 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             continue;
         }
         let line = lines[i];
-        let line_no = i as u32 + 1;
-        while let Some(h) = headings.get(h_ix).filter(|h| h.line <= line_no) {
-            push_heading(h, &mut anchors, &mut pending);
-            section = h.display.clone();
-            h_ix += 1;
-        }
-        let stripped = blank_code(line);
-        // The line without the tags that are targets, when it has any.
-        let mut rest = String::new();
-        let mut read_to = 0;
-        visit_html_targets(&stripped, |tag, target| {
-            rest.push_str(&stripped[read_to..tag.start]);
-            read_to = tag.end;
-            for id in target.names() {
-                anchors.push(Anchor {
-                    id: id.to_string(),
-                    heading_kind: false,
-                    level: 0,
-                    line: line_no,
-                    label: Vec::new(),
-                    section: section.clone(),
-                    heading: None,
-                });
-                pending.push(anchors.len() - 1);
-            }
-            false
-        });
+        marks.read_to(i as u32 + 1);
         if own_lines[i] {
-            mark_heading(&headings[h_ix - 1], &mut anchors, &mut pending);
+            marks.mark_heading();
             i += 1;
             continue;
         }
-        let only_anchors = read_to > 0 && {
-            rest.push_str(&stripped[read_to..]);
-            trim(&js::replace_all(&CLOSE_A, &rest, "")).is_empty()
-        };
+        let stripped = blank_code(line);
+        let only_anchors = alone[i] || is_only_link_targets(&stripped) || lone_link_target(&stripped).is_some();
         if !only_anchors && !trim(line).is_empty() {
-            if !pending.is_empty() {
-                let label = anchor_label(line);
-                for &a in &pending {
-                    anchors[a].label = label.clone();
-                }
-            }
-            pending.clear();
+            marks.label(line);
         }
         let offsets = Offsets::new(&stripped);
         for c in LINK.captures_iter(stripped.as_str()) {
@@ -369,15 +410,14 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
                 text: c[2].to_string(),
                 line: i as u32 + 1,
                 column: at as u32 + 1,
-                section: section.clone(),
+                section: marks.section().to_string(),
                 snippet: snippet_around(&paragraph, offset + at, offset + end, &c[2]),
             });
         }
         i += 1;
     }
-    for h in &headings[h_ix..] {
-        push_heading(h, &mut anchors, &mut pending);
-    }
+    marks.read_to(u32::MAX);
+    let anchors = marks.anchors;
     let heading_anchors = heading_table.into_anchor_set();
     Parsed { links, anchors, heading_anchors, footnote_ref_counts }
 }

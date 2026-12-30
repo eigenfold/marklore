@@ -49,3 +49,5 @@ unclosed fence in item	- [no](b.md)␊  ```␊  code␊- [A](a.md)␊	0:a.md:A	a
 long ordered then bullet	1000. [N](n.md)␊      - [D](d.md)␊- [A](a.md)␊- [B](b.md)␊	0:n.md:N | 1:d.md:D | 0:a.md:A | 0:b.md:B	n.md:N | d.md:D | a.md:A | b.md:B	z.md
 tab continuation before child	- [A](a.md)␊␉note␊␉- [B](b.md)␊- [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md
 numbered continuation before child	1. [A](a.md)␊   note␊   1. [B](b.md)␊2. [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md
+ordinary group under an entry	- [A](a.md)␊  - Notes␊    - [B](b.md)␊- [C](c.md)	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md
+ordinary numbered sibling	- [A](a.md)␍␊  1. note␍␊  2. [B](b.md)␍␊	0:a.md:A | 1:b.md:B	a.md:A | b.md:B	z.md

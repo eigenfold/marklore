@@ -44,6 +44,82 @@ impl std::hash::Hash for TransientId {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
+/// Inner `BlockId`s assigned to `<details>` folds and code boxes inside a
+/// `Block::Raw` (`RawKind::Html | RawKind::Quote`), carried on the block itself
+/// so undo history restores them directly and drops them when evicted.
+/// Ignored by structural `PartialEq` and `Hash` and never saved to disk.
+#[derive(Debug, Clone, Default)]
+pub struct RawInner(pub(crate) Option<std::sync::Arc<RawInnerIds>>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawInnerIds {
+    pub(crate) ref_defs: std::sync::Arc<crate::refdefs::RefDefs>,
+    pub(crate) folds: std::collections::HashMap<usize, BlockId>,
+    pub(crate) codes: std::collections::HashMap<usize, BlockId>,
+}
+
+/// Weak observer for tests proving a deleted raw block's `RawInnerIds` is
+/// dropped once undo history no longer holds the block.
+#[cfg(any(test, feature = "test-support"))]
+pub struct RawInnerProbe(std::sync::Weak<RawInnerIds>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl RawInnerProbe {
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+impl RawInner {
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|ids| ids.folds.is_empty() && ids.codes.is_empty())
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn fold_id(&self, index: usize) -> Option<BlockId> {
+        self.0.as_ref()?.folds.get(&index).copied()
+    }
+
+    pub(crate) fn code_id(&self, slot: usize) -> Option<BlockId> {
+        self.0.as_ref()?.codes.get(&slot).copied()
+    }
+
+    pub(crate) fn same_ids(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) => a.folds == b.folds && a.codes == b.codes,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<std::sync::Arc<RawInnerIds>> {
+        self.0.take()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn probe(&self) -> Option<RawInnerProbe> {
+        self.0.as_ref().map(|arc| RawInnerProbe(std::sync::Arc::downgrade(arc)))
+    }
+}
+
+impl PartialEq for RawInner {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RawInner {}
+
+impl std::hash::Hash for RawInner {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 // Fold equality ignores its transient view state. Hash only the authored tags.
 impl std::hash::Hash for crate::details::Fold {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -165,7 +241,7 @@ pub enum Block {
     Columns(Vec<ColumnBlock>),
     /// Anything the prototype does not edit (tables, code, HTML,
     /// front matter, rules, deep quotes): kept byte for byte and shown as source.
-    Raw { id: TransientId, source: String, kind: RawKind },
+    Raw { id: TransientId, source: String, kind: RawKind, inner: RawInner },
 }
 
 /// One column in a `<div class="columns">` container (`columns.rs`).
@@ -210,11 +286,11 @@ impl Block {
     }
 
     pub fn raw(source: impl Into<String>, kind: RawKind) -> Block {
-        Block::Raw { id: TransientId::new(), source: source.into(), kind }
+        Block::Raw { id: TransientId::new(), source: source.into(), kind, inner: RawInner::default() }
     }
 
     pub fn raw_with_id(id: BlockId, source: impl Into<String>, kind: RawKind) -> Block {
-        Block::Raw { id: TransientId(id), source: source.into(), kind }
+        Block::Raw { id: TransientId(id), source: source.into(), kind, inner: RawInner::default() }
     }
 
     pub fn id(&self) -> Option<BlockId> {
@@ -227,7 +303,10 @@ impl Block {
 
     pub fn refresh_ids(&mut self) {
         match self {
-            Block::Raw { id, .. } => *id = TransientId::new(),
+            Block::Raw { id, inner, .. } => {
+                *id = TransientId::new();
+                *inner = RawInner::default();
+            }
             Block::Details { fold, children } => {
                 fold.id = BlockId::new();
                 for child in children {

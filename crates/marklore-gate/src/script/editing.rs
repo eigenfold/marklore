@@ -550,7 +550,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             )
         },
         "save" => {
-            let text = handle.read(cx).map_err(|e| e.to_string())?.file_text();
+            let text = handle.read(cx).map_err(|e| e.to_string())?.note_text();
             write_text(arg, &text)?;
             Ok(String::new())
         },

@@ -140,9 +140,7 @@ impl Note {
     /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
     /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
-            || marklore_core::footnotes::is_footnote_anchor(&self.footnote_ref_counts, anchor)
-            || self.heading_anchors.contains(anchor)
+        crate::parse::has_anchor(&self.anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
     }
 
     /// Builds an in-memory indexed note holding its text (used by synthetic unit tests).

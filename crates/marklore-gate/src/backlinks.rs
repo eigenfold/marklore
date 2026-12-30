@@ -21,12 +21,13 @@ use gpui::{
 };
 use marklore_core::backlinks::{
     AnchorInfo, AnchorKind, BacklinkEntry, CandidateReason, LinkPickerNote, LinkStatus, MAX_BYTES,
-    RepairAction, RepairOptions, SessionRenames, append_repair_candidates, block_anchor_ids,
+    RepairAction, RepairOptions, SessionRenames, append_repair_candidates,
     find_same_name_non_markdown, is_admitted_note_path, is_index_name, is_markdown_path,
     is_within, link_picker_rel, note_stem, repair_apply_text, repair_create_note, repair_options,
     repair_options_with_renames_opts, scan_library_bfs_excluding, tidy_snippet,
 };
 use marklore_core::edit::{Flat, TextPath};
+use marklore_core::htmltarget::{Spot, block_has_target};
 use marklore_core::model::RawKind;
 use marklore_core::treeops::CaseTwins;
 use marklore_core::{Block, Document, Inline};
@@ -1098,7 +1099,7 @@ pub(crate) fn block_can_have_backlink_badge(doc: &Document, block_ix: usize) -> 
     if first_text_block(doc) == Some(block_ix) && title_block_of(doc) == Some(block_ix) {
         return true;
     }
-    if !block_anchor_ids(doc, block_ix).is_empty() {
+    if block_has_target(&entry.block) {
         return true;
     }
     let mut prev = block_ix;
@@ -1107,7 +1108,7 @@ pub(crate) fn block_can_have_backlink_badge(doc: &Document, block_ix: usize) -> 
         if !crate::sections::is_anchor(&doc.blocks[prev].block) {
             break;
         }
-        if !block_anchor_ids(doc, prev).is_empty() {
+        if block_has_target(&doc.blocks[prev].block) {
             return true;
         }
     }
@@ -1305,28 +1306,16 @@ pub(crate) fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[Backl
     let doc = anchors.doc();
     let title_ix = title_block_of(doc);
 
-    // Map each anchor id -> top-level block index
-    let mut anchor_map: HashMap<String, usize> = HashMap::new();
     // An anchor on a line of its own marks the block after it (Electron's
     // `markedBlock`): its count and label go there.
     let is_anchor = |bix: usize| crate::sections::is_anchor(&doc.blocks[bix].block);
-    for bix in 0..doc.blocks.len() {
-        let marked = if is_anchor(bix) {
-            (bix + 1..doc.blocks.len()).find(|&j| !is_anchor(j)).unwrap_or(bix)
-        } else {
-            bix
-        };
-        for id in block_anchor_ids(doc, bix) {
-            anchor_map.entry(id).or_insert(marked);
-        }
-    }
-    // The block a fragment names, with the heading's text when it was found
-    // as a heading rather than an anchor.
-    let resolve = |frag: &str| {
-        anchor_map
-            .get(frag)
-            .map(|&ix| (ix, None))
-            .or_else(|| anchors.block(frag).map(|(ix, h)| (ix, Some(h))))
+    let marked = |bix: usize| (bix..doc.blocks.len()).find(|&j| !is_anchor(j)).unwrap_or(bix);
+    // The block a fragment names, with a text for it when the block's own
+    // label does not say what was named.
+    let resolve = |frag: &str| match anchors.spot(frag) {
+        Some(Spot::Element(place)) => Some((marked(place.path.block), None)),
+        Some(Spot::Heading(h)) if h.path.steps.is_empty() => Some((h.path.block, None)),
+        _ => anchors.block(frag).map(|(ix, label)| (marked(ix), Some(label))),
     };
 
     let mut groups: HashMap<usize, Vec<BacklinkEntry>> = HashMap::new();
@@ -2325,10 +2314,14 @@ impl Editor {
                     .on_click(cx.listener(|e, _, _, cx| e.show_more_backlinks(cx))),
             );
         }
+        let bl_wait_ed = cx.weak_entity();
+        let on_bl_scroll: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |_, cx| {
+            let _ = bl_wait_ed.update(cx, |e, _| e.stop_backlinks_wait());
+        });
         list = list.child(crate::smooth_scroll::wheel_for_handle(
             "backlinks-list-smooth",
             open.scroll.clone(),
-            None,
+            Some(on_bl_scroll),
         ));
 
         let card_focus = open.focus.clone();

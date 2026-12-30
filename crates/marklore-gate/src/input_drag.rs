@@ -71,7 +71,9 @@ pub(crate) fn on_leave<V: 'static>(
 impl Drag {
     pub(crate) fn start<T: DragInput>(&mut self, focus: &gpui::FocusHandle, window: &mut Window, cx: &mut Context<T>) {
         self.held = Some([
-            cx.on_blur(focus, window, |v, _, _| v.drag().stop()),
+            cx.on_blur(focus, window, |v, _, _| {
+                v.drag().stop();
+            }),
             cx.observe_window_activation(window, |v, w, _| {
                 if !w.is_window_active() {
                     v.drag().stop();
@@ -80,10 +82,12 @@ impl Drag {
         ]);
     }
 
-    pub(crate) fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) -> bool {
+        let was = self.held.is_some() || self.outside.is_some() || self.target_x.is_some();
         self.held = None;
         self.outside = None;
         self.target_x = None;
+        was
     }
 
     /// The existing IME canvas also installs the drag listeners during paint.
@@ -91,6 +95,7 @@ impl Drag {
         canvas(|_, _, _| (), move |bounds, _, window, cx| {
             let focus = input.focus_handle(cx);
             window.handle_input(&focus, ElementInputHandler::new(bounds, input.clone()), cx);
+            let esc_focus = focus.clone();
             let mover = input.downgrade();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if !is_capture(phase) || !focus.is_focused(window) {
@@ -111,6 +116,17 @@ impl Drag {
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                 if is_capture(phase) && ev.button == MouseButton::Left {
                     let _ = release.update(cx, |v, _| v.drag().stop());
+                }
+            });
+            let esc = input.downgrade();
+            window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && ev.keystroke.key == "escape"
+                    && !ev.keystroke.modifiers.modified()
+                    && esc_focus.is_focused(window)
+                    && esc.update(cx, |v, _| v.drag().stop()).unwrap_or(false)
+                {
+                    cx.stop_propagation();
                 }
             });
         })
@@ -161,15 +177,16 @@ impl Drag {
                 let mut end = None;
                 if let Some(scroll) = handle {
                     let view = scroll.bounds();
-                    let edge = pos.y.clamp(view.top(), view.bottom());
-                    if pos.y != edge {
+                    if let Some(out) = edge_overshoot(pos.y, view.top(), view.bottom()) {
+                        let up = out < px(0.0);
+                        let edge = if up { view.top() } else { view.bottom() };
                         let offset = scroll.offset();
                         let max = scroll.max_offset().y;
-                        let delta = step(pos.y - edge, seconds);
+                        let delta = step(out, seconds);
                         let top = (-offset.y + delta).clamp(px(0.0), max);
-                        more = if pos.y < edge { top > px(0.0) } else { top < max };
+                        more = if up { top > px(0.0) } else { top < max };
                         if !more {
-                            end = Some(if pos.y < edge { 0 } else { buf.text.len() });
+                            end = Some(if up { 0 } else { buf.text.len() });
                         }
                         // Hit-test against the last paint, before the new offset is drawn.
                         pos.y = edge + (top + offset.y);
@@ -193,15 +210,14 @@ impl Drag {
     pub(crate) fn horizontal(
         &mut self, bounds: Bounds<Pixels>, line: &LineLayout, sx: Pixels, x: Pixels, seconds: f32,
     ) -> (usize, bool) {
-        let left = x < bounds.left();
-        if !left && x <= bounds.right() {
+        let Some(out) = edge_overshoot(x, bounds.left(), bounds.right()) else {
             self.target_x = None;
             return (line.closest_index_for_x(x - bounds.left() + sx), false);
-        }
-        let edge = if left { bounds.left() } else { bounds.right() };
+        };
+        let left = out < px(0.0);
         let start = if left { sx } else { sx + bounds.size.width };
         let prev = self.target_x.filter(|(dir, _)| *dir == left).map_or(start, |(_, x)| x);
-        let target = (prev + step(x - edge, seconds)).clamp(px(0.0), line.width);
+        let target = (prev + step(out, seconds)).clamp(px(0.0), line.width);
         self.target_x = Some((left, target));
         if left && target <= px(0.0) {
             return (0, false);
@@ -214,9 +230,125 @@ impl Drag {
     }
 }
 
-/// Editor::autoscroll_step's 16 ms travel, scaled to elapsed time.
+/// Distance inside a viewport edge at which drag autoscroll begins everywhere
+/// (note body, source pane, and text fields).
+pub(crate) const EDGE_INSET: Pixels = px(1.0);
+
+/// Outcome of checking or stepping a `ListState` during a held edge drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EdgeStep {
+    /// Pointer is inside the inner viewport region (not within `EDGE_INSET` of either edge).
+    Inside,
+    /// Pointer is at or past an edge, but the list is already at that end.
+    AtEnd,
+    /// Pointer is at or past an edge and the list can scroll; waiting for the next frame (`seconds == 0.0`).
+    Wait,
+    /// The list scrolled; `more` is `true` while further scrolling remains.
+    Scrolled { more: bool },
+}
+
+/// How far past `[min, max]` a pointer coordinate `at` lies, starting
+/// `EDGE_INSET` inside each edge. Returns `None` if `max <= min` or `at` lies
+/// in `[min + EDGE_INSET, max - EDGE_INSET)`.
+pub(crate) fn edge_overshoot(at: Pixels, min: Pixels, max: Pixels) -> Option<Pixels> {
+    if max <= min {
+        return None;
+    }
+    if at < min + EDGE_INSET {
+        Some((at - min).min(-EDGE_INSET))
+    } else if at >= max - EDGE_INSET {
+        Some((at - max).max(EDGE_INSET))
+    } else {
+        None
+    }
+}
+
+/// Tracks the last laid-out list position across frames so `step_list_edge`
+/// recognises both `PendingScroll::Above` (unmeasured blocks above) and the
+/// true bottom of a long list with unmeasured blocks.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ListEdgeTrack {
+    prev: Option<(bool, gpui::ListOffset, Pixels)>,
+}
+
+impl ListEdgeTrack {
+    pub(crate) fn reset(&mut self) {
+        self.prev = None;
+    }
+}
+
+/// Checks or steps a `ListState` for a held drag at `pos_y` against `view`.
+/// Uses cross-frame laid-out positions (like `smooth_scroll.rs`) instead of
+/// comparing `logical_scroll_top()` before and after `scroll_by` synchronously.
+/// Calls `before_scroll` right before scrolling when `seconds > 0.0`.
+pub(crate) fn step_list_edge(
+    list: &gpui::ListState,
+    view: Bounds<Pixels>,
+    pos_y: Pixels,
+    seconds: f32,
+    track: &mut ListEdgeTrack,
+    before_scroll: impl FnOnce(),
+) -> EdgeStep {
+    let Some(out) = edge_overshoot(pos_y, view.top(), view.bottom()) else {
+        track.reset();
+        return EdgeStep::Inside;
+    };
+    let up = out < px(0.0);
+    if list_at_end(list, up) {
+        track.reset();
+        return EdgeStep::AtEnd;
+    }
+    let here_top = list.logical_scroll_top();
+    let here_est = list.estimated_scroll_metrics().0;
+    if seconds <= 0.0 {
+        if track.prev.is_some_and(|(was_up, ..)| was_up != up) {
+            track.reset();
+        }
+        return EdgeStep::Wait;
+    }
+    if let Some((was_up, prev_top, prev_est)) = track.prev
+        && was_up == up
+        && prev_top == here_top
+        && prev_est == here_est
+    {
+        track.reset();
+        return EdgeStep::AtEnd;
+    }
+    let delta = step(out, seconds);
+    if delta == px(0.0) {
+        return EdgeStep::Wait;
+    }
+    track.prev = Some((up, here_top, here_est));
+    before_scroll();
+    list.scroll_by(delta);
+    let more = !list_at_end(list, up);
+    if !more {
+        track.reset();
+    }
+    EdgeStep::Scrolled { more }
+}
+
+fn list_at_end(list: &gpui::ListState, up: bool) -> bool {
+    let top = list.logical_scroll_top();
+    if up {
+        top.item_ix == 0 && top.offset_in_item <= px(0.0)
+    } else {
+        let (_, content, shown) = list.estimated_scroll_metrics();
+        content <= shown
+            || list.is_scrolled_to_end() == Some(true)
+            || top.item_ix >= list.item_count()
+    }
+}
+
+/// Drag autoscroll travel for `out` pixels past an edge over `seconds`,
+/// using the `out / 3` (clamped to `2..=60` px per 16 ms) curve and the
+/// shared frame time cap (`smooth_scroll::MAX_FRAME_DT_MS`).
 pub(crate) fn step(out: Pixels, seconds: f32) -> Pixels {
     let out = f32::from(out);
+    if out == 0.0 || !seconds.is_finite() || seconds <= 0.0 {
+        return px(0.0);
+    }
+    let seconds = seconds.min((crate::smooth_scroll::MAX_FRAME_DT_MS / 1000.0) as f32);
     px(out.signum() * (out.abs() / 3.0).clamp(2.0, 60.0) * (seconds / 0.016))
 }
 
@@ -228,6 +360,38 @@ pub(crate) fn reveal(mut bounds: Bounds<Pixels>, line: &LineLayout, caret: usize
     sx.set(offset);
     bounds.origin.x -= offset;
     bounds
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::{edge_overshoot, step};
+    use gpui::px;
+
+    #[test]
+    fn drag_edge_scroll_rule_table() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/drag-edge-scroll.tsv");
+        for line in table.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [case, min, max, pos, dt_ms, want_out, want_step] = cols[..] else {
+                panic!("bad row: {line}");
+            };
+            let min: f32 = min.parse().unwrap();
+            let max: f32 = max.parse().unwrap();
+            let pos: f32 = pos.parse().unwrap();
+            let dt_s: f32 = dt_ms.parse::<f32>().unwrap() / 1000.0;
+            let got_out = edge_overshoot(px(pos), px(min), px(max));
+            if want_out == "none" {
+                assert_eq!(got_out, None, "{case}");
+                continue;
+            }
+            let want_out: f32 = want_out.parse().unwrap();
+            let want_step: f32 = want_step.parse().unwrap();
+            let out = got_out.unwrap_or_else(|| panic!("{case}: expected overshoot {want_out}"));
+            assert!((f32::from(out) - want_out).abs() < 1e-4, "{case}: out={out:?} want={want_out}");
+            let got_step = f32::from(step(out, dt_s));
+            assert!((got_step - want_step).abs() < 1e-4, "{case}: step={got_step} want={want_step}");
+        }
+    }
 }
 
 #[cfg(feature = "shot")]
@@ -467,5 +631,833 @@ mod tests {
         cx.simulate_mouse_move(point(px(16.0), px(-160.0)), Left, Modifiers::default());
         finish(cx);
         cx.update(|_, cx| assert_eq!(input.read(cx).buf.head, 0));
+    }
+
+    #[test]
+    fn drag_past_bottom_moves_same_distance_across_editor_source_and_field() {
+        use crate::editor::Editor;
+        use crate::modes::Mode;
+
+        fn draw_frame(cx: &mut VisualTestContext, ms: u64) -> usize {
+            let ran = frame(cx, ms);
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            cx.run_until_parked();
+            ran
+        }
+
+        #[derive(Clone, Copy)]
+        struct DragRuleRow {
+            case: &'static str,
+            min: f32,
+            max: f32,
+            pos: f32,
+            dt_ms: u64,
+            want_out: Option<f32>,
+            want_step: f32,
+        }
+
+        fn map_rule_pos(row: DragRuleRow, min: Pixels, max: Pixels) -> Pixels {
+            if row.pos < row.min {
+                min - px(row.min - row.pos)
+            } else if row.pos > row.max {
+                max + px(row.pos - row.max)
+            } else {
+                let half = (max - min) * 0.5;
+                let d_lo = px(row.pos - row.min);
+                let d_hi = px(row.max - row.pos);
+                if d_lo <= d_hi {
+                    min + d_lo.min(half)
+                } else {
+                    max - d_hi.min(half)
+                }
+            }
+        }
+
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/drag-edge-scroll.tsv");
+        let rows: Vec<DragRuleRow> = table
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let cols: Vec<&str> = line.split('\t').collect();
+                let [case, min, max, pos, dt_ms, want_out, want_step] = cols[..] else {
+                    panic!("bad row: {line}");
+                };
+                DragRuleRow {
+                    case,
+                    min: min.parse().unwrap(),
+                    max: max.parse().unwrap(),
+                    pos: pos.parse().unwrap(),
+                    dt_ms: dt_ms.parse().unwrap(),
+                    want_out: (want_out != "none").then(|| want_out.parse().unwrap()),
+                    want_step: want_step.parse().unwrap(),
+                }
+            })
+            .collect();
+
+        fn editor_row(
+            text: &str,
+            mode: Mode,
+            item_ix: usize,
+            is_table: bool,
+            row: DragRuleRow,
+        ) -> Pixels {
+            let mut app = TestAppContext::single();
+            app.update(|cx| cx.set_reduce_motion(true));
+            let text = text.to_string();
+            let (ed, cx) = app.add_window_view(move |_, cx| {
+                let mut style = crate::editor::state_tests::test_style();
+                style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+                Editor::from_text(
+                    "edge.md".into(),
+                    text,
+                    None,
+                    style,
+                    "test",
+                    crate::settings::BODY_SIZE_DEFAULT,
+                    Default::default(),
+                    cx,
+                )
+            });
+            cx.simulate_resize(size(px(1000.0), px(700.0)));
+            cx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(mode, w, cx);
+                    if !is_table {
+                        match mode {
+                            Mode::Source => {
+                                e.modes.source.as_ref().unwrap().update(cx, |s, cx| {
+                                    s.list.scroll_to(gpui::ListOffset { item_ix: 120, offset_in_item: px(0.0) });
+                                    cx.notify();
+                                });
+                            }
+                            _ => {
+                                e.clear_reading_pin();
+                                e.list.scroll_to(gpui::ListOffset { item_ix: 60, offset_in_item: px(0.0) });
+                                cx.notify();
+                            }
+                        }
+                    } else {
+                        e.clear_reading_pin();
+                        e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(400.0) });
+                        cx.notify();
+                    }
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            cx.run_until_parked();
+
+            let (from, view, target_item, start_row) = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                match mode {
+                    Mode::Source => {
+                        let s = e.modes.source.as_ref().expect("source view").read(cx);
+                        let view = s.drag_viewport();
+                        let (vis_ix, b) = s
+                            .list
+                            .laid_out_item_range()
+                            .filter_map(|ix| s.list.bounds_for_item(ix).map(|b| (ix, b)))
+                            .find(|(_, b)| b.top() >= view.top() + px(40.0) && b.bottom() <= view.bottom() - px(40.0))
+                            .expect("source item visible");
+                        (point(view.left() + px(120.0), b.center().y), view, vis_ix, 0usize)
+                    }
+                    _ if is_table => {
+                        let view = e.effective_drag_viewport();
+                        let (r, b) = e
+                            .painted
+                            .iter()
+                            .filter(|(p, _)| p.block == item_ix && p.cell.is_some_and(|(r, c)| r >= 1 && c == 0))
+                            .map(|(p, (b, _))| (p.cell.unwrap().0, *b))
+                            .find(|(_, b)| b.top() >= view.top() + px(40.0) && b.bottom() <= view.bottom() - px(40.0))
+                            .expect("visible table cell");
+                        (b.center(), view, item_ix, r)
+                    }
+                    _ => {
+                        let view = e.effective_drag_viewport();
+                        let (blk, b) = e
+                            .painted
+                            .iter()
+                            .filter(|(p, _)| p.cell.is_none())
+                            .map(|(p, (b, _))| (p.block, *b))
+                            .find(|(_, b)| b.top() >= view.top() + px(40.0) && b.bottom() <= view.bottom() - px(40.0))
+                            .expect("visible paragraph");
+                        (b.center(), view, blk, 0usize)
+                    }
+                }
+            });
+            assert!(view.size.height > px(0.0));
+            let target_y = map_rule_pos(row, view.top(), view.bottom());
+            let out = point(from.x, target_y);
+            let m = Modifiers::default();
+            cx.simulate_mouse_move(from, None, m);
+            cx.simulate_mouse_down(from, Left, m);
+            cx.run_until_parked();
+            let anchor_head = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                if is_table {
+                    start_row
+                } else {
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).buf.head,
+                        _ => e.caret.path.block,
+                    }
+                }
+            });
+            cx.simulate_mouse_move(out, Left, m);
+            cx.run_until_parked();
+            let pre_scroll_head = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                if is_table {
+                    e.cells.sel.as_ref().map_or(start_row, |sel| sel.head.0)
+                } else {
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).buf.head,
+                        _ => e.caret.path.block,
+                    }
+                }
+            });
+
+            let item_top = |cx: &mut VisualTestContext| {
+                cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e
+                            .modes
+                            .source
+                            .as_ref()
+                            .unwrap()
+                            .read(cx)
+                            .list
+                            .bounds_for_item(target_item)
+                            .expect("source item visible")
+                            .top(),
+                        _ => e
+                            .list
+                            .bounds_for_item(target_item)
+                            .expect("editor item visible")
+                            .top(),
+                    }
+                })
+            };
+            let before = item_top(cx);
+            let want_frame = row.want_out.is_some();
+            if want_frame {
+                assert!(draw_frame(cx, row.dt_ms) > 0, "{mode:?} {}: should step on next frame", row.case);
+            } else {
+                draw_frame(cx, row.dt_ms);
+            }
+            let after = item_top(cx);
+            let moved = before - after;
+            if row.want_step > 0.0 {
+                if is_table {
+                    cx.update(|_, cx| {
+                        let sel = ed.read(cx).cells.sel.clone().expect("table cell drag selection");
+                        assert!(
+                            sel.head.0 >= pre_scroll_head && sel.head.0 > anchor_head,
+                            "table {}: sel head {} should advance from {anchor_head} (pre_scroll={pre_scroll_head})",
+                            row.case,
+                            sel.head.0
+                        );
+                        if row.want_step >= 40.0 {
+                            assert!(sel.head.0 > pre_scroll_head, "table {}: sel head {} should pass {pre_scroll_head}", row.case, sel.head.0);
+                        }
+                    });
+                } else {
+                    cx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        let end_head = match mode {
+                            Mode::Source => e.modes.source.as_ref().unwrap().read(cx).buf.head,
+                            _ => e.caret.path.block,
+                        };
+                        assert!(
+                            end_head >= pre_scroll_head && end_head > anchor_head,
+                            "{mode:?} {}: selection head {end_head} should advance from {anchor_head} (pre_scroll={pre_scroll_head})",
+                            row.case
+                        );
+                        if row.want_step >= 40.0 {
+                            assert!(end_head > pre_scroll_head, "{mode:?} {}: selection head {end_head} should pass {pre_scroll_head}", row.case);
+                        }
+                    });
+                }
+            } else if row.want_step < 0.0 {
+                if is_table {
+                    cx.update(|_, cx| {
+                        let sel = ed.read(cx).cells.sel.clone().expect("table cell drag selection");
+                        assert!(
+                            sel.head.0 <= pre_scroll_head && sel.head.0 < anchor_head,
+                            "table {}: sel head {} should move above {anchor_head} (pre_scroll={pre_scroll_head})",
+                            row.case,
+                            sel.head.0
+                        );
+                        if row.want_step <= -40.0 {
+                            assert!(sel.head.0 < pre_scroll_head, "table {}: sel head {} should move above {pre_scroll_head}", row.case, sel.head.0);
+                        }
+                    });
+                } else {
+                    cx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        let end_head = match mode {
+                            Mode::Source => e.modes.source.as_ref().unwrap().read(cx).buf.head,
+                            _ => e.caret.path.block,
+                        };
+                        assert!(
+                            end_head <= pre_scroll_head && end_head < anchor_head,
+                            "{mode:?} {}: selection head {end_head} should move above {anchor_head} (pre_scroll={pre_scroll_head})",
+                            row.case
+                        );
+                        if row.want_step <= -40.0 {
+                            assert!(end_head < pre_scroll_head, "{mode:?} {}: selection head {end_head} should move above {pre_scroll_head}", row.case);
+                        }
+                    });
+                }
+            }
+            cx.simulate_mouse_up(out, Left, Modifiers::default());
+            cx.run_until_parked();
+            let settled = (0..10).any(|_| {
+                let ran = draw_frame(cx, 32);
+                assert_eq!(item_top(cx), after, "{mode:?} {}: no scroll after mouse up", row.case);
+                ran == 0
+            });
+            assert!(settled, "{mode:?} {}: frames go on after mouse up", row.case);
+            moved
+        }
+
+        fn field_row(row: DragRuleRow) -> Pixels {
+            let mut app = TestAppContext::single();
+            let (input, cx) = app.add_window_view(|_, cx| {
+                TemplateInput::new(WeakEntity::new_invalid(), "row\n".repeat(120), font("sans"), cx)
+            });
+            cx.simulate_resize(size(px(180.0), px(240.0)));
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                input.update(cx, |v, cx| {
+                    v.scroll_handle().set_offset(point(px(0.0), px(-600.0)));
+                    cx.notify();
+                });
+                w.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            let view = cx.update(|_, cx| input.read(cx).scroll_handle().bounds());
+            assert!(view.size.height > px(0.0));
+            let from = point(view.left() + px(16.0), view.top() + view.size.height * 0.5);
+            let target_y = map_rule_pos(row, view.top(), view.bottom());
+            let out = point(from.x, target_y);
+            let m = Modifiers::default();
+            cx.simulate_mouse_move(from, None, m);
+            cx.simulate_mouse_down(from, Left, m);
+            cx.run_until_parked();
+            let anchor_head = cx.update(|_, cx| input.read(cx).buf.head);
+            cx.simulate_mouse_move(out, Left, m);
+            cx.run_until_parked();
+            let pre_scroll_head = cx.update(|_, cx| input.read(cx).buf.head);
+            let before = cx.update(|_, cx| -input.read(cx).scroll_handle().offset().y);
+            if row.want_out.is_some() {
+                assert!(frame(cx, row.dt_ms) > 0, "TemplateInput {}: should step on next frame", row.case);
+            } else {
+                assert_eq!(frame(cx, row.dt_ms), 0, "TemplateInput {}: should not request frame", row.case);
+            }
+            let after = cx.update(|_, cx| -input.read(cx).scroll_handle().offset().y);
+            let end_head = cx.update(|_, cx| input.read(cx).buf.head);
+            if row.want_step > 0.0 {
+                assert!(
+                    end_head >= pre_scroll_head && end_head > anchor_head,
+                    "TemplateInput {}: selection head {end_head} should advance from {anchor_head} (pre_scroll={pre_scroll_head})",
+                    row.case
+                );
+                if row.want_step >= 40.0 {
+                    assert!(end_head > pre_scroll_head, "TemplateInput {}: selection head {end_head} should pass {pre_scroll_head}", row.case);
+                }
+            } else if row.want_step < 0.0 {
+                assert!(
+                    end_head <= pre_scroll_head && end_head < anchor_head,
+                    "TemplateInput {}: selection head {end_head} should move above {anchor_head} (pre_scroll={pre_scroll_head})",
+                    row.case
+                );
+                if row.want_step <= -40.0 {
+                    assert!(end_head < pre_scroll_head, "TemplateInput {}: selection head {end_head} should move above {pre_scroll_head}", row.case);
+                }
+            }
+            cx.simulate_mouse_up(out, Left, Modifiers::default());
+            cx.run_until_parked();
+            frame(cx, 32);
+            assert_eq!(cx.update(|_, cx| -input.read(cx).scroll_handle().offset().y), after, "TemplateInput {}: no scroll after mouse up", row.case);
+            assert_eq!(frame(cx, 32), 0, "TemplateInput {}: no further frame after mouse up", row.case);
+            after - before
+        }
+
+        fn find_row(row: DragRuleRow) {
+            let mut app = TestAppContext::single();
+            let (_, input, cx) = field(&mut app);
+            cx.update(|w, cx| {
+                input.update(cx, |v, cx| {
+                    v.select_range(350..350, cx);
+                    cx.notify();
+                });
+                w.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            let view = cx.update(|_, cx| input.read(cx).bounds_for_script().expect("FindInput bounds"));
+            let from = view.center();
+            let target_x = map_rule_pos(row, view.left(), view.right());
+            let out = point(target_x, from.y);
+            drag(cx, from, out);
+            cx.run_until_parked();
+            let before = state(cx, &input);
+            let before_target = cx.update(|_, cx| {
+                input.update(cx, |v, _| super::DragInput::drag(v).target_x.map(|(_, x)| x))
+            });
+            if row.want_out.is_some() {
+                let ran = frame(cx, row.dt_ms);
+                assert!(ran > 0, "FindInput {}: should step on next frame", row.case);
+            } else {
+                assert_eq!(frame(cx, row.dt_ms), 0, "FindInput {}: inside should not request frame", row.case);
+            }
+            let after = state(cx, &input);
+            let after_target = cx.update(|_, cx| {
+                input.update(cx, |v, _| super::DragInput::drag(v).target_x.map(|(_, x)| x))
+            });
+            if row.want_out.is_some() {
+                let (b, a) = (
+                    before_target.unwrap_or_else(|| panic!("FindInput {}: missing target_x before step", row.case)),
+                    after_target.unwrap_or_else(|| panic!("FindInput {}: missing target_x after step", row.case)),
+                );
+                let delta = a - b;
+                assert!(
+                    (delta - px(row.want_step)).abs() <= px(0.5),
+                    "FindInput {}: target_x delta={delta:?} want={:?}",
+                    row.case,
+                    px(row.want_step)
+                );
+            }
+            if row.want_step >= 20.0 {
+                assert!(after.0 > before.0, "FindInput {}: cursor should advance right ({before:?} -> {after:?})", row.case);
+            } else if row.want_step <= -20.0 {
+                assert!(after.0 < before.0, "FindInput {}: cursor should move left ({before:?} -> {after:?})", row.case);
+            } else if row.want_step == 0.0 {
+                assert_eq!(after.1, before.1, "FindInput {}: scroll unchanged", row.case);
+            }
+            cx.simulate_mouse_up(out, Left, Modifiers::default());
+            cx.run_until_parked();
+            frame(cx, 32);
+            assert_eq!(state(cx, &input), after, "FindInput {}: no scroll after mouse up", row.case);
+            assert_eq!(frame(cx, 32), 0, "FindInput {}: no further frame after mouse up", row.case);
+        }
+
+        let note: String = (0..200).map(|i| format!("paragraph line {i}\n\n")).collect();
+        let src_note: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let mut table = String::from("| Col A | Col B |\n| --- | --- |\n");
+        for r in 0..100 {
+            table.push_str(&format!("| row {r} | val {r} |\n"));
+        }
+
+        for row in rows {
+            if row.max <= row.min {
+                assert_eq!(super::edge_overshoot(px(row.pos), px(row.min), px(row.max)), None, "{}", row.case);
+                continue;
+            }
+            let want = px(row.want_step);
+            let ed_d = editor_row(&note, Mode::Edit, 0, false, row);
+            let tbl_d = editor_row(&table, Mode::Edit, 0, true, row);
+            let src_d = editor_row(&src_note, Mode::Source, 0, false, row);
+            let fld_d = field_row(row);
+            find_row(row);
+            assert!((ed_d - want).abs() <= px(0.5), "{}: editor={ed_d:?} want={want:?}", row.case);
+            assert!((tbl_d - want).abs() <= px(0.5), "{}: table={tbl_d:?} want={want:?}", row.case);
+            assert!((src_d - want).abs() <= px(0.5), "{}: source={src_d:?} want={want:?}", row.case);
+            assert!((fld_d - want).abs() <= px(0.5), "{}: field={fld_d:?} want={want:?}", row.case);
+        }
+    }
+
+    fn visible_editor_para(e: &crate::editor::Editor) -> Point<Pixels> {
+        let view = e.effective_drag_viewport();
+        let bar = e.find_bar_bounds();
+        e.painted
+            .iter()
+            .filter(|(p, _)| p.cell.is_none())
+            .map(|(_, (b, _))| *b)
+            .find(|b| {
+                b.top() >= view.top() + px(40.0)
+                    && b.bottom() <= view.bottom() - px(40.0)
+                    && !bar.is_some_and(|fb| fb.contains(&b.center()))
+            })
+            .expect("visible paragraph")
+            .center()
+    }
+
+    #[test]
+    fn edge_drag_handles_unmeasured_blocks_above_and_stops_at_bottom() {
+        use crate::editor::Editor;
+        use crate::modes::Mode;
+
+        fn draw_frame(cx: &mut VisualTestContext, ms: u64) -> usize {
+            let ran = frame(cx, ms);
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            cx.run_until_parked();
+            ran
+        }
+
+        for mode in [Mode::Edit, Mode::Source] {
+            let text: String = if mode == Mode::Source {
+                (0..300).map(|i| format!("line {i}\n")).collect()
+            } else {
+                (0..300).map(|i| format!("paragraph number {i} with several words.\n\n")).collect()
+            };
+            let mut app = TestAppContext::single();
+            app.update(|cx| cx.set_reduce_motion(true));
+            let (ed, cx) = app.add_window_view(move |_, cx| {
+                let mut style = crate::editor::state_tests::test_style();
+                style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+                Editor::from_text(
+                    "long.md".into(),
+                    text,
+                    None,
+                    style,
+                    "test-unmeasured",
+                    crate::settings::BODY_SIZE_DEFAULT,
+                    Default::default(),
+                    cx,
+                )
+            });
+            cx.simulate_resize(size(px(1000.0), px(700.0)));
+            cx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(mode, w, cx);
+                    match mode {
+                        Mode::Source => {
+                            e.modes.source.as_ref().unwrap().update(cx, |s, cx| {
+                                s.list.scroll_to(gpui::ListOffset { item_ix: 150, offset_in_item: px(0.0) });
+                                cx.notify();
+                            });
+                        }
+                        _ => {
+                            e.clear_reading_pin();
+                            e.list.scroll_to(gpui::ListOffset { item_ix: 150, offset_in_item: px(0.0) });
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|w, cx| w.draw(cx).clear(cx));
+            cx.run_until_parked();
+
+            // Drag upward past unmeasured blocks above item 150.
+            let (from, view, top_ix0) = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                match mode {
+                    Mode::Source => {
+                        let s = e.modes.source.as_ref().unwrap().read(cx);
+                        let view = s.list.viewport_bounds();
+                        (point(view.left() + px(100.0), view.top() + px(120.0)), view, s.list.logical_scroll_top().item_ix)
+                    }
+                    _ => {
+                        let view = e.effective_drag_viewport();
+                        (visible_editor_para(e), view, e.list.logical_scroll_top().item_ix)
+                    }
+                }
+            });
+            assert!(top_ix0 >= 100, "{mode:?}: setup scrolled to middle ({top_ix0})");
+            drag(cx, from, point(from.x, view.top() - px(80.0)));
+            assert!(
+                cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).is_dragging(),
+                        _ => e.dragging,
+                    }
+                }),
+                "{mode:?}: upward setup dragging"
+            );
+            for _ in 0..10 {
+                draw_frame(cx, 16);
+            }
+            let top_ix_after_up = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                match mode {
+                    Mode::Source => e.modes.source.as_ref().unwrap().read(cx).list.logical_scroll_top().item_ix,
+                    _ => e.list.logical_scroll_top().item_ix,
+                }
+            });
+            assert!(
+                top_ix_after_up < top_ix0,
+                "{mode:?}: upward drag past unmeasured blocks stopped early ({top_ix0} -> {top_ix_after_up})"
+            );
+            cx.simulate_mouse_up(point(from.x, view.top() - px(80.0)), Left, Modifiers::default());
+            cx.run_until_parked();
+
+            // Jump near bottom with unmeasured blocks above, drag past bottom -> must settle (no endless frames).
+            cx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    match mode {
+                        Mode::Source => {
+                            e.modes.source.as_ref().unwrap().update(cx, |s, cx| {
+                                s.list.scroll_to(gpui::ListOffset { item_ix: 260, offset_in_item: px(0.0) });
+                                cx.notify();
+                            });
+                        }
+                        _ => {
+                            e.clear_reading_pin();
+                            e.list.scroll_to(gpui::ListOffset { item_ix: 275, offset_in_item: px(0.0) });
+                            cx.notify();
+                        }
+                    }
+                });
+                w.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            let from2 = cx.update(|_, cx| {
+                let e = ed.read(cx);
+                match mode {
+                    Mode::Source => {
+                        let s = e.modes.source.as_ref().unwrap().read(cx);
+                        let v = s.list.viewport_bounds();
+                        point(v.left() + px(100.0), v.top() + px(120.0))
+                    }
+                    _ => visible_editor_para(e),
+                }
+            });
+            drag(cx, from2, point(from2.x, view.bottom() + px(80.0)));
+            assert!(
+                cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).is_dragging(),
+                        _ => e.dragging,
+                    }
+                }),
+                "{mode:?}: bottom setup dragging"
+            );
+            let mut settled = false;
+            for _ in 0..80 {
+                let ran = draw_frame(cx, 32);
+                let edge_active = cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).has_edge_drag(),
+                        _ => e.autoscroll.is_some(),
+                    }
+                });
+                if !edge_active && ran == 0 {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "{mode:?}: bottom edge drag kept requesting frames forever");
+        }
+    }
+
+    #[test]
+    fn drag_ends_on_all_six_triggers_in_editor_source_and_fields() {
+        use crate::editor::Editor;
+        use crate::modes::Mode;
+
+        for trigger in ["mouse_up", "move_no_button", "blur", "deactivate", "replace", "escape"] {
+            for mode in [Mode::Edit, Mode::Source] {
+                let text: String = if mode == Mode::Source {
+                    (0..200).map(|i| format!("line {i}\n")).collect()
+                } else {
+                    (0..200).map(|i| format!("paragraph {i} body text\n\n")).collect()
+                };
+                let mut app = TestAppContext::single();
+                app.update(|cx| {
+                    cx.set_reduce_motion(true);
+                    crate::editor::bind_keys(cx);
+                    crate::find::bind_keys(cx);
+                });
+                let (ed, cx) = app.add_window_view(move |_, cx| {
+                    let mut style = crate::editor::state_tests::test_style();
+                    style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+                    Editor::from_text(
+                        "end.md".into(),
+                        text,
+                        None,
+                        style,
+                        "test-end",
+                        crate::settings::BODY_SIZE_DEFAULT,
+                        Default::default(),
+                        cx,
+                    )
+                });
+                cx.simulate_resize(size(px(1000.0), px(700.0)));
+                cx.update(|w, cx| {
+                    // A window in the back is told nothing about its focus.
+                    w.activate_window();
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(mode, w, cx);
+                        if trigger == "escape" {
+                            e.open_find(w, cx);
+                            if mode == Mode::Source {
+                                let pane = e.modes.source.as_ref().unwrap().read(cx).focus.clone();
+                                w.focus(&pane, cx);
+                            } else {
+                                w.focus(&e.focus, cx);
+                            }
+                        }
+                    });
+                });
+                cx.run_until_parked();
+                cx.update(|w, cx| w.draw(cx).clear(cx));
+                cx.run_until_parked();
+
+                let (from, out) = cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => {
+                            let s = e.modes.source.as_ref().unwrap().read(cx);
+                            let v = s.list.viewport_bounds();
+                            let from = point(v.left() + px(100.0), v.top() + px(120.0));
+                            (from, point(from.x, v.bottom() + px(80.0)))
+                        }
+                        _ => {
+                            let v = e.effective_drag_viewport();
+                            let from = visible_editor_para(e);
+                            (from, point(from.x, v.bottom() + px(80.0)))
+                        }
+                    }
+                });
+                drag(cx, from, out);
+                frame(cx, 16);
+                cx.update(|w, cx| w.draw(cx).clear(cx));
+                assert!(
+                    cx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        match mode {
+                            Mode::Source => e.modes.source.as_ref().unwrap().read(cx).is_dragging(),
+                            _ => e.dragging,
+                        }
+                    }),
+                    "{mode:?}/{trigger}: setup dragging (from={from:?} out={out:?})"
+                );
+                match trigger {
+                    "mouse_up" => cx.simulate_mouse_up(out, Left, Modifiers::default()),
+                    "move_no_button" => cx.simulate_mouse_move(out, None, Modifiers::default()),
+                    "blur" => cx.update(|w, cx| w.blur(cx)),
+                    "deactivate" => cx.deactivate_window(),
+                    "replace" => cx.update(|_, cx| {
+                        ed.update(cx, |e, cx| {
+                            if mode == Mode::Source {
+                                e.modes.source.as_ref().unwrap().update(cx, |s, cx| s.set_text("replaced\n".repeat(200), cx));
+                            } else {
+                                e.replace_whole_document_text(&"replaced paragraph\n\n".repeat(200), cx);
+                            }
+                        });
+                    }),
+                    _ => cx.simulate_keystrokes("escape"),
+                }
+                cx.run_until_parked();
+                cx.update(|w, cx| w.draw(cx).clear(cx));
+                cx.run_until_parked();
+                let stopped = cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => {
+                            let s = e.modes.source.as_ref().unwrap().read(cx);
+                            (!s.is_dragging(), !s.has_edge_drag(), e.find.is_some())
+                        }
+                        _ => (!e.dragging, e.autoscroll.is_none(), e.find.is_some()),
+                    }
+                });
+                assert!(stopped.0 && stopped.1, "{mode:?}/{trigger}: drag not cleared ({stopped:?})");
+                if trigger == "escape" {
+                    assert!(stopped.2, "{mode:?}/escape: Esc that ended drag must leave find bar open");
+                }
+            }
+        }
+
+        // Escape on FindInput stops drag without emitting Cancel.
+        {
+            let mut app = TestAppContext::single();
+            app.update(|cx| crate::find::bind_keys(cx));
+            let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+            let c_flag = cancelled.clone();
+            let (host, cx) = app.add_window_view(move |_, cx| {
+                Host(Some(cx.new(|cx| {
+                    let c_flag = c_flag.clone();
+                    crate::find::FindInput::new_standalone(
+                        "esc-drag",
+                        "FindInput",
+                        "",
+                        crate::editor::state_tests::test_style(),
+                        std::rc::Rc::new(move |ev, _, _| {
+                            if matches!(ev, crate::find::FindInputEvent::Cancel) {
+                                c_flag.set(true);
+                            }
+                        }),
+                        cx,
+                    )
+                })))
+            });
+            let input = cx.update(|w, cx| {
+                w.set_script_active(true);
+                let input = host.read(cx).0.clone().unwrap();
+                input.update(cx, |v, cx| {
+                    v.set_text(&"abcdef".repeat(80), cx);
+                    v.select_range(0..0, cx);
+                });
+                input
+            });
+            cx.run_until_parked();
+            drag(cx, point(px(32.0), px(8.0)), point(px(320.0), px(8.0)));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(!cancelled.get(), "FindInput: Esc ending drag must not emit Cancel");
+            let stopped = state(cx, &input);
+            frame(cx, 32);
+            assert_eq!(state(cx, &input), stopped, "FindInput: Esc ending drag stops scrolling");
+            assert_eq!(frame(cx, 32), 0, "FindInput: Esc ending drag stops frames");
+            let _ = input;
+        }
+
+        // Escape and move_no_button on MathInput stop drag without closing the input.
+        {
+            let mut app = TestAppContext::single();
+            app.update(|cx| crate::mathpop::bind_keys(cx));
+            let text = "x+1".repeat(120);
+            let (math, cx) = app.add_window_view(|_, cx| {
+                MathInput::new(WeakEntity::new_invalid(), text, false, font("sans"), px(16.0), Default::default(), cx)
+            });
+            cx.simulate_resize(size(px(180.0), px(240.0)));
+            cx.run_until_parked();
+            drag(cx, point(px(80.0), px(12.0)), point(px(-160.0), px(12.0)));
+            assert!(cx.update(|_, cx| math.update(cx, |v, _| super::DragInput::drag(v).held.is_some())));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| math.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "MathInput: Esc stopped drag");
+            drag(cx, point(px(80.0), px(12.0)), point(px(-160.0), px(12.0)));
+            assert!(cx.update(|_, cx| math.update(cx, |v, _| super::DragInput::drag(v).held.is_some())));
+            cx.simulate_mouse_move(point(px(-160.0), px(12.0)), None, Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| math.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "MathInput: move_no_button stopped drag");
+        }
+
+        // Escape and set_text (replace) on TemplateInput stop drag and frames.
+        {
+            let mut app = TestAppContext::single();
+            let (input, cx) = app.add_window_view(|_, cx| {
+                TemplateInput::new(WeakEntity::new_invalid(), "row\n".repeat(80), font("sans"), cx)
+            });
+            cx.simulate_resize(size(px(180.0), px(240.0)));
+            cx.run_until_parked();
+            drag(cx, point(px(16.0), px(24.0)), point(px(16.0), px(320.0)));
+            assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_some())));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "TemplateInput: Esc stopped drag");
+            let stopped_y = cx.update(|_, cx| input.read(cx).scroll_handle().offset().y);
+            frame(cx, 32);
+            assert_eq!(cx.update(|_, cx| input.read(cx).scroll_handle().offset().y), stopped_y, "TemplateInput: Esc stops scrolling");
+            assert_eq!(frame(cx, 32), 0, "TemplateInput: Esc stops frames");
+            drag(cx, point(px(16.0), px(24.0)), point(px(16.0), px(320.0)));
+            assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_some())));
+            cx.update(|_, cx| input.update(cx, |v, cx| v.set_text("row\n".repeat(80), cx)));
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "TemplateInput: set_text stopped drag even with identical text");
+            let replaced_y = cx.update(|_, cx| input.read(cx).scroll_handle().offset().y);
+            frame(cx, 32);
+            assert_eq!(cx.update(|_, cx| input.read(cx).scroll_handle().offset().y), replaced_y, "TemplateInput: set_text stops scrolling");
+            assert_eq!(frame(cx, 32), 0, "TemplateInput: set_text stops frames");
+        }
     }
 }

@@ -268,7 +268,7 @@ pub(super) fn open_tree_menu_by_keyboard(
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    if shell.has_l3_modal(cx) || shell.tree_dialog.is_some() {
+    if shell.blocks_shell_keys(cx) {
         return;
     }
     let active = shell.active_path().map(Path::to_owned);

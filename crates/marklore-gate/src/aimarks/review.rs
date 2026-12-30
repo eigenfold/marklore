@@ -724,7 +724,8 @@ impl Proposals {
                 Block::Quote(_) => "quote",
                 Block::Details { .. } => "details",
                 Block::Columns(_) => "columns",
-                Block::Raw { kind: RawKind::Code, source, .. } if crate::diagram::may_be_mermaid(source) => "mermaid",
+                Block::Raw { kind: RawKind::Code, source, .. }
+                    if crate::diagram::may_be_mermaid(source) && crate::diagram::mermaid_source(source).is_some() => "mermaid",
                 Block::Raw { kind: RawKind::Code, .. } => "code",
                 Block::Raw { kind: RawKind::Table, .. } => "table",
                 Block::Raw { kind: RawKind::Quote, .. } => "quote",
@@ -1722,7 +1723,7 @@ impl Proposals {
             return (note.stale.clone(), note.changed);
         }
         let stale = (prop.kind == ProposalKind::Edit)
-            .then(|| proposals::locate_proposal(&ed.file_text(), prop).err())
+            .then(|| proposals::locate_proposal(&ed.note_text(), prop).err())
             .flatten();
         let changed = ed.has_changes();
         *kept = Some(BarNote { tab_id, proposal_id: prop.id.clone(), text, stale: stale.clone(), changed });
@@ -2672,7 +2673,7 @@ mod tests {
             vcx.run_until_parked();
             vcx.update(|_, cx| {
                 let s = shell.read(cx);
-                (s.ai_marks.proposals.read(cx).active.is_some(), s.editor().unwrap().read(cx).file_text())
+                (s.ai_marks.proposals.read(cx).active.is_some(), s.editor().unwrap().read(cx).note_text())
             })
         };
         let fits = format!("{text}\nLast line.\n");

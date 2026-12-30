@@ -424,19 +424,20 @@ pub(crate) mod suite {
         assert!(!TreeOpJob::SaveNote {
             editor_id: ed_id,
             rename_heading: false,
-            after: SaveAfter::SaveAsClose(None),
+            after: SaveAfter::SaveAsClose(None, Default::default()),
             report: None,
         }
         .is_save_close());
         assert!(TreeOpJob::SaveNote {
             editor_id: ed_id,
             rename_heading: false,
-            after: SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)),
+            after: SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window), Default::default()),
             report: None,
         }
         .is_save_close());
         assert!(!TreeOpJob::SaveAsOther {
             editor_id: ed_id,
+            focus: Default::default(),
             target: PathBuf::from("a.md"),
             folder: PathBuf::from("."),
             root: None,
@@ -447,6 +448,7 @@ pub(crate) mod suite {
         .is_save_close());
         assert!(TreeOpJob::SaveAsOther {
             editor_id: ed_id,
+            focus: Default::default(),
             target: PathBuf::from("a.md"),
             folder: PathBuf::from("."),
             root: None,
@@ -643,11 +645,11 @@ pub(crate) mod suite {
     #[test]
     fn save_after_is_closing_matches_closing_save_paths() {
         assert!(!SaveAfter::None.is_closing());
-        assert!(!SaveAfter::SaveAsClose(None).is_closing());
+        assert!(!SaveAfter::SaveAsClose(None, Default::default()).is_closing());
         assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Tab).is_closing());
         assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Window).is_closing());
-        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Tab)).is_closing());
-        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Tab), Default::default()).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window), Default::default()).is_closing());
     }
 
     #[test]
@@ -1089,7 +1091,7 @@ pub(crate) mod suite {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn tree_write_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn tree_write_test_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1307,12 +1309,12 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), stale, cx);
             s.insert_tab(path, ed.clone(), false, cx);
             apply_tree_index_rewrite(s, &index, text, &twins, cx);
-            assert_eq!(ed.read(cx).file_text(), stale);
+            assert_eq!(ed.read(cx).note_text(), stale);
             ed
         }).unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).note_text(), written);
             assert_eq!(ed.read(cx).saved_text(), &written);
         });
         drop(cx);
@@ -1366,7 +1368,7 @@ pub(crate) mod suite {
         cx.executor().advance_clock(crate::shell_style::motion::FAST);
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), written2);
+            assert_eq!(ed.read(cx).note_text(), written2);
             assert_eq!(ed.read(cx).saved_text(), &written2);
         });
 
@@ -1388,7 +1390,7 @@ pub(crate) mod suite {
         cx.executor().advance_clock(crate::shell_style::motion::FAST);
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), user_edit);
+            assert_eq!(ed.read(cx).note_text(), user_edit);
             assert!(ed.read(cx).has_changes());
         });
         drop(cx);
@@ -1425,7 +1427,7 @@ pub(crate) mod suite {
                 crate::extsync::Conflict { disk: before.to_string(), hidden: false },
             );
             apply_tree_index_rewrite(s, &index, text, &twins, cx);
-            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).note_text(), written);
             assert!(!s.disk.conflicts.contains_key(&id));
         }).unwrap();
         drop(cx);
@@ -1445,7 +1447,7 @@ pub(crate) mod suite {
                 ed.apply_document_text(newer.to_owned(), false, cx);
                 assert!(!ed.has_changes());
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
-                assert_eq!(ed.file_text(), newer);
+                assert_eq!(ed.note_text(), newer);
                 assert_eq!(ed.saved_text().as_str(), newer);
             });
         });
@@ -1463,7 +1465,7 @@ pub(crate) mod suite {
                 ed.reload_external_text("a [T](new.md)\n", cx);
                 assert_eq!(ed.marked, Some(0..1));
                 assert_eq!(ed.saved_text().as_str(), before);
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -1477,7 +1479,7 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             ed.update(cx, |ed, cx| {
                 assert_eq!(take_repaired_text(ed, &path, Some(before.into()), repaired, cx), (true, 0));
-                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (repaired, repaired));
                 assert_eq!(ed.undo.past.len(), 1);
             });
 
@@ -1486,7 +1488,7 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             ed.update(cx, |ed, cx| {
                 assert_eq!(take_repaired_text(ed, &path, Some(other.into()), repaired, cx), (true, 0));
-                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (repaired, repaired));
                 assert!(ed.undo.past.is_empty(), "undo must not bring back text without the added line");
                 assert!(!ed.has_changes());
             });
@@ -1538,7 +1540,7 @@ pub(crate) mod suite {
             assert_eq!(toast.move_id, Some(s.tree_queue.last_move_id()));
             assert_eq!(toast.message, warning);
             assert_eq!(ed.read(cx).status, warning);
-            assert_eq!(ed.read(cx).file_text(), before);
+            assert_eq!(ed.read(cx).note_text(), before);
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1564,7 +1566,7 @@ pub(crate) mod suite {
                     ed.marked = Some(0..1);
                     assert_eq!(take_repaired_text(ed, &path, Some(read_from.into()), repaired, cx), (false, 1));
                     assert_eq!(ed.marked, Some(0..1));
-                    assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (before, before));
+                    assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (before, before));
                 });
             }
         });
@@ -1595,6 +1597,7 @@ pub(crate) mod suite {
         let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
             &dir, scope, &plan, true, &drafts, &backups, None,
         ).unwrap() else { panic!("unchanged plan") };
+        assert!(!outcome.rename.as_ref().unwrap().achieved(None, None, false));
         assert_eq!(outcome.failed, ["New.md"]);
         assert!(outcome.undo.is_none());
 
@@ -1694,7 +1697,7 @@ pub(crate) mod suite {
                 assert_ne!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
                 let deferred = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(),
                     None, kind, None, None, window, cx);
-                assert_eq!(ed.read(cx).file_text(), draft);
+                assert_eq!(ed.read(cx).note_text(), draft);
                 assert!(s.toast_gen > generation);
                 let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
                 let conflict = t_plural(
@@ -1778,7 +1781,7 @@ pub(crate) mod suite {
             assert_eq!(applied.skipped_conflicts > 0, open);
             if let Some(ed) = ed {
                 assert!(s.disk.draft_over_cap.contains(&ed.entity_id()));
-                assert_eq!(ed.read(cx).file_text(), draft);
+                assert_eq!(ed.read(cx).note_text(), draft);
             }
             let batch = match applied.deferred_undo {
                 Some((undo, _, updates)) => {
@@ -1985,7 +1988,7 @@ pub(crate) mod suite {
                 let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
                     RenameSuccessKind::TreeOrIndex { affected_len: plan.affected.len(), update_links: true },
                     None, None, window, cx);
-                assert_eq!(ed.read(cx).file_text(), format!("# New\n\n{expected_body}\n"));
+                assert_eq!(ed.read(cx).note_text(), format!("# New\n\n{expected_body}\n"));
                 let expected = if links == 0 {
                     tf!("已改名为“{to_display}”", to_display => "New")
                 } else {
@@ -2021,7 +2024,7 @@ pub(crate) mod suite {
                 let applied = ed.apply_draft_patch(&patch, cx);
                 assert!(applied.skipped_conflicts > 0);
                 assert_eq!(ed.marked, Some(0..1));
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -2039,10 +2042,10 @@ pub(crate) mod suite {
                 // typed input that a reload would drop.
                 ed.prop_card.editing = Some(crate::propcard::PropEdit::First);
                 assert!(!ed.has_changes());
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
                 assert_eq!(ed.saved_text().as_str(), before);
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -2096,7 +2099,7 @@ pub(crate) mod suite {
             ed.update(cx, |ed, cx| {
                 ed.set_file_path(new_path, cx);
                 assert!(reload_clean_editor(ed, path, Some(before), after, cx));
-                assert_eq!(ed.file_text(), "# Note\n\n[Target](../../Target.md)\n");
+                assert_eq!(ed.note_text(), "# Note\n\n[Target](../../Target.md)\n");
                 assert!(!ed.has_changes());
             });
         });
@@ -3668,6 +3671,45 @@ pub(crate) mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_queued_rename_cannot_take_a_replacement_after_a_link_question() {
+        let _guard = tree_write_test_guard();
+        let root = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-queued-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("Sub");
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = root.join("Alpha.md");
+        std::fs::write(&source, "# Alpha\n").unwrap();
+        std::fs::write(root.join("Move.md"), "# Move\n").unwrap();
+        std::fs::write(root.join("Link.md"), "[Move](Move.md)\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx, root.join("settings.json"), Some(vec![root.clone()]), false,
+        );
+        shell.update(&mut cx, |s, w, cx| s.confirm_move(&root.join("Move.md"), &dest, w, cx)).unwrap();
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, w, cx| {
+            assert!(matches!(s.tree_dialog, Some(TreeDialog::AskLinks { kind: AskLinksKind::Move, .. })));
+            let job = TreeOpJob::plan_rename(source.clone(), "Beta".into(), "Alpha".into(), None, cx);
+            enqueue_tree_op(s, job, w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        std::fs::rename(&source, root.join("Held.md")).unwrap();
+        std::fs::write(&source, "# Someone else\n").unwrap();
+        shell.update(&mut cx, |s, w, cx| s.close_tree_dialog(w, cx)).unwrap();
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, _, _| {
+            assert!(!s.tree_ops_busy() && s.tree_dialog.is_none());
+            assert_eq!(s.toast.as_ref().unwrap().message, t("源文件已被修改或替换，请重试"));
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "# Someone else\n");
+        assert_eq!(std::fs::read_to_string(root.join("Held.md")).unwrap(), "# Alpha\n");
+        assert!(!root.join("Beta.md").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn lazy_file_draft_participates_in_rename_move_trash_and_link_rewrite() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir()
@@ -3738,14 +3780,9 @@ pub(crate) mod suite {
             .update(&mut cx, |s, w, cx| {
                 enqueue_tree_op(
                     s,
-                    TreeOpJob::PlanRename {
-                        root: lib.clone(),
-                        folder: lib.clone(),
-                        old_name: "target.md".into(),
-                        typed: "Renamed".into(),
-                        shown: "Target".into(),
-                        origin: None,
-                    },
+                    TreeOpJob::plan_rename(
+                        target.clone(), "Renamed".into(), "Target".into(), None, cx,
+                    ),
                     w,
                     cx,
                 );
@@ -3866,9 +3903,9 @@ pub(crate) mod suite {
                 let t_ix = s.tabs.iter().position(|t| t.id == target_tid).unwrap();
                 let o_ix = s.tabs.iter().position(|t| t.id == other_tid).unwrap();
                 let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
-                assert!(s.tabs[t_ix].editor().unwrap().read(cx).file_text().contains("unsaved edit"));
-                assert!(s.tabs[o_ix].editor().unwrap().read(cx).file_text().contains("unsaved note"));
-                assert!(s.tabs[i_ix].editor().unwrap().read(cx).file_text().contains("../../other.md"));
+                assert!(s.tabs[t_ix].editor().unwrap().read(cx).note_text().contains("unsaved edit"));
+                assert!(s.tabs[o_ix].editor().unwrap().read(cx).note_text().contains("unsaved note"));
+                assert!(s.tabs[i_ix].editor().unwrap().read(cx).note_text().contains("../../other.md"));
             })
             .unwrap();
 
@@ -3936,7 +3973,7 @@ pub(crate) mod suite {
                 // Typed during the move: the text stays open, the unchanged note closes.
                 s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert_eq!(open(s), [kept.clone()]);
-                assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
+                assert!(s.editor().unwrap().read(cx).note_text().contains("edited"));
                 // The start page before the only note goes with it.
                 s.remove(0, w, cx);
                 s.open_paths(vec![closed.clone()], w, cx);
@@ -4071,7 +4108,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_some());
                 s.answer(crate::shell::Choice::Discard, w, cx);
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
                 assert!(s.accepting_input());
 
                 // Tabs swap positions while the question is open.
@@ -4084,7 +4121,7 @@ pub(crate) mod suite {
                 s.tabs.swap(0, 1);
                 s.answer(crate::shell::Choice::Discard, w, cx);
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
                 assert!(s.accepting_input());
 
                 // Removing the confirmed tab itself clears the question.
@@ -4097,7 +4134,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_none());
                 assert!(s.accepting_input());
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
 
                 // Answering after the confirmed tab is already gone does nothing to other tabs.
                 s.open_paths(vec![target.clone()], w, cx);
@@ -4112,7 +4149,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_none());
                 assert!(s.accepting_input());
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
             })
             .unwrap();
 

@@ -228,6 +228,8 @@ fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
 }
 
 pub(super) fn cached_view(kind: RawKind, source: &str) -> Rc<PreparedView> {
+    #[cfg(test)]
+    marklore_core::edit::raw_source_lookups::count();
     let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
     let ref_hash = active_ref_defs_hash();
     let key = cache_key(tag, ref_hash, source);
@@ -387,7 +389,7 @@ fn register_raw_mark_clicks(
                 cx.stop_propagation();
                 *click.pressed.borrow_mut() = Some(id);
                 click.editor.update(cx, |ed, cx| {
-                    if !ed.shell_modal_open && (ed.anchor.is_some() || ed.cells.sel.is_some()) {
+                    if !ed.has_l3_modal() && (ed.anchor.is_some() || ed.cells.sel.is_some()) {
                         ed.anchor = None;
                         ed.cells.sel = None;
                         cx.notify();
@@ -410,7 +412,7 @@ fn register_raw_mark_clicks(
             if click.pressed.borrow().as_deref() == Some(id.as_str()) {
                 *click.pressed.borrow_mut() = None;
                 let ed = click.editor.read(cx);
-                if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
+                if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.has_l3_modal() {
                     let shell = ed.ai_marks.shell.clone();
                     crate::aimarks::EditorMarks::open(shell, id, window, cx);
                 }
@@ -484,12 +486,7 @@ fn draw_raw_view(
     let view = match &note {
         Some(note) => Rc::clone(&note.view),
         None => {
-            let paint_rev = parts
-                .editor
-                .as_ref()
-                .map(|e| e.paint_rev)
-                .or_else(|| host.within_raw().and_then(|w| w.parts.editor.as_ref()).map(|e| e.paint_rev));
-            if let Some((hits, doc_rev)) = parts.table_hits.zip(paint_rev) {
+            if let Some((hits, doc_rev)) = parts.table_hits.zip(parts.doc_rev) {
                 let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
                 let ref_hash = active_ref_defs_hash();
                 table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(kind, source))
@@ -559,14 +556,32 @@ fn draw_raw_view(
     }
 }
 
+const RAW_SOURCE_SCALE: f32 = 0.85;
+const RAW_SOURCE_PAD_X_EM: f32 = 0.5;
+const RAW_SOURCE_PAD_Y_EM: f32 = 0.25;
+
+/// Height of a raw block drawn as plain monospace source (`render_source`).
+pub(crate) fn raw_source_height(source: &str, font_px: f32, line_height: f32, width: f32) -> f32 {
+    let size = font_px * RAW_SOURCE_SCALE;
+    let inner_w = (width - 2.0 * RAW_SOURCE_PAD_X_EM * font_px).max(size);
+    let rows = crate::sections::code_rows(source, Some(inner_w / size.max(1.0))) as f32;
+    2.0 * RAW_SOURCE_PAD_Y_EM * font_px + rows * size * line_height
+}
+
 /// A raw block as its source `flat`, the text `number` of the raw block it is in.
 fn render_source(inside: &RawHost<'_>, number: usize, flat: &Rc<Flat>, style: &TextStyle) -> AnyElement {
     let n = f32::from(style.size);
     let mut mono_style = style.clone();
     mono_style.font = style.mono.clone();
-    mono_style.size = style.size * 0.85;
+    mono_style.size = style.size * RAW_SOURCE_SCALE;
     mono_style.color = style.muted;
-    let frame = div().w_full().flex().flex_col().bg(style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
+    let frame = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(style.code_bg)
+        .px(px(RAW_SOURCE_PAD_X_EM * n))
+        .py(px(RAW_SOURCE_PAD_Y_EM * n));
     match inside.selectable(number, &mono_style, TextAlign::Left) {
         Some(text) => frame.child(text.as_code(Rc::default())).into_any_element(),
         None => frame.child(code_text(inside, number, Rc::clone(flat), mono_style)).into_any_element(),
@@ -1246,6 +1261,7 @@ fn render_code(
     });
     codetoolbar::CodeCard {
         editor: shown.map(|shown| shown.editor.clone()),
+        peek: inside.around.preview_peek(),
         path: shown.map_or_else(|| path.clone(), |shown| marklore_core::doc::Document::raw_html_path(&shown.raw_path, number)),
         editable: false,
         paint_rev: shown.map_or(0, |shown| shown.paint_rev),
