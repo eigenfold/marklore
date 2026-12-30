@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(lines("`<a id=\"n\">` b\nc <a id=\"k\"></a>\n"), [at(2, "k")]);
         assert_eq!(lines("<!--\n<a id=\"n\"></a>\n-->\n\n    <a id=\"n\"></a>\n\n<a id=\"k\"></a>\n"), [at(7, "k")]);
         assert_eq!(lines("---\nt: 1\n---\n\n> a\n> <a id=\"k\"></a>\n"), [at(6, "k")]);
-        let src = "<a id=\"k\"\n></a>\n\ntext\n";
+        let src = "<a\nid=\"k\"></a>\n\ntext\n";
         assert_eq!(TargetLines::of(&Document::open(src), src).alone, [(1, 2)]);
     }
 
