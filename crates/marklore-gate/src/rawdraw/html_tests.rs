@@ -1821,6 +1821,56 @@ fn caret_glide_yields_to_manual_wheel_and_stays_put() {
 }
 
 #[test]
+fn typing_carries_on_the_glide_that_follows_the_caret() {
+    use gpui::EntityInputHandler as _;
+    let text: String = (0..80).map(|i| format!("Line {i} of text.\n\n")).collect();
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (ed, vcx) = cx.add_window_view(|_, cx| {
+        Editor::from_text("caret-typing.md".into(), text, None, test_style(), "test", 18, PathBuf::new(), cx)
+    });
+    vcx.simulate_resize(size(px(1000.0), px(400.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+    settle(vcx);
+    // Step the caret down until it leaves the view and the page follows it.
+    let row = (4..40)
+        .find(|&b| {
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| e.move_to(Caret { path: TextPath::top(b), at: 0 }, false, cx));
+            });
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.draw(cx).clear(cx);
+            });
+            vcx.update(|_, cx| ed.read(cx).smooth_scroll.following_caret())
+        })
+        .expect("the page follows the caret");
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.replace_text_in_range(None, "x", w, cx);
+            assert!(e.smooth_scroll.following_caret(), "typing leaves the glide going");
+        });
+    });
+    for _ in 0..120 {
+        vcx.executor().advance_clock(crate::motion::refresh_period());
+        let ran = vcx.update(|w, cx| w.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        if ran == 0 && !vcx.update(|_, cx| ed.read(cx).smooth_scroll.is_animating()) {
+            break;
+        }
+    }
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(!e.has_pending_reveal() && !e.smooth_scroll.is_animating());
+        assert!(e.doc.flat(&TextPath::top(row)).is_some_and(|f| f.text.starts_with('x')));
+        let view = e.list.viewport_bounds();
+        let ix = e.block_to_list_item(row).expect("a row");
+        let shown = e.list.bounds_for_item(ix).expect("the typed line is drawn");
+        assert!(shown.top() >= view.top() && shown.bottom() <= view.bottom(), "{shown:?} in {view:?}");
+    });
+}
+
+#[test]
 fn slow_find_then_ai_mark_updates_hits_without_stealing_scroll() {
     let lead: String = (1..=60).map(|i| format!("Filler {i}.\n\n")).collect();
     let note = format!("Top.\n\n{lead}slow_needle here.\n\nMid.\n\n{lead}mark_target words.\n");
