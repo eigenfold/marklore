@@ -6,20 +6,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pulldown_cmark::{Event, HeadingLevel, Tag};
+use pulldown_cmark::{Event, Tag};
 
 use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, is_environment, note_stem, path_key, skipped_name};
 use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, FragmentResolution, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES,
-    PreparedExport, assemble_html_document, build_toc_with_title, escape_html, html_too_large,
-    heading_plain_text, is_footnote_anchor_in_counts,
+    assemble_html_document, build_toc_with_title, escape_html, html_too_large,
+    is_footnote_anchor_in_counts,
     render_markdown_body, render_properties_card_with_title_mode, resolve_exported_fragment,
     skip_event, with_export_events,
 };
-use crate::htmltarget::{ExportedTargets, is_only_link_targets};
-use crate::slug::HeadingTable;
+use crate::htmltarget::ExportedTargets;
+use crate::slug::{HeadingTable, heading_text};
 
 #[path = "export_folder.rs"]
 mod export_folder;
@@ -31,10 +31,12 @@ pub use export_folder::{
     export_multi_html_zip_with_assets,
 };
 use crate::i18n::{t, tf};
-use crate::images::ImageGrants;
+use crate::images::{ImageGrants, is_image_raw};
 use crate::index_list::{FolderNames, entry_of, scan_index};
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit, read_text_head};
 use crate::linktarget::{LinkTarget, Place};
+use crate::model::{Block, Inline};
+use crate::outline::title_block_index;
 use crate::properties::{NoteFront, behind_front, card_layout, split_front};
 use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
 
@@ -166,109 +168,27 @@ impl NoteTitleSource {
     }
 }
 
-enum LeadingH1 {
-    Text(String),
-    ImageOnly,
-}
-
-fn leading_single_h1_plain(
-    prep: &PreparedExport,
-    events: &[(Event<'_>, std::ops::Range<usize>)],
-) -> Option<LeadingH1> {
-    let mut h1_count = 0usize;
-    let mut first_h1_range: Option<(usize, usize)> = None;
-    let mut first_non_anchor_is_h1: Option<bool> = None;
-    let mut depth = 0usize;
-    let mut i = 0usize;
-
-    while i < events.len() {
-        let ev = &events[i].0;
-        if depth == 0 {
-            match ev {
-                Event::Start(Tag::Heading { level, .. }) => {
-                    let end = skip_event(events, i);
-                    if *level == HeadingLevel::H1 {
-                        h1_count += 1;
-                        if first_h1_range.is_none() {
-                            first_h1_range = Some((i + 1, end - 1));
-                        }
-                    }
-                    if first_non_anchor_is_h1.is_none() {
-                        first_non_anchor_is_h1 = Some(*level == HeadingLevel::H1);
-                    }
-                    i = end;
-                    continue;
-                }
-                Event::Start(Tag::Paragraph) => {
-                    let end = skip_event(events, i);
-                    if first_non_anchor_is_h1.is_none() {
-                        let is_anchor = is_anchor_only_events(&events[i + 1..end - 1]);
-                        if !is_anchor {
-                            first_non_anchor_is_h1 = Some(false);
-                        }
-                    }
-                    i = end;
-                    continue;
-                }
-                Event::Start(_) => {
-                    if first_non_anchor_is_h1.is_none() {
-                        first_non_anchor_is_h1 = Some(false);
-                    }
-                    depth += 1;
-                }
-                Event::Rule | Event::Html(_) | Event::DisplayMath(_) => {
-                    if first_non_anchor_is_h1.is_none() {
-                        first_non_anchor_is_h1 = Some(false);
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            match ev {
-                Event::Start(_) => depth += 1,
-                Event::End(_) => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        i += 1;
+/// The text of the heading that is the note's title, `None` without one. A
+/// title that is only a picture has no text of its own: `Some("")`. One with
+/// nothing in it names no note.
+fn leading_title(doc: &crate::Document) -> Option<String> {
+    fn shows_picture(inlines: &[Inline]) -> bool {
+        inlines.iter().any(|i| match i {
+            Inline::Raw { source } => is_image_raw(source),
+            Inline::Link { children, .. } | Inline::Html { children, .. } => shows_picture(children),
+            _ => false,
+        })
     }
-
-    if h1_count == 1 && first_non_anchor_is_h1 == Some(true) {
-        let (from, to) = first_h1_range?;
-        let plain = heading_plain_text(&events[from..to], prep.marker, Some(&prep.math_tokens));
-        let trimmed = plain.trim();
-        if !trimmed.is_empty() {
-            return Some(LeadingH1::Text(trimmed.to_string()));
-        }
-        if events[from..to]
-            .iter()
-            .any(|(ev, _)| matches!(ev, Event::Start(Tag::Image { .. })))
-        {
-            return Some(LeadingH1::ImageOnly);
-        }
-    }
-    None
-}
-
-fn is_anchor_only_events(inner: &[(Event<'_>, std::ops::Range<usize>)]) -> bool {
-    if inner.is_empty() {
-        return false;
-    }
-    let mut joined = String::new();
-    for (ev, _) in inner {
-        match ev {
-            Event::InlineHtml(h) => joined.push_str(h),
-            Event::SoftBreak => {}
-            Event::Text(t) if t.trim().is_empty() => {}
-            _ => return false,
-        }
-    }
-    is_only_link_targets(&joined)
+    let Block::Heading { content, .. } = &doc.blocks[title_block_index(doc)?].block else {
+        return None;
+    };
+    let text = heading_text(content).trim().to_string();
+    (!text.is_empty() || shows_picture(content)).then_some(text)
 }
 
 fn resolve_note_title(
     front: Option<NoteFront<'_>>,
-    leading_h1: Option<LeadingH1>,
+    leading_title: Option<String>,
     index_label: Option<&str>,
     fallback_name: &str,
 ) -> NoteTitleSource {
@@ -278,9 +198,9 @@ fn resolve_note_title(
             .or_else(|| index_label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
             .unwrap_or_else(|| fallback_name.to_string())
     };
-    match leading_h1 {
-        Some(LeadingH1::Text(h1)) => NoteTitleSource::LeadingH1(h1),
-        Some(LeadingH1::ImageOnly) => NoteTitleSource::LeadingH1(fallback_title()),
+    match leading_title {
+        Some(text) if text.is_empty() => NoteTitleSource::LeadingH1(fallback_title()),
+        Some(text) => NoteTitleSource::LeadingH1(text),
         None => {
             if let Some(title) = front.and_then(|front| frontmatter_title(front.yaml)) {
                 return NoteTitleSource::Frontmatter(title);
@@ -294,8 +214,8 @@ fn resolve_note_title(
 }
 
 fn preview_note_title(markdown: &str, index_label: Option<&str>, fallback_name: &str) -> NoteTitleSource {
-    let leading_h1 = with_export_events(behind_front(markdown), leading_single_h1_plain);
-    resolve_note_title(split_front(markdown), leading_h1, index_label, fallback_name)
+    let title = leading_title(&crate::Document::open(markdown));
+    resolve_note_title(split_front(markdown), title, index_label, fallback_name)
 }
 
 fn preview_note_info(
@@ -1063,14 +983,9 @@ pub(crate) fn prescan_note(
         .map(|e| e.refs.len())
         .collect();
     let html_targets = ExportedTargets::of(&doc);
-    let (title_source, min_body_heading) = with_export_events(rest_src, |prep, events| {
-        let title_source = resolve_note_title(
-            front,
-            leading_single_h1_plain(prep, events),
-            note.index_label.as_deref(),
-            &fallback_name,
-        );
-
+    let title_source =
+        resolve_note_title(front, leading_title(&doc), note.index_label.as_deref(), &fallback_name);
+    let min_body_heading = with_export_events(rest_src, |events| {
         let mut min_body_heading = 6u8;
         let mut skipped_leading_h1 = false;
         let mut i = 0usize;
@@ -1099,7 +1014,7 @@ pub(crate) fn prescan_note(
             }
             i += 1;
         }
-        (title_source, min_body_heading)
+        min_body_heading
     });
 
     Ok(PrescannedNote {
@@ -1378,8 +1293,6 @@ pub fn export_multi_html_document_with_assets(
                     embedded_images,
                     unique_image_reads,
                     total_html_bytes: article_html.len(),
-                    seen_first_non_anchor: false,
-                    single_h1: false,
                     starts_with_h1: false,
                     id_prefix: Some(prefix.clone()),
                     heading_title_level: Some(title_lvl),
@@ -1551,6 +1464,18 @@ mod tests {
                 notices: "MIT License".to_string(),
                 ..Default::default()
             },
+        }
+    }
+
+    /// The table of note titles, as the list of notes to export names them.
+    #[test]
+    fn note_title() {
+        for row in include_str!("../tests/fixtures/rules/note-title.tsv").lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let md = row[1].replace('␊', "\n");
+            let source = preview_note_title(&md, None, "file");
+            assert_eq!(source.text(), row[4], "{}", row[0]);
+            assert_eq!(matches!(source, NoteTitleSource::LeadingH1(_)), row[2] != "-", "{}", row[0]);
         }
     }
 
@@ -1774,9 +1699,10 @@ mod tests {
 
     #[test]
     fn anchor_only_malformed_and_cjk_folder_export_do_not_panic() {
-        assert!(!is_anchor_only_events(&[(Event::InlineHtml("<a </a>".into()), 0..1)]));
-        assert!(!is_anchor_only_events(&[(Event::InlineHtml("<a 法</a>".into()), 0..1)]));
-        assert!(is_anchor_only_events(&[(Event::InlineHtml("<a id=\"x\"></a>".into()), 0..1)]));
+        for (anchor, title) in [("<a </a>", None), ("<a 法</a>", None), ("<a id=\"x\"></a>", Some("T"))] {
+            let doc = crate::Document::open(&format!("{anchor}\n\n# T\n"));
+            assert_eq!(leading_title(&doc).as_deref(), title, "{anchor}");
+        }
 
         let root = std::env::temp_dir().join(format!("marklore-multi-cjk-{}", std::process::id()));
         let folder = root.join("法");

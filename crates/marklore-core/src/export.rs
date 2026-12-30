@@ -619,8 +619,7 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) embedded_images: usize,
     pub(crate) unique_image_reads: usize,
     pub(crate) total_html_bytes: usize,
-    pub(crate) seen_first_non_anchor: bool,
-    pub(crate) single_h1: bool,
+    /// Whether the text begins with a `#` heading (`outline::leading_h1`).
     pub(crate) starts_with_h1: bool,
     pub(crate) id_prefix: Option<String>,
     pub(crate) heading_title_level: Option<u8>,
@@ -1467,10 +1466,10 @@ pub(super) fn render_nested_markdown(
 
 pub(crate) fn with_export_events<R>(
     src: &str,
-    f: impl FnOnce(&PreparedExport, &[(Event<'_>, std::ops::Range<usize>)]) -> R,
+    f: impl FnOnce(&[(Event<'_>, std::ops::Range<usize>)]) -> R,
 ) -> R {
     let prep = prepare_export_source(src);
-    with_prepared_cjk(prep.cjk_map.clone(), || f(&prep, &prep.events()))
+    with_prepared_cjk(prep.cjk_map.clone(), || f(&prep.events()))
 }
 
 pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
@@ -1497,6 +1496,12 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     if ctx.link_resolver.is_none() {
         ctx.own_html_targets = ExportedTargets::of(body_doc);
     }
+    let leading_h1 = crate::outline::doc_leading_h1(body_doc);
+    ctx.starts_with_h1 = leading_h1.is_some();
+    let title_line = leading_h1.filter(|h| h.only).and_then(|h1| {
+        let headings = ctx.heading_table.as_deref()?.headings();
+        headings.iter().find(|h| h.path.steps.is_empty() && h.path.block == h1.block).map(|h| h.line)
+    });
     let fn_index = FootnoteIndex::build(body_doc);
     let top_blocks = if fn_index.is_empty() {
         Vec::new()
@@ -1516,24 +1521,6 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         line_starts: &line_starts,
         line_base: Some(ctx.body_line_base),
     };
-
-    // Count top-level H1s for Electron's markTitle rule.
-    let mut h1_count = 0usize;
-    let mut depth = 0usize;
-    for (ev, _) in &events {
-        match ev {
-            Event::Start(Tag::Heading { level, .. }) if depth == 0 => {
-                if *level == pulldown_cmark::HeadingLevel::H1 {
-                    h1_count += 1;
-                }
-                depth += 1;
-            }
-            Event::Start(_) => depth += 1,
-            Event::End(_) => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    ctx.single_h1 = h1_count == 1;
 
     let mut top_out = String::new();
     let mut stack: Vec<SectionFrame> = Vec::new();
@@ -1561,8 +1548,8 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 ctx.footnotes.restore_place(prev_place);
                 let (inner_html, plain_text, toc_label) = rendered?;
                 let at = events[i].1.start;
-                let id = buf
-                    .whole_note_line(at)
+                let line = buf.whole_note_line(at);
+                let id = line
                     .and_then(|ln| {
                         ctx.heading_table
                             .as_deref()
@@ -1571,12 +1558,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     })
                     .map(|slug| ctx.prefix_id(&slug));
                 let folded = section_spans.iter().position(|r| r.contains(&at)).is_some_and(|k| ctx.opts.folded_headings.contains(&k));
-                let is_leading = !html_state.has_open_wrappers() && !ctx.seen_first_non_anchor && stack.is_empty();
-                if is_leading && lvl == 1 {
-                    ctx.starts_with_h1 = true;
-                }
-                let is_note_title = lvl == 1 && ctx.single_h1 && is_leading;
-                ctx.seen_first_non_anchor = true;
+                let is_note_title = title_line.is_some() && line == title_line;
 
                 let out_lvl = if is_note_title {
                     ctx.heading_title_level.unwrap_or(1)
@@ -1650,7 +1632,6 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     if is_anchor_only_html(&block_html) {
                         pending_anchors.push(block_html);
                     } else {
-                        ctx.seen_first_non_anchor = true;
                         for a in pending_anchors.drain(..) {
                             emit_block_html(&mut stack, &mut top_out, &a);
                         }
@@ -2806,8 +2787,6 @@ pub fn export_html_document_with_assets(
         embedded_images: 0,
         unique_image_reads: 0,
         total_html_bytes: 0,
-        seen_first_non_anchor: false,
-        single_h1: false,
         starts_with_h1: false,
         id_prefix: None,
         heading_title_level: None,
@@ -4703,8 +4682,6 @@ mod tests {
                 embedded_images: 0,
                 unique_image_reads: 0,
                 total_html_bytes: 0,
-                seen_first_non_anchor: false,
-                single_h1: false,
                 starts_with_h1: false,
                 id_prefix: None,
                 heading_title_level: None,

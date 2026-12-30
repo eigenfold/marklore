@@ -9,6 +9,7 @@ use gpui::{Pixels, px};
 use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::model::{Block, Inline, ListItem, RawKind};
+use marklore_core::outline::{TitleRole, leading_h1};
 
 use crate::blockdraw::{DETAILS_INSET, NESTED_MIN_W};
 use crate::rawdraw::codetoolbar::{CodeLook, code_card_height};
@@ -29,6 +30,8 @@ enum Sig {
     Head(u8),
     FrontMatter,
     Anchor,
+    /// Laid out as body, but the note's title may stand below it.
+    Definition,
     Body,
 }
 
@@ -93,6 +96,7 @@ enum BlockShape {
     RawHtmlColumns,
     RawHtmlImage,
     RawHtmlOther,
+    RawDefinition,
     RawOther,
 }
 
@@ -139,6 +143,7 @@ impl BlockShape {
                     }
                 }
                 RawKind::FrontMatter => Self::FrontMatter,
+                RawKind::Other if TitleRole::of(b) == TitleRole::Aside => Self::RawDefinition,
                 RawKind::IndexRun | RawKind::Other => Self::RawOther,
             },
         }
@@ -149,15 +154,20 @@ impl BlockShape {
             Self::Heading(level) => Sig::Head(level),
             Self::FrontMatter => Sig::FrontMatter,
             Self::Anchor => Sig::Anchor,
+            Self::RawDefinition => Sig::Definition,
             _ => Sig::Body,
         }
     }
 }
 
-fn title_index(sigs: &[Sig]) -> Option<usize> {
-    let h1 = sigs.iter().filter(|s| **s == Sig::Head(1)).count();
-    let first = sigs.iter().position(|s| !matches!(s, Sig::FrontMatter | Sig::Anchor))?;
-    (h1 == 1 && sigs[first] == Sig::Head(1)).then_some(first)
+impl Sig {
+    fn title_role(self) -> TitleRole {
+        match self {
+            Self::Head(level) => TitleRole::Heading(level),
+            Self::FrontMatter | Self::Anchor | Self::Definition => TitleRole::Aside,
+            Self::Body => TitleRole::Text,
+        }
+    }
 }
 
 struct Open {
@@ -169,7 +179,7 @@ struct Open {
 
 fn entries_from_shapes(shapes: &[BlockShape]) -> Vec<Entry> {
     let sigs: Vec<Sig> = shapes.iter().map(|s| s.sig()).collect();
-    let title = title_index(&sigs);
+    let title = leading_h1(sigs.iter().map(|s| s.title_role())).filter(|h| h.only).map(|h| h.block);
     let mut e: Vec<Entry> = sigs
         .iter()
         .map(|&sig| Entry { sig, depth: 0, head_level: 0, mt_kind: MtKind::None, sec_first: false, sec_last: false })
@@ -230,7 +240,7 @@ fn entries_from_shapes(shapes: &[BlockShape]) -> Vec<Entry> {
                 seen_real = true;
             }
             Sig::FrontMatter => flush(&mut e, &mut pending, 0),
-            Sig::Body if !stack.is_empty() => {
+            Sig::Definition | Sig::Body if !stack.is_empty() => {
                 let depth = stack.len() - 1;
                 flush(&mut e, &mut pending, depth);
                 let top = stack.last_mut().unwrap();
@@ -244,7 +254,7 @@ fn entries_from_shapes(shapes: &[BlockShape]) -> Vec<Entry> {
                 top.last_body = Some(i);
                 seen_real = true;
             }
-            Sig::Body => {
+            Sig::Definition | Sig::Body => {
                 flush(&mut e, &mut pending, 0);
                 seen_real = true;
             }
@@ -348,7 +358,7 @@ fn margins_for_shape(shape: BlockShape, e: &Entry, n: f32) -> (f32, f32) {
             let g = if compact { 0.95 * n } else { crate::images::IMG_GAP_Y * gap_scale };
             (first(g), g)
         }
-        BlockShape::Paragraph | BlockShape::FrontMatter | BlockShape::RawOther => {
+        BlockShape::Paragraph | BlockShape::FrontMatter | BlockShape::RawDefinition | BlockShape::RawOther => {
             (0.0, if compact { 0.95 * n } else { n * gap_scale })
         }
         BlockShape::List { starts_math, ends_math } => {
@@ -1025,6 +1035,18 @@ mod tests {
             text: text.to_string(),
             marks: Marks::default(),
         }])
+    }
+
+    /// `marklore-core`'s table of note titles, as the window lays the blocks out.
+    #[test]
+    fn note_title() {
+        for row in include_str!("../../marklore-core/tests/fixtures/rules/note-title.tsv").lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let doc = marklore_core::Document::open(&row[1].replace('␊', "\n"));
+            let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+            let title = places(&refs, 16.0).iter().position(|p| p.title);
+            assert_eq!(title, row[2].parse().ok(), "{}", row[0]);
+        }
     }
 
     #[test]

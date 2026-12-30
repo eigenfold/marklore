@@ -1325,6 +1325,77 @@ fn heading_anchors() {
 }
 
 #[test]
+fn note_title() {
+    use marklore_core::outline;
+    for row in rows(include_str!("fixtures/rules/note-title.tsv")) {
+        let [what, md, title, begins, export_title] = row[..] else { panic!("{row:?}") };
+        let (md, title) = (written(md), title.parse::<usize>().ok());
+        let doc = Document::open(&md);
+        assert_eq!(outline::title_block_index(&doc), title, "{what}");
+        assert_eq!(outline::doc_leading_h1(&doc).is_some(), begins == "yes", "{what}");
+        let in_outline = outline::extract_outline(&doc).iter().any(|i| i.path.steps.is_empty() && Some(i.path.block) == title);
+        assert!(!in_outline, "{what}: the title stands in the outline");
+
+        let exported = |md: &str| {
+            export::export_html_document(
+                md,
+                &export::ExportOptions { name: "file.md".into(), ..Default::default() },
+                &mut export::PlainFormulaRenderer,
+                &export::NoopHighlighter,
+            )
+            .unwrap()
+            .html
+        };
+        let titles = |html: &str| html.matches(" class=\"note-title\"").count();
+        assert_eq!(titles(&exported(&md)), title.is_some() as usize, "{what}: single export");
+        // The title of the front matter shows only above a text that does not begin with one.
+        if !md.starts_with("---") {
+            let html = exported(&format!("---\ntitle: Front\n---\n\n{md}\n"));
+            assert_eq!(html.contains("class=\"prop-title\""), begins == "no", "{what}: title of the front matter in {html}");
+        }
+
+        // In one page with others a note has one title, its own or one made for it.
+        let note = export_multi::PlannedNote {
+            path: Some(PathBuf::from("file.md")),
+            title: "file".into(),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(md.clone()),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        };
+        let plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(note)],
+            ..Default::default()
+        };
+        let html = export_multi::export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &export_multi::MultiExportOptions {
+                title: "Book".into(),
+                page_breaks: false,
+                paged: false,
+                library_roots: Vec::new(),
+                image_grants: Default::default(),
+                export: Default::default(),
+            },
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap()
+        .html;
+        assert_eq!(titles(&html), 1, "{what}: one page: {html}");
+        let made = html.contains(&format!("id=\"n1:title\" class=\"note-title\">{export_title}<"));
+        assert_eq!(made, title.is_none(), "{what}: {export_title} in {html}");
+    }
+}
+
+#[test]
 fn html_anchors() {
     use marklore_core::{ctxanchor, htmltarget, preview_scan};
     let filler = "filler text ".repeat(preview_scan::PARTIAL_THRESHOLD_BYTES / 12 + 1);

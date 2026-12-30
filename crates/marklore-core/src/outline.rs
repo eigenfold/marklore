@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
+use crate::footnotes::is_footnote_def_source;
 use crate::htmltarget::is_only_link_targets;
 use crate::model::{Block, Inline, Marks, RawKind};
 use crate::slug::{HeadingTable, heading_text};
@@ -79,25 +80,54 @@ pub fn is_anchor_only(block: &Block) -> bool {
     }
 }
 
-/// Returns the top-level block index of the note's sole leading `#` title heading,
-/// matching Electron `src/markdown.js::markTitle` and `src/outline.js::outlineItems`.
-///
-/// Leading front matter and anchor-only paragraphs are skipped. Only when the first
-/// remaining top-level block is an H1 AND there is no other top-level H1 in the note
-/// does that heading act as the note's title (omitted from the outline).
-pub fn title_block_index(doc: &Document) -> Option<usize> {
-    let h1_count = doc
-        .blocks
-        .iter()
-        .filter(|e| matches!(e.block, Block::Heading { level: 1, .. }))
-        .count();
-    if h1_count != 1 {
-        return None;
+/// What a top-level block is to the search for the note's title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleRole {
+    /// None of the note's text: front matter, jump targets, link and footnote
+    /// definitions.
+    Aside,
+    Heading(u8),
+    Text,
+}
+
+impl TitleRole {
+    pub fn of(block: &Block) -> Self {
+        match block {
+            Block::Heading { level, .. } => Self::Heading(*level),
+            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::Aside,
+            Block::Raw { source, kind: RawKind::Other, .. } if is_footnote_def_source(source) => Self::Aside,
+            b if is_anchor_only(b) => Self::Aside,
+            _ => Self::Text,
+        }
     }
-    let first = doc.blocks.iter().position(|e| {
-        !matches!(e.block, Block::Raw { kind: RawKind::FrontMatter, .. }) && !is_anchor_only(&e.block)
-    })?;
-    matches!(doc.blocks[first].block, Block::Heading { level: 1, .. }).then_some(first)
+}
+
+/// The `#` heading a note's text begins with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadingH1 {
+    pub block: usize,
+    /// No other top-level `#` heading stands in the note: it is the note's title.
+    pub only: bool,
+}
+
+/// The `#` heading the text begins with, among a note's top-level blocks
+/// (Electron `src/markdown.js::markTitle`).
+pub fn leading_h1(roles: impl IntoIterator<Item = TitleRole>) -> Option<LeadingH1> {
+    let mut roles = roles.into_iter().enumerate();
+    let (block, first) = roles.find(|(_, role)| *role != TitleRole::Aside)?;
+    (first == TitleRole::Heading(1))
+        .then(|| LeadingH1 { block, only: !roles.any(|(_, role)| role == TitleRole::Heading(1)) })
+}
+
+/// [`leading_h1`] of an open note.
+pub fn doc_leading_h1(doc: &Document) -> Option<LeadingH1> {
+    leading_h1(doc.blocks.iter().map(|e| TitleRole::of(&e.block)))
+}
+
+/// The top-level block that is the note's title: its only `#` heading, when the
+/// text begins with it. The outline leaves it out.
+pub fn title_block_index(doc: &Document) -> Option<usize> {
+    doc_leading_h1(doc).filter(|h| h.only).map(|h| h.block)
 }
 
 fn image_alt(raw: &str) -> Option<&str> {
