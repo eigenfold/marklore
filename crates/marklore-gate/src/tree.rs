@@ -618,6 +618,11 @@ impl Tree {
     }
 
     #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn scroll_to_top_for_test(&self) {
+        self.scroll.0.borrow().base_handle.set_offset(Point::default());
+    }
+
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn scroll_bounds_for_test(&self) -> Bounds<Pixels> {
         self.scroll.0.borrow().base_handle.bounds()
     }

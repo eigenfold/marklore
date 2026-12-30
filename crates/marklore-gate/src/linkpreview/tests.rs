@@ -3019,7 +3019,10 @@ mod suite {
                 ed.update(cx, |e, cx| {
                     e.set_mode(crate::modes::Mode::Edit, w, cx);
                     e.clear_reading_pin();
+                    cx.notify();
                 });
+                // Opening the window has already compiled it once.
+                crate::diagram_view::forget_all_for_test();
             });
             // Point 3: first draw creates the compiling placeholder (fit_scale: None) before bg compile finishes.
             vcx.update(|w, cx| w.draw(cx).clear(cx));
@@ -3037,8 +3040,18 @@ mod suite {
                 )
             });
             crate::smooth_scroll::clear_touchpad_memory_for_test();
-            vcx.simulate_mouse_move(pspot, None, Modifiers::default());
-            vcx.update(|w, cx| w.dispatch_event(scroll_ev(pspot, true, notch_down), cx));
+            // Dispatched directly: `simulate_*` would let the compile finish.
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: pspot,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+                w.dispatch_event(scroll_ev(pspot, true, notch_down), cx);
+            });
             vcx.update(|_, cx| {
                 assert!(crate::diagram_view::is_compiling_for_test(), "diagram still compiling during Ctrl+wheel down");
                 assert_eq!(list_top(&ed.read(cx).list), top_p, "compiling diagram swallows Ctrl+wheel down");
@@ -4167,6 +4180,8 @@ mod suite {
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 if let Some(t) = s.tree.as_mut() {
+                    // Showing the open note has scrolled it down.
+                    t.scroll_to_top_for_test();
                     t.set_kb_tip_for_test(true);
                 }
                 cx.notify();

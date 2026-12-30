@@ -962,7 +962,8 @@ mod tests {
                     .list
                     .laid_out_item_range()
                     .filter_map(|ix| s.list.bounds_for_item(ix).map(|b| (ix, b)))
-                    .find(|(_, b)| b.top() >= view.top() + px(40.0) && b.bottom() <= view.bottom() - px(40.0))
+                    // In the middle: it stays on screen whichever way the row scrolls.
+                    .find(|(_, b)| b.bottom() >= view.center().y)
                     .expect("split source item visible");
                 (point(view.left() + px(120.0), b.center().y), view, vis_ix)
             });

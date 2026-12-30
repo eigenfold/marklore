@@ -896,6 +896,12 @@ pub(crate) fn pending_count() -> usize {
     STORE.with(|s| s.borrow().compiling.len() + s.borrow().raster_queue.len())
 }
 
+/// Forgets every drawing, so that the next frame starts compiling again.
+#[cfg(all(test, feature = "shot"))]
+pub(crate) fn forget_all_for_test() {
+    STORE.with(|s| *s.borrow_mut() = Store::default());
+}
+
 #[cfg(all(test, feature = "shot"))]
 pub(crate) fn is_compiling_for_test() -> bool {
     STORE.with(|s| !s.borrow().compiling.is_empty())
