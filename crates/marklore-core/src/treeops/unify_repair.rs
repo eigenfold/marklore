@@ -451,7 +451,7 @@ pub(super) fn execute_unify_with_undo_hook(
     )?;
     let moves = planned_moves;
 
-    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, true, before_write) {
+    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, true, 0, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);

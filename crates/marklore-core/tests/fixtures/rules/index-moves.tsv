@@ -17,7 +17,7 @@ text	entry	how	other	after	outline
 1. [A](a.md)␊2. [B](b.md)␊	b.md	in		1. [A](a.md)␊   1. [B](b.md)␊	A:- B:A
 - [A](a.md)␊10. [B](b.md)␊    - [C](c.md)␊	b.md	in		- [A](a.md)␊  - [B](b.md)␊    - [C](c.md)␊	A:- B:A C:B
 1. [A](a.md)␊10. [B](b.md)␊    - [C](c.md)␊	b.md	in		1. [A](a.md)␊   01. [B](b.md)␊       - [C](c.md)␊	A:- B:A C:B
-- [A](a.md)␊  1. [B](b.md)␊  2. [C](c.md)␊- [D](d.md)␊	b.md	out		- [A](a.md)␊  1. [C](c.md)␊- [B](b.md)␊- [D](d.md)␊	A:- C:A B:-
+- [A](a.md)␊  1. [B](b.md)␊  2. [C](c.md)␊- [D](d.md)␊	b.md	out		- [A](a.md)␊  1. [C](c.md)␊- [B](b.md)␊- [D](d.md)␊	A:- C:A B:- D:-
 - [A](a.md)␊  1. [B](b.md)␊  2. [C](c.md)␊	b.md	down		- [A](a.md)␊  1. [C](c.md)␊  1. [B](b.md)␊	A:- C:A B:A
 - [A](a.md)␊␊  1. [B](b.md)␊  2. [C](c.md)␊	b.md	down		- [A](a.md)␊␊  2. [C](c.md)␊  1. [B](b.md)␊	A:- C:A B:A
 - [A](a.md)␊  - [B](b.md)␊  - [C](c.md)␊	b.md	out		- [A](a.md)␊  - [C](c.md)␊- [B](b.md)␊	A:- C:A B:-

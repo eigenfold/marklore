@@ -865,7 +865,7 @@ fn line_ends() {
         if way == "move" {
             let want = [
                 ("Done/A.md", own("A", "A", "A.md", "../Refs.md")),
-                ("_目录.md", index.replace("- [A](A.md)\r\n", "")),
+                ("_目录.md", index.replace("(A.md)", "(Done/A.md)")),
             ];
             check_line_ends(&root, &backups, out, "Done/A.md", &want, &before);
         } else {

@@ -144,10 +144,10 @@ mod suite {
             key: key.clone(), probe: TargetProbe::Ambiguous, via_link, linked: None,
         };
         register_target(&mut info, &key, &path, false);
-        let gen = crate::watch::next_obs_gen();
-        assert!(apply_status_check_outcomes(&mut info, vec![result(true)], Some(gen)).0);
+        let seen = crate::watch::next_obs_gen();
+        assert!(apply_status_check_outcomes(&mut info, vec![result(true)], Some(seen)).0);
         register_target(&mut info, &key, &path, false);
-        assert_eq!(info.status_targets[&key].3, gen);
+        assert_eq!(info.status_targets[&key].3, seen);
         assert_eq!(info.statuses[&key], result(true));
         assert!(!apply_status_check_outcomes(&mut info, vec![result(true)], None).0);
         assert!(apply_status_check_outcomes(&mut info, vec![result(false)], None).0);

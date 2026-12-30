@@ -352,11 +352,13 @@ fn batch_error(
 
 /// Writes `disk_writes` in order. A file found changed by another program
 /// stops the batch: the writes before it are put back and returned as a
-/// `WriteDrift` for the caller to finish the rollback.
+/// `WriteDrift` for the caller to finish the rollback. Of the first `together`
+/// writes, which hand text from one file to another, any failure does.
 pub(super) fn apply_prepared_disk_writes(
     disk_writes: &[PreparedDiskWrite],
     planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
     all_rewritten_paths: bool,
+    together: usize,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<AppliedDiskWrites, WriteDrift> {
     let mut out = AppliedDiskWrites {
@@ -368,10 +370,8 @@ pub(super) fn apply_prepared_disk_writes(
         failed: Vec::new(),
     };
     let mut written: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
-    for (w, result) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write) {
-        if matches!(&result, Err(ReplaceCheckedError::Drifted(_)))
-            || (result.is_err() && is_index_path(&w.orig_path))
-        {
+    for (ix, (w, result)) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write).enumerate() {
+        if matches!(&result, Err(ReplaceCheckedError::Drifted(_))) || (result.is_err() && ix < together) {
             return Err(roll_back_writes(file_label(&w.now_path), &written));
         }
         let rec_res = result.map(Some).map_err(ReplaceCheckedError::into_message);
@@ -935,6 +935,7 @@ pub(super) fn execute_library_move_inner(
         }
     }
 
+    let index_writes = disk_writes.len();
     let rewritten_drafts = prepare_link_rewrites(
         &mut folders, all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked,
     )?;
@@ -979,7 +980,7 @@ pub(super) fn execute_library_move_inner(
     };
     relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {})?;
 
-    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, before_write) {
+    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, index_writes, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
