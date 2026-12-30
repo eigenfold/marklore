@@ -2699,12 +2699,14 @@ mod suite {
             }
             shown.push(stream.current_frame_index());
         }
+        // The first picture and one per step; the frame after them still waits at the gate.
+        let decoded = stream.decoded_frame_count();
         done.store(true, Ordering::Relaxed);
         stream.clear_decode_hook();
         let _ = release_tx.send(());
         drain_anim_tasks(&mut cx);
         assert_eq!(shown, expected_seq);
-        assert!(stream.decoded_frame_count() <= 10, "decoded={}", stream.decoded_frame_count());
+        assert_eq!(decoded, 10);
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
     }
 
