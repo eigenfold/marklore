@@ -1085,7 +1085,10 @@ mod suite {
             ("_目录.md", "- [Alpha](https://a.example)\n"),
         ], true);
         let _cleanup = RemoveDirOnDrop(root);
+        // Only a window in front tells a field that the keyboard left it.
+        vcx.update(|w, _| w.activate_window());
         type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
         let input = vcx.update(|w, cx| {
             let input = ed.read(cx).title_edit().unwrap().input().clone();
             input.update(cx, |field, cx| {
@@ -1096,7 +1099,7 @@ mod suite {
             w.focus(&page, cx);
             input
         });
-        vcx.run_until_parked();
+        draw_title_frame(vcx);
         vcx.update(|w, cx| {
             assert!(ed.read(cx).title_edit().is_none());
             assert!(ed.read(cx).written_text().contains("Betani"));
@@ -1364,11 +1367,12 @@ mod suite {
             ("new.md", "# New\n"),
         ], true);
         let _cleanup = RemoveDirOnDrop(root.clone());
-        let index_path = root.join("_目录.md");
         let new_path = root.join("new.md");
         type_title_text(vcx, &ed, "Alpha", "Beta");
         vcx.update(|w, cx| {
             let id = ed.entity_id();
+            // The repair dialog names the note by the page's own path.
+            let index_path = ed.read(cx).file.clone();
             shell.update(cx, |s, cx| {
                 s.enqueue_tree_op(
                     crate::treedialogs::TreeOpJob::BacklinkRepair {
@@ -1396,6 +1400,7 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.title_edit().is_none());
             assert!(!e.has_changes());
+            assert_eq!(e.written_text(), "- [Beta](Beta.md)\n\nSee [Broken](new.md)\n");
             if let Some(toast) = &shell.read(cx).toast {
                 assert!(!toast.message.contains("冲突"), "{}", toast.message);
             }
