@@ -481,6 +481,8 @@ pub(crate) struct DraftsPatched {
     /// The notes that stand in `pending_updates`, by `path_key`.
     pub updated_keys: HashSet<String>,
     pub lazy_changed: bool,
+    /// The text before and the edits made in it, by `path_key`.
+    pub applied_edits: std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
 }
 
 impl Shell {
@@ -496,6 +498,10 @@ impl Shell {
         let mut pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate> = Vec::new();
         let mut updated_keys = HashSet::new();
         let mut patched_keys = HashSet::with_capacity(patches.len());
+        let mut applied_edits: std::collections::HashMap<
+            String,
+            (String, Vec<marklore_core::treeops::TextPatchEdit>),
+        > = std::collections::HashMap::new();
         let mut lazy_changed = false;
         for patch in patches {
             let key = marklore_core::treeops::path_key(&patch.path.to_string_lossy());
@@ -538,6 +544,8 @@ impl Shell {
             if !applied.applied_edits.is_empty() {
                 patched_count += 1;
                 patched_links += usize::from(patch.applied_links(&live_before, &applied));
+                applied_edits
+                    .insert(key.clone(), (live_before.clone(), applied.applied_edits.clone()));
             }
             if has_undo
                 && (applied.applied_edits.is_empty() || live_before != patch.base_text)
@@ -558,6 +566,7 @@ impl Shell {
             pending_updates,
             updated_keys,
             lazy_changed,
+            applied_edits,
         }
     }
 
@@ -1483,16 +1492,23 @@ fn tab_strip_wheel(scroll: ScrollHandle, glide: TabStripGlide, shell_id: EntityI
                 if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
                 }
-                match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
+                if crate::smooth_scroll::ctrl_wheel_action_at(ev, cx.background_executor().now())
+                    != crate::smooth_scroll::CtrlWheel::Pass
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                let outcome = match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
                     Some(TabWheelAction::Browse { delta, smooth }) => {
-                        glide.browse(delta, smooth, &scroll, shell_id, window, cx);
-                        cx.stop_propagation();
+                        glide.browse(delta, smooth, &scroll, shell_id, window, cx)
                     }
                     Some(TabWheelAction::HorizontalDirect { delta }) => {
-                        glide.direct_horizontal(delta, &scroll, shell_id, cx);
-                        cx.stop_propagation();
+                        glide.direct_horizontal(delta, &scroll, shell_id, cx)
                     }
-                    None => {}
+                    None => crate::smooth_scroll::WheelOutcome::IGNORED,
+                };
+                if outcome.used {
+                    cx.stop_propagation();
                 }
             });
         },

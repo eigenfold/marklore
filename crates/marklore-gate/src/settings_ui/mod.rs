@@ -1258,7 +1258,6 @@ pub fn render_modal(
         .w_full()
         .overflow_y_scroll()
         .track_scroll(&panel.pane_scroll)
-        .on_scroll(cx.listener(|shell, _, _, cx| shell.hide_all_settings_info(cx)))
         .px(px(crate::shell_style::space::S5))
         .pb(px(crate::shell_style::space::S5))
         .when(searching, |d| d.pt(px(crate::shell_style::space::S5)))

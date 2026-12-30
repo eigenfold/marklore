@@ -437,6 +437,103 @@ impl UndoBatch {
         Ok(())
     }
 
+    /// Merges a retry's undo batch (`next`) into the original operation's batch
+    /// (`self`) so a single undo reverts the file move, heading, index entry,
+    /// and backlinks together.
+    pub fn merge_continuation(&self, next: Self) -> Self {
+        let kind = match (&self.kind, &next.kind) {
+            (UndoKind::Rename { name, .. }, UndoKind::Rename { to, .. }) => {
+                UndoKind::Rename { name: name.clone(), to: to.clone() }
+            }
+            _ => self.kind.clone(),
+        };
+        let remap_path = |p: &Path| {
+            for (from, to) in &next.moves {
+                if same_path_ci(p, from) {
+                    return to.clone();
+                }
+            }
+            p.to_path_buf()
+        };
+        let mut moves = self.moves.clone();
+        let mut move_ids = self.move_ids.clone();
+        if move_ids.len() < moves.len() {
+            move_ids.resize(moves.len(), None);
+        }
+        for (idx, (from, to)) in next.moves.iter().cloned().enumerate() {
+            let next_id = next.move_ids.get(idx).cloned().flatten();
+            if let Some(pos) = moves.iter().position(|(_, prev_to)| same_path_ci(prev_to, &from)) {
+                if moves[pos].0 == to {
+                    moves.remove(pos);
+                    move_ids.remove(pos);
+                } else {
+                    moves[pos].1 = to;
+                    move_ids[pos] = next_id;
+                }
+            } else {
+                moves.push((from, to));
+                move_ids.push(next_id);
+            }
+        }
+        let mut writes: Vec<FileRewriteRecord> = self
+            .writes
+            .iter()
+            .cloned()
+            .map(|mut w| {
+                w.path = remap_path(&w.path);
+                w
+            })
+            .collect();
+        for sw in next.writes {
+            for (idx, (_, to)) in moves.iter().enumerate() {
+                if same_path_ci(&sw.path, to) && sw.after_id.is_some() {
+                    move_ids[idx] = sw.after_id.clone();
+                }
+            }
+            if let Some(existing) = writes.iter_mut().find(|w| same_path_ci(&w.path, &sw.path)) {
+                existing.after = sw.after;
+                existing.after_backup = sw.after_backup;
+                existing.after_id = sw.after_id;
+                existing.inverse_edits.clear();
+            } else {
+                writes.push(sw);
+            }
+        }
+        let mut draft_undos: Vec<DraftUndoRecord> = self
+            .draft_undos
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                d.path = remap_path(&d.path);
+                d
+            })
+            .collect();
+        for sd in next.draft_undos {
+            if let Some(existing) = draft_undos.iter_mut().find(|d| same_path_ci(&d.path, &sd.path)) {
+                existing.after = sd.after;
+                existing.after_backup = sd.after_backup;
+                existing.saved_id = sd.saved_id;
+                if sd.file_id.is_some() {
+                    existing.file_id = sd.file_id;
+                }
+                existing.inverse_edits.clear();
+            } else {
+                draft_undos.push(sd);
+            }
+        }
+        let mut anchors = self.anchors.clone();
+        anchors.extend(next.anchors);
+        UndoBatch {
+            kind,
+            moves,
+            move_ids,
+            writes,
+            draft_undos,
+            links: self.links || next.links,
+            anchors,
+        }
+    }
+
     pub fn has_draft_undo_for(&self, path: &Path) -> bool {
         self.draft_undos.iter().any(|d| same_path_ci(&d.path, path))
     }

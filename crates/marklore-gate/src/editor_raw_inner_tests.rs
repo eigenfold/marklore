@@ -169,7 +169,7 @@ fn source_identity_through_editor_actions() {
                             check(e, to, op);
                         });
                         for (redo, expected) in [(false, &before), (true, &after)] {
-                            source.update(cx, |s, cx| s.edit_history(redo, cx));
+                            source.update(cx, |s, cx| s.edit_history(redo, None, cx));
                             assert_eq!(source.read(cx).text(), expected.as_str());
                             check(ed.read(cx), if redo { to } else { Some(from) }, op);
                         }

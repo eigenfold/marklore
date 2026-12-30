@@ -971,9 +971,6 @@ impl FindInput {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.stop() {
-            return;
-        }
         #[cfg(windows)]
         if let Some(ime) = self.native_preedit.take().filter(|_| self.marked.is_some()) {
             cx.spawn(async move |_, _| ime.cancel()).detach();
@@ -1727,7 +1724,7 @@ impl Editor {
         if s.path != e.path {
             return None;
         }
-        let flat = self.doc.flat(&s.path)?;
+        let flat = self.flat_cached(&s.path)?;
         seed_query_from_flat_opts(&flat, s.at, e.at, trim, max_utf16)
     }
 
@@ -1842,7 +1839,7 @@ impl Editor {
             if let Some(MatchLocation::Text { path, flat_range, .. }) =
                 f.current.and_then(|i| f.matches.get(i)).map(|m| &m.loc)
             {
-                let max_len = self.doc.flat(path).map(|fl| fl.text.len()).unwrap_or(0);
+                let max_len = self.flat_cached(path).map(|fl| fl.text.len()).unwrap_or(0);
                 let start = flat_range.start.min(max_len);
                 let end = flat_range.end.min(max_len);
                 self.anchor = Some(Caret { path: path.clone(), at: start });

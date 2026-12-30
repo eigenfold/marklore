@@ -208,7 +208,7 @@ impl Editor {
         for r in rect.rows() {
             for c in rect.cols() {
                 let path = rect.cell((r, c));
-                let len = self.doc.flat(&path).map_or(0, |f| f.text.len());
+                let len = self.flat_cached(&path).map_or(0, |f| f.text.len());
                 if len > 0 {
                     first.get_or_insert_with(|| Caret { path: path.clone(), at: 0 });
                     last = Some(Caret { path, at: len });
@@ -232,7 +232,7 @@ impl Editor {
             a.at = 0;
         }
         if range.end_after && shown_as_written(&b.path) {
-            b.at = self.doc.flat(&b.path)?.text.len();
+            b.at = self.flat_cached(&b.path)?.text.len();
         }
         (a != b).then_some((a, b))
     }
@@ -531,9 +531,16 @@ impl Shell {
     }
 
     /// The preview of the note at `path`, which the row `key` of the marks
-    /// popup painted at `popup` names, and whether its card is open.
-    fn marks_note_peek(&self, key: &str, path: &Path, popup: &BoundsCell, cx: &App) -> Option<(ContentsRow, bool)> {
-        let (peek, list) = (self.note_peek(), self.ai_marks.proposals.entity_id());
+    /// popup `list` painted at `popup` names, and whether its card is open.
+    fn marks_note_peek(
+        &self,
+        list: EntityId,
+        key: &str,
+        path: &Path,
+        popup: &BoundsCell,
+        cx: &App,
+    ) -> Option<(ContentsRow, bool)> {
+        let peek = self.note_peek();
         let root = self.library_root_for(path).map(Path::to_path_buf);
         let row = ContentsRow::new(peek, list, key, path, root, cx)?
             .in_popup(ContentsSurface::AiMarks, popup.clone(), None, false);
@@ -2305,7 +2312,7 @@ impl Shell {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let key = format!("ai-marks-note:{}", file.display());
             let (peek, peek_open) = (!self.ai_marks.missing.contains(file))
-                .then(|| self.marks_note_peek(&key, file, &self.ai_marks.bounds, cx))
+                .then(|| self.marks_note_peek(cx.entity_id(), &key, file, &self.ai_marks.bounds, cx))
                 .flatten()
                 .map_or((None, false), |(row, open)| (Some(row), open));
             items.push(
@@ -4106,5 +4113,117 @@ mod tests {
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(true, w, cx)));
         vcx.run_until_parked();
         assert_eq!((shown(vcx), has_panel(vcx)), (None, false));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ai_mark_box_escape_ends_only_drag_and_second_escape_closes_card() {
+        use super::{Shell, bind_keys, store_file};
+        use gpui::{Modifiers, MouseButton, VisualTestContext, point, px, size};
+        use std::path::PathBuf;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-esc-drag-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let lib = dir.0.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        std::fs::write(&note, "# Note\n\nTarget paragraph for mark.\n").unwrap();
+        let file = store_file(&note);
+
+        let store = Store::new(dir.0.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        store
+            .change_marks(&file, |list| {
+                list.push(serde_json::json!({"id": "m1", "quote": "Target paragraph.", "text": "Explain this line with enough words to drag"}));
+                Ok(())
+            })
+            .unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let settings_path = dir.0.join("settings.cfg");
+        let style = crate::editor::state_tests::test_style();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            window_no_scroll_layers(w);
+            Shell::new(Some(note), Default::default(), style, "test-aimarks-esc-drag", 16, settings_path, w, cx)
+        });
+        fn window_no_scroll_layers(w: &mut gpui::Window) {
+            w.set_scroll_layers(false);
+        }
+        let vcx: &mut VisualTestContext = vcx;
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.ai_marks.proposals.update(cx, |p, cx| p.set_store(store.clone(), cx));
+                s.refresh_ai_marks(w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_ai_mark("m1", w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+
+        let (input, input_bounds) = vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            let c = s.ai_marks.card.as_ref().expect("card open");
+            let input = c.input.clone().expect("mark input");
+            assert!(input.read(cx).focus.is_focused(w), "mark input focused");
+            let b = input.read(cx).scroll_handle().bounds();
+            (input, b)
+        });
+        assert!(input_bounds.size.width > px(40.0) && input_bounds.size.height > px(10.0), "input bounds painted: {input_bounds:?}");
+        let from = point(input_bounds.left() + px(12.0), input_bounds.top() + px(12.0));
+        let to = point(input_bounds.right() - px(12.0), input_bounds.top() + px(12.0));
+        let m = Modifiers::default();
+        vcx.simulate_mouse_move(from, None, m);
+        vcx.simulate_mouse_down(from, MouseButton::Left, m);
+        vcx.simulate_mouse_move(to, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let dragging_before = vcx.update(|_, cx| {
+            input.update(cx, |v, _| v.is_dragging_for_test())
+        });
+        assert!(dragging_before, "mark input drag active before Escape");
+
+        // First Escape ends only the drag; the AI mark card stays open.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        let (card_still_open, drag_stopped) = vcx.update(|_, cx| {
+            (
+                shell.read(cx).ai_marks.card.is_some(),
+                !input.update(cx, |v, _| v.is_dragging_for_test()),
+            )
+        });
+        assert!(card_still_open, "first Escape during drag must keep AI mark card open");
+        assert!(drag_stopped, "first Escape during drag must end drag");
+
+        // Second Escape closes the AI mark card as usual.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.card.is_none()), "second Escape closes AI mark card");
     }
 }

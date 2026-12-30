@@ -1617,7 +1617,7 @@ impl Proposals {
             let focused = ix == self.menu_index;
             let key = format!("proposal-menu-item:{pid}");
             let (peek, peek_open) = (prop.kind == ProposalKind::Edit && !self.missing.contains(&prop.file))
-                .then(|| shell.marks_note_peek(&key, &prop.file, &self.menu_bounds, cx))
+                .then(|| shell.marks_note_peek(self.shell.entity_id(), &key, &prop.file, &self.menu_bounds, cx))
                 .flatten()
                 .map_or((None, false), |(row, open)| (Some(row), open));
             rows.push(

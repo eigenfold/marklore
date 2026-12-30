@@ -62,9 +62,14 @@ impl TreeWriteQueue {
     }
 
     pub(crate) fn needs_editor(&self, id: gpui::EntityId) -> bool {
-        self.picking.contains(&id)
-            || matches!(&self.active,
-                Some(Active::Running { owner, .. } | Active::Asking { owner }) if *owner == Some(id))
+        self.picking.contains(&id) || self.has_write_of(id)
+    }
+
+    /// Whether a write of the editor `id` is running or queued. The open dialog
+    /// for its copy's name is none: closing the tab gives that copy up.
+    pub(crate) fn has_write_of(&self, id: gpui::EntityId) -> bool {
+        matches!(&self.active,
+            Some(Active::Running { owner, .. } | Active::Asking { owner }) if *owner == Some(id))
             || self.queue.iter().any(|job| job.editor_id() == Some(id))
     }
 
@@ -879,8 +884,12 @@ impl TreeOpJob {
         origin: Option<IndexRenameOrigin>,
         cx: &gpui::App,
     ) -> Self {
-        let path = source.clone();
-        let identity = cx.background_executor().spawn(async move { treeops::path_identity(&path) });
+        let identity = if let Some(id) = origin.as_ref().and_then(|o| o.file_id.clone()) {
+            gpui::Task::ready(Some(id))
+        } else {
+            let path = source.clone();
+            cx.background_executor().spawn(async move { treeops::path_identity(&path) })
+        };
         Self::PlanRename { source, identity, moved: MovedSince::default(), typed, shown, origin }
     }
 
@@ -976,7 +985,8 @@ impl TreeOpJob {
     }
 }
 
-pub(crate) const TREE_MENU_READ_CAP: u64 = 64 * 1024;
+/// How much of a note is read for its heading. An index page is read whole.
+pub(crate) const TREE_MENU_HEADING_CAP: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeMenuProbeResult {
@@ -987,31 +997,7 @@ pub(crate) struct TreeMenuProbeResult {
     pub has_subpages: bool,
 }
 
-pub(crate) fn note_has_subpages_capped(
-    folder: &Path,
-    note_name: &str,
-    open_drafts: &std::collections::HashMap<String, String>,
-) -> bool {
-    let Some(idx_path) = treeops::find_index_file(folder) else {
-        return false;
-    };
-    let key = treeops::path_key(&idx_path.to_string_lossy());
-    let text = if let Some(draft) = open_drafts.get(&key) {
-        draft.clone()
-    } else if let Some(head) = marklore_core::library::read_text_head(&idx_path, TREE_MENU_READ_CAP).ok() {
-        head
-    } else {
-        return false;
-    };
-    let scan = marklore_core::index_list::scan_index(&text);
-    let wanted = note_name.to_lowercase();
-    scan.entries
-        .iter()
-        .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-        .is_some_and(|e| !e.children.is_empty())
-}
-
-pub(crate) fn probe_tree_menu_target_capped(
+pub(crate) fn probe_tree_menu_target(
     target: &TreeMenuTarget,
     need_heading: bool,
     need_subpages: bool,
@@ -1019,7 +1005,7 @@ pub(crate) fn probe_tree_menu_target_capped(
     open_drafts: &std::collections::HashMap<String, String>,
 ) -> TreeMenuProbeResult {
     let heading = if !target.is_dir && !target.is_index && need_heading {
-        marklore_core::library::read_text_head(&target.path, TREE_MENU_READ_CAP).ok()
+        marklore_core::library::read_text_head(&target.path, TREE_MENU_HEADING_CAP).ok()
             .as_deref()
             .and_then(treeops::leading_heading)
             .map(|lh| lh.raw)
@@ -1041,7 +1027,7 @@ pub(crate) fn probe_tree_menu_target_capped(
             let idx_text = if let Some(draft) = open_drafts.get(&key) {
                 Some(draft.clone())
             } else {
-                marklore_core::library::read_text_head(idx_p, TREE_MENU_READ_CAP).ok()
+                marklore_core::library::read_text_capped(idx_p).ok()
             };
             idx_text.map_or(0, |t| treeops::missing_index_entries(&target.path, idx_p, &t).len())
         } else {
@@ -1052,7 +1038,7 @@ pub(crate) fn probe_tree_menu_target_capped(
         (target.index_path.clone(), target.missing_count)
     };
     let has_subpages = if !target.is_dir && !target.is_index && need_subpages {
-        note_has_subpages_capped(&target.folder, &target.name, open_drafts)
+        marklore_core::export_multi::note_has_subpages(&target.folder, &target.name, open_drafts)
     } else {
         target.has_subpages
     };
@@ -1127,8 +1113,6 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let count = outcome.rewritten_count;
     let writes = outcome.undo.as_ref().map_or(&[][..], |u| u.writes.as_slice());
     let written = writes.len();
-    let title_written = writes.iter().any(|w| w.path == target_path);
-    let moved = !outcome.moves.is_empty();
     let effect = outcome.rename.clone().expect("rename outcome");
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
     let live_for = |path: Option<&Path>| {
@@ -1136,9 +1120,14 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
         this_shell.tabs.iter().find(|t| treeops::path_key(&t.path.to_string_lossy()) == key)
             .and_then(|t| t.in_memory_text(cx))
     };
-    let live_note = live_for(effect.draft_note_path());
-    let live_index = live_for(effect.draft_index_path());
-    let achieved = effect.achieved(live_note.as_deref(), live_index.as_deref(), origin.is_some());
+    let live_note = live_for(Some(effect.note_path()));
+    let live_index = live_for(effect.index_path());
+    let applied_index_edits = effect.index_path().and_then(|p| {
+        let key = treeops::path_key(&p.to_string_lossy());
+        applied.applied_edits.get(&key).map(|(b, e)| (b.as_str(), e.as_slice()))
+    });
+    let parts = effect.resolve(live_note.as_deref(), live_index.as_deref(), applied_index_edits, origin.is_some());
+    let achieved = parts.achieved();
     let recorded_move = applied.recorded_move;
     let move_id = this_shell.tree_queue.last_move_id();
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
@@ -1150,18 +1139,28 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             if let Some(tree) = &mut this_shell.tree {
                 tree.reveal(&target_path, cx);
             }
+            let to_display = if plan.directory {
+                plan.new_name.clone()
+            } else {
+                treeops::plain_title(&plan.title)
+            };
             if let Some(orig) = origin.as_ref().filter(|_| !achieved) {
                 let follow = crate::indexview::RenameFollow {
                     old_name: &plan.old_name,
                     new_name: &plan.new_name,
                     entry_title: plan.entry_title.as_deref(),
+                    shown: &to_display,
+                    target_id: effect.target_id(),
+                    index_written: parts.index.ok(),
+                    confirmed_entry: effect.confirmed_index_entry(live_index.as_deref(), applied_index_edits),
+                    undo_move_id: recorded_move.then_some(move_id),
                 };
                 this_shell.fail_index_rename(orig.clone(), None, Some(follow), window, cx);
             }
             if let Some(orig) = origin.filter(|_| achieved) {
+                let can_focus = this_shell.can_return_index_rename_focus(orig.editor_id, window, cx);
                 this_shell.clear_queued_index_title(&orig, cx);
                 let folder = marklore_core::paths::strip_verbatim_path(&orig.folder);
-                let is_active = this_shell.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
                 if let Some(ed) = this_shell.tabs.iter().find(|t| t.editor_id() == Some(orig.editor_id)).and_then(|t| t.editor().cloned()) {
                     ed.update(cx, |e, cx| {
                         let same_folder = e.is_index_view()
@@ -1184,7 +1183,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                                 ix.focus_line_after = Some(orig.focus_line);
                                 ix.mark_dirty();
                             }
-                            if is_active {
+                            if can_focus {
                                 window.focus(&e.focus, cx);
                             }
                             cx.notify();
@@ -1192,25 +1191,20 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                     });
                 }
             }
-            let to_display = if plan.directory {
-                plan.new_name.clone()
-            } else {
-                treeops::plain_title(&plan.title)
-            };
             let total = count + applied.patched_links;
-            if !achieved && moved {
+            if parts.moved && !parts.heading.ok() {
                 Some(tf!("文件已改名，标题未改为“{to_display}”", to_display => to_display))
-            } else if !achieved && !title_written {
+            } else if !achieved && !parts.moved && !parts.heading.written() && !parts.index.written() {
                 Some(tf!("未改名为“{to_display}”", to_display => to_display))
             } else if update_links && total > 0 {
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))
             } else if !update_links && affected_len > 0 && recorded_move {
                 Some(tf!("已重命名。{affected_len} 篇笔记中的链接仍指向旧名称", affected_len => affected_len))
-            } else if moved || patched > 0 {
+            } else if parts.moved || patched > 0 {
                 Some(tf!("已改名为“{to_display}”", to_display => to_display))
-            } else if title_written {
+            } else if parts.heading.written() {
                 Some(tf!("已将标题改为“{to_display}”", to_display => to_display))
-            } else if written > 0 {
+            } else if parts.index.written() || written > 0 {
                 Some(t("已更新目录条目").to_string())
             } else {
                 None
@@ -1225,7 +1219,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             }
             this_shell.follow_disk(cx);
             let total = written + patched;
-            (moved || total > 0).then(|| updated(total))
+            (parts.moved || total > 0).then(|| updated(total))
         }
     }
     .or_else(|| {
@@ -1526,7 +1520,23 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             };
             if let Some(orig) = &mut origin {
                 orig.folder = moved.path(&orig.folder);
+                orig.page = moved.path(&orig.page);
             }
+            let continue_undo = origin
+                .as_ref()
+                .and_then(|o| o.undo_move_id)
+                .filter(|id| this_shell.tree_queue.last_move_token() == Some(*id))
+                .and_then(|_| this_shell.tree_queue.last_move().cloned());
+            let plan_origin = origin.as_ref().map(|o| {
+                (
+                    treeops::IndexOrigin {
+                        page: o.page.clone(),
+                        scan: o.scan.clone(),
+                        entry: o.entry,
+                    },
+                    o.index_old_name.clone(),
+                )
+            });
             let roots = this_shell.link_roots(&root);
             let editors = open_editor_paths(this_shell);
             cx.spawn_in(window, async move |this, cx| {
@@ -1544,14 +1554,19 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         let expected = expected.ok_or_else(|| t("源文件已被修改或替换，请重试"))?;
                         let folder = current.parent().ok_or_else(|| t("无效路径"))?;
                         let name = current.file_name().and_then(|n| n.to_str()).ok_or_else(|| t("无效路径"))?;
-                        let plan = treeops::plan_library_rename(&root, folder, name, &typed, &drafts, scope)?;
+                        let plan = match plan_origin {
+                            Some((idx_orig, idx_old)) => treeops::plan_index_rename(
+                                &root, folder, name, &typed, &drafts, scope, idx_orig, idx_old,
+                            )?,
+                            None => treeops::plan_library_rename(&root, folder, name, &typed, &drafts, scope)?,
+                        };
                         if plan.source_id.as_ref() != Some(&expected) {
                             return Err(t("源文件已被修改或替换，请重试").into());
                         }
                         if !plan.affected.is_empty() {
                             return Ok(PlanOrCommit::Ask(plan));
                         }
-                        match treeops::execute_library_rename(
+                        match treeops::execute_library_rename_continuing(
                             &root,
                             scope,
                             &plan,
@@ -1559,6 +1574,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             &drafts,
                             &backups_bg,
                             Some(&lmp_bg),
+                            continue_undo.as_ref(),
                         )? {
                             treeops::CommitRenameOutcome::Committed(outcome) => {
                                 let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
@@ -1628,6 +1644,11 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
             };
+            let continue_undo = origin
+                .as_ref()
+                .and_then(|o| o.undo_move_id)
+                .filter(|id| this_shell.tree_queue.last_move_token() == Some(*id))
+                .and_then(|_| this_shell.tree_queue.last_move().cloned());
             let roots = this_shell.link_roots(&root);
             let affected_len = plan.affected.len();
             let editors = open_editor_paths(this_shell);
@@ -1637,7 +1658,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     .background_executor()
                     .spawn(async move {
                         let scope = LinkScope { roots: &roots, excluded: &excluded };
-                        let out = treeops::execute_library_rename(
+                        let out = treeops::execute_library_rename_continuing(
                             &root,
                             scope,
                             &plan,
@@ -1645,6 +1666,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             &drafts,
                             &backups_bg,
                             Some(&lmp_bg),
+                            continue_undo.as_ref(),
                         )?;
                         let (reloads, ai_err) = if let treeops::CommitRenameOutcome::Committed(ref outcome) = out {
                             let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
@@ -2638,8 +2660,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 && let Some(ed) =
                                     shell.tabs.iter().find(|t| t.editor_id() == Some(ed_id)).and_then(|t| t.editor().cloned())
                             {
-                                let is_active =
-                                    shell.editor().is_some_and(|a| a.entity_id() == ed_id);
+                                let can_focus = shell.can_return_index_rename_focus(ed_id, window, cx);
                                 ed.update(cx, |e, cx| {
                                     let now_rev = e.doc_rev();
                                     let now_text = e.written_text();
@@ -2652,7 +2673,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                         ix.focus_line_after = Some(pending.line);
                                         ix.mark_dirty();
                                     }
-                                    if is_active {
+                                    if can_focus {
                                         window.focus(&e.focus, cx);
                                     }
                                     cx.notify();

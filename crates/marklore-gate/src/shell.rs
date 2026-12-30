@@ -1154,13 +1154,7 @@ impl Shell {
         if let Some(ed) = self.tabs[ix].editor().cloned() {
             // A keyboard close can arrive while a field still has focus.
             ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-            if matches!(
-                ed.read(cx).unfinished_index_title(),
-                Some(
-                    crate::indexview::UnfinishedTitle::Renaming
-                        | crate::indexview::UnfinishedTitle::WillRename
-                )
-            ) {
+            if self.tab_write_busy(&ed, cx) {
                 self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
                 return;
             }

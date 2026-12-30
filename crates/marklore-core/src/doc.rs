@@ -1387,26 +1387,59 @@ impl Document {
 
     /// Puts `older`, a former state of the blocks `span`, in their place. What
     /// the reader folded (native folds and raw HTML/quote inner IDs created after
-    /// the snapshot) stays as it is now.
-    pub fn restore_blocks(&mut self, span: std::ops::Range<usize>, mut older: Vec<Entry>) {
+    /// the snapshot) stays as it is now. Link definitions are refreshed from the
+    /// restored note.
+    pub fn restore_blocks(&mut self, span: std::ops::Range<usize>, older: Vec<Entry>) {
+        self.restore_blocks_with_refs(span, older, None);
+    }
+
+    /// Puts `older`, a former state of the blocks `span`, in their place,
+    /// restoring `ref_defs` when supplied or refreshing them from the restored
+    /// note otherwise. What the reader folded (native folds and raw HTML/quote
+    /// inner IDs created after the snapshot) stays as it is now.
+    pub fn restore_blocks_with_refs(
+        &mut self,
+        span: std::ops::Range<usize>,
+        mut older: Vec<Entry>,
+        ref_defs: Option<Arc<RefDefs>>,
+    ) {
         let mut live = LiveFolds::default();
+        let mut live_raws = HashMap::new();
         for entry in &self.blocks[span.clone()] {
             collect_live_folds(&entry.block, &mut live);
+            collect_raw_inner_old(&entry.block, &mut live_raws);
         }
-        let refs = Arc::clone(&self.ref_defs);
-        {
-            let mut live_raws = HashMap::new();
-            for entry in &self.blocks[span.clone()] {
-                collect_raw_inner_old(&entry.block, &mut live_raws);
-            }
+        let lo = span.start;
+        let new_len = older.len();
+        if let Some(refs) = ref_defs {
+            let changed = refs.hash() != self.ref_defs.hash() || *refs != *self.ref_defs;
+            self.ref_defs = Arc::clone(&refs);
             for entry in &mut older {
                 apply_live_folds(&mut entry.block, &live);
                 if !live_raws.is_empty() {
                     apply_live_raw_inners(&mut entry.block, &live_raws, &refs);
                 }
             }
+            self.blocks.splice(span, older);
+            if changed {
+                let new_hi = lo + new_len;
+                for (ix, entry) in self.blocks.iter_mut().enumerate() {
+                    if ix < lo || ix >= new_hi {
+                        remap_raw_inners_for_refs(&mut entry.block, &refs);
+                    }
+                }
+            }
+        } else {
+            let old_refs = Arc::clone(&self.ref_defs);
+            for entry in &mut older {
+                apply_live_folds(&mut entry.block, &live);
+                if !live_raws.is_empty() {
+                    apply_live_raw_inners(&mut entry.block, &live_raws, &old_refs);
+                }
+            }
+            self.blocks.splice(span, older);
+            self.refresh_ref_defs();
         }
-        self.blocks.splice(span, older);
     }
 
     pub fn html_details_is_open(&self, raw_path: &TextPath, detail_index: usize, default_open: bool) -> bool {
@@ -3074,5 +3107,41 @@ mod tests {
         assert!(probe.is_alive(), "snapshot still holds RawInner");
         drop(saved);
         assert!(!probe.is_alive(), "RawInner dropped once block and history let it go");
+    }
+
+    #[test]
+    fn restore_blocks_restores_link_definitions() {
+        let src = "See [link][ref].\n\n| Head |\n| --- |\n| [link][ref] |\n\n[ref]: https://old.example\n";
+        let mut doc = Document::open(src);
+        let older = doc.blocks.clone();
+        let def_path = TextPath::top(2);
+        let para_path = TextPath::top(0);
+        let cell_path = TextPath { cell: Some((1, 0)), ..TextPath::top(1) };
+
+        let link_dest = |d: &Document, p: &TextPath| {
+            d.flat(p)
+                .unwrap()
+                .link_ranges()
+                .into_iter()
+                .next()
+                .unwrap()
+                .1
+                .dest
+        };
+        assert_eq!(link_dest(&doc, &para_path), "https://old.example");
+        assert_eq!(link_dest(&doc, &cell_path), "https://old.example");
+
+        doc.set_open_raw_block(Some(def_path.clone()));
+        let len = doc.flat(&def_path).unwrap().text.len();
+        doc.replace_raw_range(&def_path, 0, len, "[ref]: https://new.example");
+        doc.set_open_raw_block(None);
+        assert_eq!(doc.ref_defs().get("ref").map(|(d, _)| d), Some("https://new.example"));
+        assert_eq!(link_dest(&doc, &para_path), "https://new.example");
+        assert_eq!(link_dest(&doc, &cell_path), "https://new.example");
+
+        doc.restore_blocks(0..doc.blocks.len(), older);
+        assert_eq!(doc.ref_defs().get("ref").map(|(d, _)| d), Some("https://old.example"));
+        assert_eq!(link_dest(&doc, &para_path), "https://old.example");
+        assert_eq!(link_dest(&doc, &cell_path), "https://old.example");
     }
 }

@@ -1235,6 +1235,28 @@ impl Editor {
         }
     }
 
+    pub(crate) fn close_page_ctx_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx_menu.as_ref().is_some_and(|m| m.source_target.is_none()) {
+            self.close_ctx_menu(restore_focus, window, cx);
+        }
+    }
+
+    pub(crate) fn close_source_ctx_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx_menu.as_ref().is_some_and(|m| m.source_target.is_some()) {
+            self.close_ctx_menu(restore_focus, window, cx);
+        }
+    }
+
     pub(crate) fn has_dismissible_float(&self, cx: &App) -> bool {
         self.math_pop.is_some()
             || self.breadcrumb.has_open_menu()
@@ -1516,7 +1538,7 @@ impl Editor {
             hit_path = Some(path);
         }
 
-        let resolved_target = crate::linkbox::resolve_link_target(&self.doc, &self.caret, self.sel());
+        let resolved_target = crate::linkbox::resolve_link_target_with(&self.doc, &self.caret, self.sel(), |p| self.flat_cached(p));
         self.finish_open_ctx_menu(pos, hit_path, hit_link, table_cell, resolved_target, false, window, cx);
     }
 
@@ -1588,7 +1610,7 @@ impl Editor {
             self.list.viewport_bounds(),
             self.toolbar_cover(),
         );
-        let resolved_target = crate::linkbox::resolve_link_target(&self.doc, &self.caret, self.sel());
+        let resolved_target = crate::linkbox::resolve_link_target_with(&self.doc, &self.caret, self.sel(), |p| self.flat_cached(p));
         self.finish_open_ctx_menu(pos, None, None, table_cell, resolved_target, true, window, cx);
     }
 

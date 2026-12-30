@@ -1545,9 +1545,12 @@ impl Editor {
     /// Blocks `lo..old_hi` of the note became `lo..new_hi`: the list, the
     /// outline and what is kept by a block's place follow.
     pub(crate) fn blocks_edited(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
-        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
+        let refs_changed = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
+        if refs_changed && !self.is_index_view() {
+            self.note_heights_all();
+        }
     }
 
     pub(crate) fn find_match_list_item(&self, block: usize, slot: Option<usize>) -> Option<usize> {
@@ -1740,11 +1743,12 @@ impl Editor {
         let (index_page_op, index_line, cur_line) =
             (snap.index_page_op.clone(), snap.index_line, self.index_focused_entry_line());
         let before = self.is_index_view().then(|| self.written_text());
+        let keep_unlisted = self.has_unfinished_index_title();
         self.clear_image_on_history(cx);
         self.restore(snap, cx);
         if let Some(before) = before {
             let change = index_list::difference(&before, &self.written_text());
-            actions::lead_title_edit(self, &before, change.as_ref(), cx);
+            actions::lead_title_edit(self, &before, change.as_ref(), keep_unlisted, cx);
         }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
@@ -1819,6 +1823,7 @@ impl Editor {
                 self.list.remeasure_items(lo - 1..lo);
             }
         }
+        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     pub(crate) fn land_caret_from_index(&mut self, block_ix: usize, from_top: bool) {
@@ -2680,9 +2685,25 @@ impl Editor {
         load::invalidate_index_from_changes(self, changes, cx);
     }
 
+    pub(crate) fn try_index_rename_history(
+        &mut self,
+        redo: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.index_view.is_none() || self.is_diff() {
+            return false;
+        }
+        if redo {
+            self.try_redo_index_rename_guard(cx)
+        } else {
+            self.try_undo_index_rename(window, cx)
+        }
+    }
+
     pub(crate) fn try_undo_index_rename(
         &mut self,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         actions::try_undo_index_rename(self, window, cx)
@@ -2818,6 +2839,10 @@ impl Editor {
         actions::unfinished_index_title(self)
     }
 
+    pub(crate) fn has_unfinished_index_title_in(&self, scan: &Arc<IndexScan>) -> bool {
+        actions::unfinished_index_title_in(self, scan).is_some()
+    }
+
     pub(crate) fn has_unfinished_index_title(&self) -> bool {
         self.unfinished_index_title().is_some()
     }
@@ -2828,8 +2853,12 @@ impl Editor {
             || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
     }
 
-    pub(crate) fn reconcile_title_edit_after_replace(&mut self, cx: &mut Context<Self>) {
-        actions::reconcile_title_edit_after_replace(self, cx);
+    pub(crate) fn reconcile_title_edit_after_replace(
+        &mut self,
+        keep_unlisted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        actions::reconcile_title_edit_after_replace(self, keep_unlisted, cx);
     }
 
     pub(crate) fn settle_index_rename(

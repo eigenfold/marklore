@@ -86,6 +86,11 @@ impl TemplateInput {
         &self.scroll
     }
 
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn is_dragging_for_test(&self) -> bool {
+        self.drag.is_held()
+    }
+
     fn current_step(&self, ui: crate::shell_style::UiScale) -> crate::shell_style::typography::TypeStep {
         match self.kind {
             InputKind::Template => ui.sm,
@@ -354,10 +359,6 @@ impl TemplateInput {
         let key = ev.keystroke.key.as_str();
         let mods = &ev.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
-        if key == "escape" && !mods.modified() && self.drag.stop() {
-            cx.stop_propagation();
-            return;
-        }
         if key == "escape" && self.marked.is_some() {
             self.cancel_composition(window, cx);
             cx.stop_propagation();

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState, MouseButton, MouseMoveEvent,
-    Pixels, Point, ScrollEvent, SharedString, WeakEntity, Window, canvas, div, linear_color_stop,
+    Pixels, Point, SharedString, WeakEntity, Window, canvas, div, linear_color_stop,
     linear_gradient, list, point, px, size,
 };
 use marklore_core::edit::TextPath;
@@ -308,15 +308,18 @@ impl NotePeek {
             let peek_scroll = peek_weak.clone();
             let peek_flats = peek_weak.clone();
             let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
-                if let Some(ent) = peek_scroll.upgrade()
-                    && let Some(loaded) = &ent.read(cx).loaded
-                {
-                    loaded.user_scrolled.set(true);
-                    loaded.align_pending.set(false);
-                    let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
-                    if dragging {
-                        start_drag_follow(peek_scroll.clone(), loaded, window);
-                    }
+                if let Some(ent) = peek_scroll.upgrade() {
+                    ent.update(cx, |pk, cx| {
+                        pk.close_ctx_menu(cx);
+                        if let Some(loaded) = &pk.loaded {
+                            loaded.user_scrolled.set(true);
+                            loaded.align_pending.set(false);
+                            let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+                            if dragging {
+                                start_drag_follow(peek_scroll.clone(), loaded, window);
+                            }
+                        }
+                    });
                 }
             });
             let invalid_ed = WeakEntity::new_invalid();
@@ -547,12 +550,6 @@ impl NotePeek {
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll(peek_entity_listener(&peek_weak, |ent, _: &ScrollEvent, _, cx| {
-            if let Some(loaded) = &ent.read(cx).loaded {
-                loaded.user_scrolled.set(true);
-                loaded.align_pending.set(false);
-            }
-        }))
         .when(cfg!(feature = "shot"), |d| {
             #[cfg(feature = "shot")]
             {
@@ -968,6 +965,11 @@ impl NotePeek {
                     }))
                     .on_mouse_move(peek_entity_listener(&peek_weak, |ent, ev: &MouseMoveEvent, window, cx| {
                         if ev.pressed_button != Some(MouseButton::Left) {
+                            let _ = ent.update(cx, |pk, cx| {
+                                if pk.end_selection_drag() {
+                                    pk.notify_card_view(cx);
+                                }
+                            });
                             return;
                         }
                         let pk = ent.read(cx);
@@ -1548,7 +1550,7 @@ mod tests {
     #[test]
     fn wheel_during_a_drag_keeps_the_end_at_the_pointer() {
         use super::super::{NotePeekHost, PeekPlacement, PeekTrigger};
-        use gpui::{MouseDownEvent, PlatformInput, TouchPhase};
+        use gpui::{MouseDownEvent, PlatformInput, ScrollEvent, TouchPhase};
         use std::{path::Path, sync::Arc};
 
         let mut text = String::from("See[^a].\n\n[^a]: first\n");

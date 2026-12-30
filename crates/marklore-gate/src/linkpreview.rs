@@ -485,6 +485,7 @@ pub struct NotePeek {
     dialog_focus: DialogFocus,
     card_focus: FocusHandle,
     card_focused_flag: Cell<bool>,
+    drag_leave_subs: Option<[gpui::Subscription; 3]>,
     #[cfg(feature = "shot")]
     pub(crate) timing: PreviewTiming,
     #[cfg(feature = "shot")]
@@ -627,6 +628,7 @@ impl NotePeek {
             dialog_focus: DialogFocus::new(cx),
             card_focus: cx.focus_handle(),
             card_focused_flag: Cell::new(false),
+            drag_leave_subs: None,
             #[cfg(feature = "shot")]
             timing: PreviewTiming::default(),
             #[cfg(feature = "shot")]
@@ -1248,12 +1250,9 @@ impl NotePeek {
             return 0;
         };
         let (count, rows) = store.update(cx, |s, cx| s.retry_failed(&preview_ctx, cx));
-        if let Some(loaded) = &mut self.loaded {
-            let item_count = loaded.list.item_count();
+        if let Some(loaded) = &self.loaded {
             for row in rows {
-                if row < item_count {
-                    loaded.list.remeasure_items(row..row + 1);
-                }
+                loaded.row_changed(row);
             }
         }
         cx.notify();
@@ -2076,6 +2075,42 @@ impl NotePeek {
         self.focus_card(window, cx)
     }
 
+    pub(crate) fn end_selection_drag(&mut self) -> bool {
+        let Some(loaded) = &self.loaded else {
+            return false;
+        };
+        let had_frames = loaded.drag_frames.replace(0) > 0;
+        let had_drag = loaded
+            .selection
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|s| std::mem::replace(&mut s.dragging, false));
+        if had_frames || had_drag {
+            *loaded.pending_link_click.borrow_mut() = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn ensure_drag_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_leave_subs.is_none() {
+            let focus = self.card_focus.clone();
+            self.drag_leave_subs = Some(crate::find::input_drag::watch_drag_end(
+                &focus,
+                window,
+                cx,
+                |pk, _, cx| {
+                    let stopped = pk.end_selection_drag();
+                    if stopped {
+                        pk.notify_card_view(cx);
+                    }
+                    stopped
+                },
+            ));
+        }
+    }
+
     pub(crate) fn step_preview_size(&mut self, delta: i16, cx: &mut Context<Self>) {
         let cur = self.preview_size;
         let next = if delta == 0 {
@@ -2088,7 +2123,7 @@ impl NotePeek {
             return;
         }
         self.close_ctx_menu(cx);
-        crate::smooth_scroll::note_scroll_effect();
+        crate::smooth_scroll::note_view_scroll(self.card_view_id());
         if let Err(e) = crate::settings::save_preview_size(&self.host.settings_path, next) {
             (self.host.on_toast)(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }
@@ -2859,7 +2894,10 @@ fn render_peek_card_body(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    peek.update(cx, |pk, cx| pk.step_folds(window, cx));
+    peek.update(cx, |pk, cx| {
+        pk.ensure_drag_watch(window, cx);
+        pk.step_folds(window, cx);
+    });
     let body = peek.read(cx).render_card_body_part(peek, window, cx)?;
     let (left, top, card_w, card_h, preview_size, hover_list, raw_body) = body;
     let body_el = if let Some(preview_list) = hover_list {

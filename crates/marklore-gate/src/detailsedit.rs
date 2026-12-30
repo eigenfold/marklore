@@ -10,6 +10,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, MouseButton, Window, div, px};
 #[cfg(feature = "shot")]
 use gpui::{Pixels, Point};
+#[cfg(feature = "shot")]
 use marklore_core::Block;
 use marklore_core::edit::{Caret, Flat, Step, TextPath};
 
@@ -38,13 +39,13 @@ pub(crate) fn caret_in_details(caret: &TextPath, fold_path: &TextPath) -> bool {
 
 fn note_raw_texts_for(
     table_hits: &crate::rawdraw::TableHits,
-    doc_rev: u64,
+    version: crate::rawdraw::RawVersion,
     ref_defs: &std::sync::Arc<marklore_core::refdefs::RefDefs>,
     raw_path: &TextPath,
     kind: marklore_core::RawKind,
     source: &str,
 ) -> Rc<marklore_core::rawview::RawTexts> {
-    crate::rawdraw::note_raw_texts(table_hits, raw_path, doc_rev, source, || {
+    crate::rawdraw::note_raw_texts(table_hits, raw_path, version, kind, || {
         marklore_core::Document::read_raw_texts_with_refs(ref_defs, kind, source)
     })
 }
@@ -249,11 +250,11 @@ impl Editor {
         if let Some(old) = self.raw_block_open() && old.block < self.list.item_count() {
             self.note_height_row(old.block, false);
         }
-        let doc_rev = self.doc_rev();
+        let version = self.raw_version();
         let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
         let table_hits = &self.table_hits;
         self.doc.set_open_raw_block_with(path, |rp, kind, source| {
-            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+            note_raw_texts_for(table_hits, version, &ref_defs, rp, kind, source)
         });
     }
 
@@ -290,11 +291,18 @@ impl Editor {
         if !self.doc.close_footnote_def(path) {
             return;
         }
-        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
-        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
-        self.active = None;
         self.bump_rev_keep_redo();
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
+        self.anchor = self.anchor.take().map(|a| self.sanitize_caret_cached(a));
+        self.active = None;
         self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+        self.refresh_dirty(&self.written_text());
+    }
+
+    pub(crate) fn commit_open_footnote(&mut self) {
+        if self.raw_block_open().is_some_and(|p| self.doc.is_footnote_def(&p)) {
+            self.close_raw_block_quiet();
+        }
     }
 
     /// Closes the open source of a raw block that stays the block it is.
@@ -336,6 +344,7 @@ impl Editor {
             self.close_footnote_source(&old);
             return false;
         };
+        self.bump_rev();
         let adjust = |c: &mut Caret| {
             if c.path.steps.is_empty() && c.path.block == old.block {
                 c.path = TextPath::top(lo.min(self.doc.blocks.len().saturating_sub(1)));
@@ -344,10 +353,10 @@ impl Editor {
             }
         };
         adjust(&mut self.caret);
-        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
-        if let Some(a) = &mut self.anchor {
-            adjust(a);
-            *a = crate::editor::sanitize_caret(&self.doc, a.clone());
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
+        if let Some(mut a) = self.anchor.take() {
+            adjust(&mut a);
+            self.anchor = Some(self.sanitize_caret_cached(a));
         }
         if delta != 0 {
             let new_span = (old_hi as isize - lo as isize + delta).max(0) as usize;
@@ -356,12 +365,11 @@ impl Editor {
             self.note_height_row(lo, false);
         }
         self.active = None;
-        self.bump_rev();
         self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc_rev());
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();
         self.invalidate_places_cache();
-        self.refresh_dirty(&self.doc.save());
+        self.refresh_dirty(&self.written_text());
         true
     }
 
@@ -435,15 +443,19 @@ impl Editor {
             || self.anchor.as_ref().is_some_and(|a| self.raw_html_slot_cached(&a.path).is_some())
     }
 
+    pub(crate) fn raw_version(&self) -> crate::rawdraw::RawVersion {
+        crate::rawdraw::RawVersion::of(self.doc_rev(), &self.doc)
+    }
+
     /// Cached reading of any raw block at `raw_path` (including HTML image lines),
-    /// keyed by `(doc_rev, path)` without hashing or copying `source`.
+    /// keyed by `(RawVersion, RawKind)` and path without hashing or copying `source`.
     pub(crate) fn raw_texts_any(
         &self,
         raw_path: &TextPath,
         kind: marklore_core::RawKind,
         source: &str,
     ) -> Rc<marklore_core::rawview::RawTexts> {
-        note_raw_texts_for(&self.table_hits, self.doc_rev(), self.doc.ref_defs_arc(), raw_path, kind, source)
+        note_raw_texts_for(&self.table_hits, self.raw_version(), self.doc.ref_defs_arc(), raw_path, kind, source)
     }
 
     /// Cached reading of the raw block at `raw_path` (excluding front matter,
@@ -497,11 +509,11 @@ impl Editor {
     }
 
     pub(crate) fn reveal_folds_cached(&mut self, p: &TextPath) -> bool {
-        let doc_rev = self.doc_rev();
+        let version = self.raw_version();
         let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
         let table_hits = &self.table_hits;
         self.doc.reveal_folds_with(p, |rp, kind, source| {
-            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+            note_raw_texts_for(table_hits, version, &ref_defs, rp, kind, source)
         })
     }
 
@@ -517,9 +529,8 @@ impl Editor {
         if self.is_raw_block_open(path) {
             return None;
         }
-        let texts = self.raw_texts_cached(path)?;
-        let selectable = matches!(self.doc.node(path), Some(Block::Raw { kind: marklore_core::RawKind::Html, .. }))
-            && !texts.slots.is_empty();
+        self.raw_texts_cached(path)?;
+        let selectable = self.raw_html_has_text_slots_cached(path);
         let active = if self.editable {
             self.raw_html_slot_info_cached(&self.caret.path)
                 .filter(|(rp, _, _)| rp == path)
@@ -828,5 +839,81 @@ mod tests {
             e.leave_tab(w, cx);
             assert_eq!(e.doc.save(), "Text[^n].\n\n[^n]: one\n\n    two\n\n    three\n");
         }));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn footnote_body_edits_track_dirty_across_save_save_as_close_and_leave() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-footnote-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fn.md");
+        let copy = dir.join("fn-copy.md");
+        let source = "Text[^n].\n\n[^n]: one\n";
+        let with_two = "Text[^n].\n\n[^n]: one\n\n    two\n";
+        let with_three = "Text[^n].\n\n[^n]: one\n\n    two\n\n    three\n";
+        let with_four = "Text[^n].\n\n[^n]: one\n\n    two\n\n    three\n\n    four\n";
+        std::fs::write(&file, source).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![dir.clone()]), false);
+        let ed = shell.update(&mut cx, |s, w, cx| {
+            s.open_paths(vec![file.clone()], w, cx);
+            let ed = s.editor().cloned().unwrap();
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                e.open_raw_block(TextPath::top(1), w, cx);
+                e.paste_text("\n\ntwo", cx);
+                assert!(e.is_dirty(), "typing in footnote body marks dirty at once");
+            });
+            s.save_active(w, cx);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), with_two);
+        shell.update(&mut cx, |s, w, cx| {
+            let e = ed.read(cx);
+            assert!(!e.is_dirty(), "ordinary save writes indented footnote and clears dirty");
+            assert!(!crate::extsync::editor_dirty_for_sync(e, cx));
+            // Save As commits and indents footnote body too.
+            ed.update(cx, |e, cx| {
+                e.open_raw_block(TextPath::top(1), w, cx);
+                e.paste_text("\n\nthree", cx);
+                assert!(e.is_dirty());
+            });
+            let ix = s.index_of(ed.entity_id()).unwrap();
+            s.enqueue_save_as_to(ix, &copy, None, None, w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), with_three);
+        shell.update(&mut cx, |s, w, cx| {
+            assert!(!ed.read(cx).is_dirty(), "save as writes indented footnote and clears dirty");
+            // Edit back to saved text via footnote close refreshes dirty to false.
+            ed.update(cx, |e, cx| {
+                e.open_raw_block(TextPath::top(1), w, cx);
+                let len = e.flat_cached(&TextPath::top(1)).unwrap().text.len();
+                e.caret = Caret { path: TextPath::top(1), at: len };
+                e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
+                e.paste_text("[^n]: one\n\n    two\n\nthree", cx);
+                assert!(e.is_dirty(), "unindented edit marks dirty while footnote is open");
+                e.leave_raw_block();
+                assert_eq!(e.written_text(), with_three);
+                assert!(!e.is_dirty(), "leaving footnote refreshes dirty");
+            });
+            // Closing tab asks and Save writes indented footnote body.
+            ed.update(cx, |e, cx| {
+                e.open_raw_block(TextPath::top(1), w, cx);
+                e.paste_text("\n\nfour", cx);
+            });
+            let ix = s.index_of(ed.entity_id()).unwrap();
+            s.close(ix, w, cx);
+            assert!(s.pending.is_some());
+            s.answer(crate::shell::Choice::Save, w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), with_four);
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

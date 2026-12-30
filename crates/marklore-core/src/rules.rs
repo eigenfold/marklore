@@ -206,7 +206,13 @@ pub fn toggle_format_selection(doc: &mut Document, a: &Caret, b: &Caret, kind: F
 
 /// The text places from `s` to `e` that take inline marks (not code, front
 /// matter, raw blocks or display math), found one block at a time.
-fn selected_places(doc: &Document, s: &Caret, e: &Caret) -> impl Iterator<Item = TextPath> {
+/// Raw blocks are read through `read`.
+fn selected_places(
+    doc: &Document,
+    s: &Caret,
+    e: &Caret,
+    read: impl Fn(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts> + Copy,
+) -> impl Iterator<Item = TextPath> {
     (s.path.block..=e.path.block)
         .flat_map(move |b| doc.places_in(b))
         .filter(move |p| {
@@ -214,33 +220,49 @@ fn selected_places(doc: &Document, s: &Caret, e: &Caret) -> impl Iterator<Item =
                 && *p <= e.path
                 && !doc.is_code(p)
                 && !doc.is_frontmatter(p)
-                && !doc.is_local_raw_block(p)
+                && !doc.is_local_raw_block_with(p, read)
                 && !doc.is_math_display(p)
         })
 }
 
 /// `selected_places`, each with its text and its selected byte range.
-fn selected_flats(doc: &Document, s: &Caret, e: &Caret) -> impl Iterator<Item = (TextPath, Flat, Range<usize>)> {
-    selected_places(doc, s, e).filter_map(move |p| {
-        let flat = doc.flat(&p)?;
+fn selected_flats(
+    doc: &Document,
+    s: &Caret,
+    e: &Caret,
+    read: impl Fn(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts> + Copy,
+) -> impl Iterator<Item = (TextPath, Flat, Range<usize>)> {
+    selected_places(doc, s, e, read).filter_map(move |p| {
+        let flat = doc.flat_with(&p, read)?;
         let range = block_selection_slice(&flat, &p, s, e);
         Some((p, flat, range))
     })
 }
 
 fn selected_spans(doc: &Document, s: &Caret, e: &Caret) -> Vec<(TextPath, Range<usize>)> {
-    selected_flats(doc, s, e).map(|(p, _, range)| (p, range)).collect()
+    selected_flats(doc, s, e, |p, kind, source| doc.read_raw_texts(p, kind, source)).map(|(p, _, range)| (p, range)).collect()
 }
 
 /// Whether toggling `kind` over `a..b` takes it off: bold, italic and strike
 /// when all the text there has it (`toggle_format_selection`), inline code
 /// when any of it is code (`toggle_code_selection`).
 pub fn format_on_selection(doc: &Document, a: &Caret, b: &Caret, kind: FormatMark) -> bool {
+    format_on_selection_with(doc, a, b, kind, |p, kind, source| doc.read_raw_texts(p, kind, source))
+}
+
+/// `format_on_selection`, reading raw blocks through `read`.
+pub fn format_on_selection_with(
+    doc: &Document,
+    a: &Caret,
+    b: &Caret,
+    kind: FormatMark,
+    read: impl Fn(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts> + Copy,
+) -> bool {
     let (s, e) = ordered(a, b);
     if s == e {
         return false;
     }
-    let mut spans = selected_flats(doc, s, e).map(|(_, flat, range)| (flat, range));
+    let mut spans = selected_flats(doc, s, e, read).map(|(_, flat, range)| (flat, range));
     match kind {
         FormatMark::Code => spans.any(|(flat, range)| {
             let mut end = 0;
@@ -328,7 +350,7 @@ pub fn toggle_code_selection(doc: &mut Document, a: &Caret, b: &Caret) -> Option
     if s == e {
         return None;
     }
-    let paths: Vec<TextPath> = selected_places(doc, s, e).collect();
+    let paths: Vec<TextPath> = selected_places(doc, s, e, |p, kind, source| doc.read_raw_texts(p, kind, source)).collect();
     if paths.is_empty() {
         return None;
     }

@@ -617,6 +617,12 @@ pub struct IndexRenameOrigin {
     pub editor_id: gpui::EntityId,
     pub(crate) request: crate::indexview::RenameRequest,
     pub folder: PathBuf,
+    pub page: PathBuf,
+    pub scan: std::sync::Arc<marklore_core::index_list::IndexScan>,
+    pub entry: usize,
+    pub index_old_name: Option<String>,
+    pub file_id: Option<treeops::FileIdentity>,
+    pub undo_move_id: Option<u64>,
     pub focus_line: usize,
 }
 
@@ -1100,24 +1106,6 @@ impl Shell {
         } else {
             0
         };
-        let has_subpages = if !is_dir && !is_index {
-            let wanted = name.to_lowercase();
-            let open_index_text = tree.index_path_for_folder(&folder).and_then(|idx_p| {
-                self.tabs
-                    .iter()
-                    .find(|t| !t.untitled && !t.is_start() && t.path == idx_p)
-                    .and_then(|t| t.in_memory_text(cx))
-            });
-            open_index_text.is_some_and(|txt| {
-                marklore_core::index_list::scan_index(&txt)
-                    .entries
-                    .iter()
-                    .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-                    .is_some_and(|e| !e.children.is_empty())
-            })
-        } else {
-            false
-        };
         Some(TreeMenuTarget {
             path: path.to_path_buf(),
             name,
@@ -1129,7 +1117,8 @@ impl Shell {
             heading,
             mismatch,
             missing_count,
-            has_subpages,
+            // Read from the disk by the menu's probe.
+            has_subpages: false,
         })
     }
 
@@ -1188,7 +1177,7 @@ impl Shell {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        queue::probe_tree_menu_target_capped(
+                        queue::probe_tree_menu_target(
                             &probe_target,
                             need_heading,
                             need_subpages,
@@ -2644,6 +2633,7 @@ impl Shell {
             mut pending_updates,
             mut updated_keys,
             mut lazy_changed,
+            mut applied_edits,
         } = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
         let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
             .disk_rewrites
@@ -2698,6 +2688,12 @@ impl Shell {
                             });
                             skipped_conflicts += applied.skipped_conflicts;
                             self.disk.accept_text(ed_id);
+                            if !applied.applied_edits.is_empty() {
+                                applied_edits.insert(
+                                    key.clone(),
+                                    (live_before.clone(), applied.applied_edits.clone()),
+                                );
+                            }
                             if undo.is_some() && !applied.applied_edits.is_empty() && updated_keys.insert(key) {
                                 pending_updates.push(PendingDraftUndoUpdate { path: p.clone(), live_before, applied });
                             }
@@ -2758,6 +2754,7 @@ impl Shell {
             skipped_conflicts,
             recorded_move,
             deferred_undo,
+            applied_edits,
             failed: outcome.failed,
             unchecked: outcome.unchecked,
             notices: outcome.notices,
@@ -2816,7 +2813,13 @@ impl Shell {
         editor_id: gpui::EntityId,
         request: crate::indexview::RenameRequest,
         folder: &Path,
+        page: &Path,
+        scan: std::sync::Arc<marklore_core::index_list::IndexScan>,
+        entry: usize,
         old_name: &str,
+        index_old_name: Option<String>,
+        file_id: Option<treeops::FileIdentity>,
+        undo_move_id: Option<u64>,
         new_title: &str,
         shown: &str,
         focus_line: usize,
@@ -2824,7 +2827,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.tree_root_for(folder).is_none() { return false; }
-        let origin = IndexRenameOrigin { editor_id, request, folder: folder.to_path_buf(), focus_line };
+        let origin = IndexRenameOrigin {
+            editor_id,
+            request,
+            folder: folder.to_path_buf(),
+            page: page.to_path_buf(),
+            scan,
+            entry,
+            index_old_name,
+            file_id,
+            undo_move_id,
+            focus_line,
+        };
         let job = TreeOpJob::plan_rename(
             folder.join(old_name), new_title.to_string(), shown.to_string(), Some(origin), cx,
         );

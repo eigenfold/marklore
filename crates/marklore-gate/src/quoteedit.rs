@@ -173,7 +173,7 @@ pub(crate) struct DragState {
     pub(crate) diagram_open: Option<TextPath>,
     pub(crate) diagram_bodies: std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
     pub(crate) edge_track: crate::find::input_drag::ListEdgeTrack,
-    pub(crate) leave_subs: Option<[gpui::Subscription; 2]>,
+    pub(crate) leave_subs: Option<[gpui::Subscription; 3]>,
 }
 
 pub(crate) struct DragMove {
@@ -1863,11 +1863,21 @@ impl Editor {
         if self.dragging
             && let Some(pos) = sample
         {
+            let pos = self.drag_state().last_pos.unwrap_or(pos);
             let before = (self.caret.clone(), self.anchor.clone(), self.sel_edge().clone(), self.cells.sel.clone());
             self.apply_pointer_drag_at(pos, false, cx);
             let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
             if (&before.0, &before.1, &before.2, &before.3) != after {
                 self.smooth_scroll.request_reveal_frame(window);
+            }
+        }
+        if self.dragging && self.autoscroll.is_none() {
+            let view = self.effective_drag_viewport();
+            let list = self.list.clone();
+            let resumed = self.drag_state_mut().edge_track.resume_if_grown(&list, view);
+            if let Some(pos) = resumed {
+                self.autoscroll = Some(pos);
+                self.step_edge_scroll(0.0, window, cx);
             }
         }
     }

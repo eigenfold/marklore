@@ -140,9 +140,7 @@ impl BlockHost for EditorHost<'_> {
             Block::Raw { kind: RawKind::FrontMatter, source, .. } if ed.prop_card.source_open == Some(path.block) => {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
-            Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
-                if ed.is_raw_block_open(path) && !ed.is_html_image_line_cached(path) =>
-            {
+            Block::Raw { source, .. } if ed.is_raw_block_open(path) => {
                 Some(ed.render_open_raw_block(this, path, source))
             }
             _ => None,
@@ -210,7 +208,7 @@ impl BlockHost for EditorHost<'_> {
                 has_dialog: ed.has_l3_modal(),
             }),
             table_hits: Some(&ed.table_hits),
-            doc_rev: Some(ed.doc_rev()),
+            raw_version: Some(ed.raw_version()),
             note: ed.note_table(path),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
@@ -471,6 +469,27 @@ impl Editor {
         if old_hi != new_hi && lo > 0 {
             self.note_height_row(lo - 1, false);
         }
+    }
+
+    /// Notes every row when the link definitions are others than those hashed
+    /// in `before`: a definition shows in rows the edit did not touch.
+    pub(crate) fn note_heights_if_refs_changed(&mut self, before: u64) {
+        if self.doc.ref_defs().hash() != before && !self.is_index_view() {
+            self.note_heights_all();
+        }
+    }
+
+    /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
+    /// became `lo..new_hi` (either range may be empty).
+    pub(crate) fn span_after_edit(&self, lo: usize, old_hi: usize) -> (usize, usize, usize) {
+        let (old, new) = (
+            if self.is_index_view() { self.undo.shadow_len() } else { self.list.item_count() },
+            self.doc.blocks.len(),
+        );
+        let lo = lo.min(old).min(new);
+        let old_hi = old_hi.max(lo + old.saturating_sub(new)).clamp(lo, old);
+        let new_hi = (old_hi + new - old).clamp(lo, new);
+        (lo, old_hi, new_hi)
     }
 
     pub(crate) fn has_pending_height_updates(&self) -> bool {
@@ -919,6 +938,7 @@ impl Editor {
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()
+            || (self.dragging && self.drag.edge_track.is_parked())
             || self.math_pop.is_some()
             || self.last_post_img_state != (self.image_editing(), crate::settings::revision())
         {
@@ -984,14 +1004,41 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
+    /// Ends older outline/reveal navigation before a new manual wheel scroll
+    /// starts, so `note_manual_scroll` afterwards never cancels the new glide.
+    pub(crate) fn end_navigation_before_scroll(&mut self) -> bool {
+        let had_outline = self.outline_target.take().is_some();
+        let had_pending = self.pending_index_scroll.take().is_some()
+            || self.has_pending_reveal();
+        self.clear_pending_reveal();
+        if had_outline || had_pending {
+            self.smooth_scroll.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Closes every transient editor float after the page under them actually
     /// scrolled or changed size (text zoom or inline diagram zoom).
     pub(crate) fn dismiss_floating_on_viewport_change(
         &mut self,
+        kind: ViewportChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::smooth_scroll::note_scroll_effect();
+        match kind {
+            ViewportChange::PageScroll => {}
+            ViewportChange::PageLayout => {
+                crate::smooth_scroll::note_view_scroll(cx.entity_id());
+            }
+            ViewportChange::SharedTextSize => {
+                crate::smooth_scroll::note_view_scroll(cx.entity_id());
+                if let Some(src) = &self.modes.source {
+                    crate::smooth_scroll::note_view_scroll(src.entity_id());
+                }
+            }
+        }
         if self.has_peek_wait() {
             self.stop_peek_waits(cx);
         }
@@ -1009,8 +1056,15 @@ impl Editor {
                 self.close_backlinks_card(cx);
             }
         }
-        if self.ctx_menu.is_some() {
-            self.close_ctx_menu(true, window, cx);
+        match kind {
+            ViewportChange::SharedTextSize => {
+                if self.ctx_menu.is_some() {
+                    self.close_ctx_menu(true, window, cx);
+                }
+            }
+            ViewportChange::PageScroll | ViewportChange::PageLayout => {
+                self.close_page_ctx_menu(true, window, cx);
+            }
         }
         if self.breadcrumb.has_open_menu() {
             self.close_breadcrumb_menu(cx);
@@ -1031,6 +1085,16 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewportChange {
+    /// Page scrolled via `SmoothScroller` (already emitted `note_view_scroll`).
+    PageScroll,
+    /// Page layout changed without `SmoothScroller` (e.g. inline diagram zoom).
+    PageLayout,
+    /// Shared body text size changed (affects both rich page and split source pane).
+    SharedTextSize,
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _editor_lease = enter_editor_lease();
@@ -1047,22 +1111,24 @@ impl Render for Editor {
         self.sync_focus_origin_subs(window, cx);
         if self.drag.leave_subs.is_none() {
             let focus = self.focus.clone();
-            let blur = cx.on_blur(&focus, window, |e, _, cx| {
-                if e.stop_drag() {
-                    cx.notify();
-                }
-            });
-            let activation = cx.observe_window_activation(window, |e, window, cx| {
-                if !window.is_window_active() && e.stop_drag() {
-                    cx.notify();
-                }
-            });
-            self.drag.leave_subs = Some([blur, activation]);
+            self.drag.leave_subs = Some(crate::find::input_drag::watch_drag_end(
+                &focus,
+                window,
+                cx,
+                |e, _, cx| {
+                    let stopped = e.stop_drag();
+                    if stopped {
+                        cx.notify();
+                    }
+                    stopped
+                },
+            ));
         }
         if !self.doc.blocks.is_empty() {
             self.smooth_scroll.warm_ahead_if_idle(window);
         }
         let t_render = crate::trace::begin();
+        self.table_hits.begin_paint();
         self.snapshot_images();
         self.follow_note_with_drop_line();
         if self.prop_card.source_emptied {
@@ -1319,10 +1385,6 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
-                if e.stop_drag() {
-                    cx.notify();
-                    return;
-                }
                 if e.cancel_image_gesture(cx) {
                     return;
                 }
@@ -1388,7 +1450,6 @@ impl Render for Editor {
                         ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let up_mouse = ctx_mouse.clone();
-                        let esc_ed = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
                             if ev.button != MouseButton::Left {
@@ -1531,24 +1592,6 @@ impl Render for Editor {
                         });
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
-                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Capture
-                                || ev.keystroke.key != "escape"
-                                || ev.keystroke.modifiers.modified()
-                                || !esc_ed.read(cx).focus.is_focused(window)
-                            {
-                                return;
-                            }
-                            if esc_ed.update(cx, |e, cx| {
-                                let stopped = e.stop_drag();
-                                if stopped {
-                                    cx.notify();
-                                }
-                                stopped
-                            }) {
-                                cx.stop_propagation();
-                            }
-                        });
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 if mover.read(cx).index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
@@ -1618,7 +1661,7 @@ impl Render for Editor {
                                         let before = e.body_size;
                                         e.step_body_size(step, cx);
                                         if e.body_size != before {
-                                            e.dismiss_floating_on_viewport_change(window, cx);
+                                            e.dismiss_floating_on_viewport_change(ViewportChange::SharedTextSize, window, cx);
                                         }
                                     });
                                 }
@@ -1636,11 +1679,14 @@ impl Render for Editor {
                                     // (Electron's setting 触控板、滚轮与滚动条).
                                     if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                         cx.stop_propagation();
+                                        zoomer.update(cx, |e, _| {
+                                            e.end_navigation_before_scroll();
+                                        });
                                         let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                        if smooth.scroll_wheel(delta, motion, window, cx) {
+                                        if smooth.scroll_wheel(delta, motion, window, cx).moved {
                                             zoomer.update(cx, |e, cx| {
                                                 e.note_manual_scroll(cx);
-                                                e.dismiss_floating_on_viewport_change(window, cx);
+                                                e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
                                             });
                                         }
                                     }

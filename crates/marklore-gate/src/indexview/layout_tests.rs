@@ -958,6 +958,20 @@ mod suite {
                 RemoveDirOnDrop(at)
             });
             let is_draft = matches!(index_state, "draft-ok" | "draft-conflict");
+            let prev_settings = crate::settings::current();
+            let _restore_settings = (index_state == "draft-conflict").then(|| {
+                struct Restore(crate::settings::Settings);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        crate::settings::set(self.0.clone());
+                    }
+                }
+                let mut split = prev_settings.clone();
+                split.edit_split = true;
+                crate::settings::set(split);
+                vcx.update(|w, cx| ed.update(cx, |e, cx| e.apply_edit_split_settings(w, cx)));
+                Restore(prev_settings)
+            });
             if is_draft {
                 vcx.update(|_, cx| ed.update(cx, |e, cx| {
                     super::super::actions::add_unlisted_to_index(e, "Extra.md", false, "Extra", cx);
@@ -981,24 +995,52 @@ mod suite {
                 w.focus(&focus, cx);
             });
             if index_state == "draft-conflict" && source == file {
-                vcx.update(|_, cx| ed.update(cx, |e, _| e.marked = Some(0..1)));
+                vcx.update(|w, cx| {
+                    use gpui::EntityInputHandler as _;
+                    let src = ed.read(cx).modes.source.clone().expect("split source pane");
+                    src.update(cx, |s, cx| {
+                        let len = s.buf.text.len();
+                        s.buf.anchor = len;
+                        s.buf.head = len;
+                        s.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                        assert!(s.marked.is_some(), "{case}");
+                    });
+                });
             }
             draw_title_frame(vcx);
+            let mut conflict_written = None;
             if source != file {
                 vcx.update(|w, cx| shell.update(cx, |s, cx| {
                     assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })), "{case}");
                     s.submit_tree_dialog(w, cx);
                 }));
                 if index_state == "draft-conflict" {
-                    vcx.update(|_, cx| ed.update(cx, |e, cx| {
-                        let conflict_text = format!("- [Changed]({source})\n- [Extra](Extra.md)\n");
-                        super::super::actions::apply_index_text_direct(e, conflict_text, None, cx);
-                    }));
+                    let conflict_text = format!("- [Changed]({source})\n- [Extra](Extra.md)\n");
+                    vcx.update(|w, cx| {
+                        use gpui::EntityInputHandler as _;
+                        let src = ed.read(cx).modes.source.clone().expect("split source pane");
+                        src.update(cx, |s, cx| {
+                            let len = s.buf.text.len();
+                            s.buf.anchor = 0;
+                            s.buf.head = len;
+                            s.replace_text_in_range(None, &conflict_text, w, cx);
+                        });
+                    });
+                    // What was typed stays; its address follows the file.
+                    conflict_written = Some(format!("- [Changed]({file})\n- [Extra](Extra.md)\n"));
                 }
                 draw_title_frame(vcx);
             }
             if index_state == "draft-conflict" && source == file {
-                vcx.update(|_, cx| ed.update(cx, |e, _| e.marked = None));
+                vcx.update(|w, cx| {
+                    use gpui::EntityInputHandler as _;
+                    let src = ed.read(cx).modes.source.clone().expect("split source pane");
+                    src.update(cx, |s, cx| {
+                        let text = s.buf.text.clone();
+                        conflict_written = Some(text);
+                        s.unmark_text(w, cx);
+                    });
+                });
             }
             let want_note = if title == "-" { "text\n".to_string() } else { format!("# {title}\n") };
             assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), want_note, "{case}");
@@ -1023,7 +1065,9 @@ mod suite {
                 } else if index_state == "draft-ok" {
                     assert_eq!(e.written_text(), format!("- [{typed}]({file})\n- [Extra](Extra.md)\n"), "{case}");
                 } else if index_state == "draft-conflict" {
-                    assert_ne!(e.written_text(), format!("- [{typed}]({file})\n- [Extra](Extra.md)\n"), "{case}");
+                    let want = conflict_written.as_deref().unwrap();
+                    assert_eq!(e.written_text(), want, "{case}: conflict must keep exact live text");
+                    assert!(e.unfinished_index_title().is_some(), "{case}: title still pending");
                 }
                 assert_eq!(e.title_edit().is_none(), applied == "yes", "{case}");
                 if index_state == "disk" {
@@ -1034,7 +1078,8 @@ mod suite {
                     let told = &shell.read(cx).toast.as_ref().unwrap().message;
                     assert!(told.contains(blocked), "{case}: {told}");
                     let half = marklore_core::i18n::tf!("文件已改名，标题未改为“{to_display}”", to_display => typed);
-                    assert_eq!(told.contains(&half), applied == "no" && source != file, "{case}: {told}");
+                    let heading_failed = source != file && title != typed;
+                    assert_eq!(told.contains(&half), heading_failed, "{case}: {told}");
                 }
                 if applied == "no" {
                     let field = e.title_edit().unwrap();
@@ -1046,13 +1091,16 @@ mod suite {
                         assert!(field_among_rows(e, cx), "{case}: field stayed in its row");
                         assert!(e.render_unlisted_title(cx).is_none(), "{case}");
                     }
-                    if !matches!(case, "title-backup" | "moved-title-backup" | "entry-only-backup") {
-                        input.update(cx, |i, cx| i.replace_text_in_range(None, "!", w, cx));
-                        assert_eq!(input.read(cx).text, format!("{typed}!"), "{case}");
-                    }
+                    input.update(cx, |i, cx| {
+                        i.replace_text_in_range(None, "!", w, cx);
+                        assert_eq!(i.text, format!("{typed}!"), "{case}");
+                        i.select_all_text(cx);
+                        i.replace_text_in_range(None, typed, w, cx);
+                        assert_eq!(i.text, typed, "{case}");
+                    });
                 }
             });
-            if matches!(case, "title-backup" | "moved-title-backup" | "entry-only-backup") {
+            if matches!(case, "title-backup" | "moved-title-backup" | "entry-only-backup" | "index-backup") {
                 drop(obstruction.take());
                 draw_title_frame(vcx);
                 vcx.update(|w, cx| {
@@ -1071,6 +1119,18 @@ mod suite {
                     assert!(e.title_edit().is_none(), "{case} retry");
                     assert!(!e.has_changes(), "{case} retry");
                 });
+                if matches!(case, "moved-title-backup" | "index-backup") {
+                    vcx.update(|w, cx| {
+                        let f = ed.read(cx).focus.clone();
+                        w.focus(&f, cx);
+                    });
+                    vcx.dispatch_action(crate::editor::Undo);
+                    draw_title_frame(vcx);
+                    assert_eq!(std::fs::read_to_string(root.join(source)).unwrap(), note, "{case} undo note");
+                    assert!(!root.join(file).exists(), "{case} undo removed new file");
+                    assert_eq!(std::fs::read_to_string(root.join("Linker.md")).unwrap(), link, "{case} undo link");
+                    assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), page, "{case} undo index");
+                }
             }
             drop(obstruction);
         }
@@ -1364,10 +1424,12 @@ mod suite {
         let (root, shell, ed, vcx) = open_index_shell(&mut cx, "repair-while-renaming", &[
             ("_目录.md", "- [Alpha](Alpha.md)\n\nSee [Broken](old.md)\n"),
             ("Alpha.md", "# Alpha\n"),
+            ("Linker.md", "[link](Alpha.md)\n"),
             ("new.md", "# New\n"),
         ], true);
         let _cleanup = RemoveDirOnDrop(root.clone());
         let new_path = root.join("new.md");
+        vcx.update(|w, _| w.set_script_active(true));
         type_title_text(vcx, &ed, "Alpha", "Beta");
         vcx.update(|w, cx| {
             let id = ed.entity_id();
@@ -1387,7 +1449,21 @@ mod suite {
                     cx,
                 );
             });
-            ed.update(cx, |e, cx| assert_eq!(take_title(e, false, w, cx), TitleHandIn::Queued));
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        // Repair completes first; AskLinks pauses before the rename commits.
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.written_text(), "- [Alpha](Alpha.md)\n\nSee [Broken](new.md)\n");
+            assert_eq!(e.saved_text(), "- [Alpha](Alpha.md)\n\nSee [Broken](new.md)\n");
+            assert!(!e.is_dirty());
+            let toast = shell.read(cx).toast.as_ref().unwrap().message.clone();
+            assert!(!toast.contains("冲突"), "{toast}");
+            shell.update(cx, |s, cx| {
+                assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })));
+                s.submit_tree_dialog(w, cx);
+            });
         });
         draw_title_frame(vcx);
         assert!(root.join("Beta.md").exists());
@@ -1401,9 +1477,367 @@ mod suite {
             assert!(e.title_edit().is_none());
             assert!(!e.has_changes());
             assert_eq!(e.written_text(), "- [Beta](Beta.md)\n\nSee [Broken](new.md)\n");
-            if let Some(toast) = &shell.read(cx).toast {
-                assert!(!toast.message.contains("冲突"), "{}", toast.message);
+        });
+    }
+
+    #[test]
+    fn index_backup_retry_finishes_original_request_when_old_path_is_reoccupied() {
+        let _guard = crate::treedialogs::tree_write_test_guard();
+        let mut cx = TestAppContext::single();
+        let page = "- [Alpha](Alpha.md)\n- [Keep](Alpha.md)\n";
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "index-backup-reocc", &[
+            ("_目录.md", page),
+            ("Alpha.md", "# Alpha\n"),
+            ("Linker.md", "[link](Alpha.md)\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        let idx_path = root.join("_目录.md");
+        let block = marklore_core::backups::backup_path(&crate::backups_dir(), &idx_path, page.as_bytes());
+        std::fs::create_dir_all(&block).unwrap();
+        let obstruction = RemoveDirOnDrop(block);
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })));
+            s.submit_tree_dialog(w, cx);
+        }));
+        draw_title_frame(vcx);
+        assert!(root.join("Beta.md").exists());
+        assert_eq!(std::fs::read_to_string(&idx_path).unwrap(), page);
+        // Unblock backup and place a brand new file at `Alpha.md`.
+        drop(obstruction);
+        std::fs::write(root.join("Alpha.md"), "# Intruder\n").unwrap();
+        vcx.update(|_, cx| ed.update(cx, |e, _| {
+            if let Some(ix) = &mut e.index_view {
+                ix.invalidate_folder();
             }
+        }));
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        if vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. }))) {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx)));
+            draw_title_frame(vcx);
+        }
+        assert_eq!(std::fs::read_to_string(&idx_path).unwrap(), "- [Beta](Beta.md)\n- [Keep](Alpha.md)\n");
+        assert_eq!(std::fs::read_to_string(root.join("Alpha.md")).unwrap(), "# Intruder\n");
+        assert_eq!(std::fs::read_to_string(root.join("Beta.md")).unwrap(), "# Beta\n");
+        vcx.update(|_, cx| {
+            assert!(ed.read(cx).title_edit().is_none());
+            assert!(!ed.read(cx).has_changes());
+        });
+    }
+
+    #[test]
+    fn renaming_from_summary_beside_default_index_checks_summary() {
+        let _guard = crate::treedialogs::tree_write_test_guard();
+        let mut cx = TestAppContext::single();
+        let page = "- [Alpha](Alpha.md)\n";
+        let (root, shell, _default_ed, vcx) = open_index_shell(&mut cx, "summary-beside-default", &[
+            ("_目录.md", page),
+            ("SUMMARY.md", page),
+            ("Alpha.md", "# Alpha\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        let summary_path = root.join("SUMMARY.md");
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_paths(vec![summary_path.clone()], w, cx)));
+        draw_title_frame(vcx);
+        let summary_ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| summary_ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        draw_title_frame(vcx);
+        let block = marklore_core::backups::backup_path(&crate::backups_dir(), &summary_path, page.as_bytes());
+        std::fs::create_dir_all(&block).unwrap();
+        let obstruction = RemoveDirOnDrop(block);
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &summary_ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })));
+            s.submit_tree_dialog(w, cx);
+        }));
+        draw_title_frame(vcx);
+        vcx.update(|_, cx| {
+            assert!(summary_ed.read(cx).title_edit().is_some(), "SUMMARY.md failed so field must stay open");
+        });
+        // `_目录.md` is a normal note in scope when renaming from `SUMMARY.md`: href updates, label stays.
+        assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), "- [Alpha](Beta.md)\n");
+        assert_eq!(std::fs::read_to_string(&summary_path).unwrap(), page);
+        drop(obstruction);
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        if vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. }))) {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx)));
+            draw_title_frame(vcx);
+        }
+        assert_eq!(std::fs::read_to_string(&summary_path).unwrap(), "- [Beta](Beta.md)\n");
+        assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), "- [Alpha](Beta.md)\n");
+        vcx.update(|_, cx| assert!(summary_ed.read(cx).title_edit().is_none()));
+
+        // Same-filename rename (`New.md` `# Old` -> `New`) from `SUMMARY.md` leaves `_目录.md` untouched.
+        let mut cx2 = TestAppContext::single();
+        let new_page = "- [Old](New.md)\n";
+        let (root2, shell2, _def2, vcx2) = open_index_shell(&mut cx2, "summary-same-file", &[
+            ("_目录.md", new_page),
+            ("SUMMARY.md", new_page),
+            ("New.md", "# Old\n"),
+        ], true);
+        let _cleanup2 = RemoveDirOnDrop(root2.clone());
+        let sum2 = root2.join("SUMMARY.md");
+        vcx2.update(|w, cx| shell2.update(cx, |s, cx| s.open_paths(vec![sum2.clone()], w, cx)));
+        draw_title_frame(vcx2);
+        let sum_ed2 = vcx2.update(|_, cx| shell2.read(cx).editor().cloned().unwrap());
+        vcx2.update(|w, cx| sum_ed2.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        draw_title_frame(vcx2);
+        vcx2.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx2, &sum_ed2, "Old", "New");
+        draw_title_frame(vcx2);
+        vcx2.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx2);
+        assert_eq!(std::fs::read_to_string(&sum2).unwrap(), "- [New](New.md)\n");
+        assert_eq!(std::fs::read_to_string(root2.join("_目录.md")).unwrap(), new_page);
+        vcx2.update(|_, cx| assert!(sum_ed2.read(cx).title_edit().is_none()));
+    }
+
+    #[test]
+    fn rare1_reload_drops_untouched_label_after_child_vanishes() {
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "rare1-reload", &[
+            ("_目录.md", "- [OldLabel](Alpha.md)\n- [Other](Other.md)\n"),
+            ("Alpha.md", "# RealHeading\n"),
+            ("Other.md", "# Other\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        type_title_text(vcx, &ed, "RealHeading", "OldLabel");
+        std::fs::remove_file(root.join("Alpha.md")).unwrap();
+        vcx.update(|_, cx| ed.update(cx, |e, _| {
+            if let Some(ix) = &mut e.index_view {
+                ix.invalidate_folder();
+            }
+        }));
+        draw_title_frame(vcx);
+        std::fs::write(root.join("_目录.md"), "- [Other](Other.md)\n").unwrap();
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.refresh_active_disk(w, cx)));
+        draw_title_frame(vcx);
+        vcx.update(|_, cx| assert!(ed.read(cx).title_edit().is_none()));
+    }
+
+    #[test]
+    fn rare2_disk_done_checks_live_draft_changed_during_commit() {
+        let _guard = crate::treedialogs::tree_write_test_guard();
+        struct RestoreSettingsOnDrop(crate::settings::Settings);
+        impl Drop for RestoreSettingsOnDrop {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let prev = crate::settings::current();
+        let _restore = RestoreSettingsOnDrop(prev.clone());
+        let mut split = prev;
+        split.edit_split = true;
+        crate::settings::set(split);
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "rare2-live-draft", &[
+            ("_目录.md", "- [Alpha](Alpha.md)\n"),
+            ("Alpha.md", "# Alpha\n"),
+            ("Linker.md", "[link](Alpha.md)\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })));
+                s.submit_tree_dialog(w, cx);
+            });
+            // While CommitRename runs with empty drafts, start IME composition on the split source
+            // so applying the disk rewrite skips reloading `_目录.md`.
+            use gpui::EntityInputHandler as _;
+            let src = ed.read(cx).modes.source.clone().expect("split source pane");
+            src.update(cx, |s, cx| {
+                let len = s.buf.text.len();
+                s.buf.anchor = len;
+                s.buf.head = len;
+                s.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                assert!(s.marked.is_some());
+            });
+        });
+        draw_title_frame(vcx);
+        assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), "- [Beta](Beta.md)\n");
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.title_edit().is_some(), "live draft still lacks Beta so field must stay open");
+        });
+    }
+
+    #[test]
+    fn before2_rename_does_not_steal_focus_from_find() {
+        let _guard = crate::treedialogs::tree_write_test_guard();
+        // Success path: Find keeps focus.
+        let mut cx = TestAppContext::single();
+        let (root, _shell, ed, vcx) = open_index_shell(&mut cx, "before2-find-ok", &[
+            ("_目录.md", "- [Alpha](Alpha.md)\n"),
+            ("Alpha.md", "# Alpha\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+            ed.update(cx, |e, cx| e.open_find(w, cx));
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            assert!(e.title_edit().is_none());
+            assert!(e.find_input.read(cx).is_focused(w), "rename success must not steal focus from Find");
+        });
+
+        // Failure path: blocked backup must still let Find keep focus.
+        let mut cx2 = TestAppContext::single();
+        let page = "- [Alpha](Alpha.md)\n";
+        let (root2, _shell2, ed2, vcx2) = open_index_shell(&mut cx2, "before2-find-fail", &[
+            ("_目录.md", page),
+            ("Alpha.md", "# Alpha\n"),
+        ], true);
+        let _cleanup2 = RemoveDirOnDrop(root2.clone());
+        let idx2 = root2.join("_目录.md");
+        let block = marklore_core::backups::backup_path(&crate::backups_dir(), &idx2, page.as_bytes());
+        std::fs::create_dir_all(&block).unwrap();
+        let _obs = RemoveDirOnDrop(block);
+        vcx2.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx2, &ed2, "Alpha", "Beta");
+        draw_title_frame(vcx2);
+        vcx2.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+            ed2.update(cx, |e, cx| e.open_find(w, cx));
+        });
+        draw_title_frame(vcx2);
+        vcx2.update(|w, cx| {
+            let e = ed2.read(cx);
+            assert!(e.title_edit().is_some());
+            assert!(e.find_input.read(cx).is_focused(w), "rename failure must not steal focus from Find");
+        });
+    }
+
+    #[test]
+    fn before3_split_source_undo_undoes_index_rename_and_blocks_redo() {
+        let _guard = crate::treedialogs::tree_write_test_guard();
+        struct RestoreSettingsOnDrop(crate::settings::Settings);
+        impl Drop for RestoreSettingsOnDrop {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let prev = crate::settings::current();
+        let _restore = RestoreSettingsOnDrop(prev.clone());
+        let mut split = prev;
+        split.edit_split = true;
+        crate::settings::set(split);
+        let mut cx = TestAppContext::single();
+        let page = "- [Alpha](Alpha.md)\n";
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "before3-split-undo", &[
+            ("_目录.md", page),
+            ("Alpha.md", "# Alpha\n"),
+            ("Linker.md", "[link](Alpha.md)\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx));
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx)));
+        draw_title_frame(vcx);
+        assert!(root.join("Beta.md").exists());
+        vcx.update(|w, cx| {
+            let sf = ed.read(cx).modes.source_focus.clone().expect("source focus");
+            w.focus(&sf, cx);
+        });
+        vcx.dispatch_action(crate::editor::Undo);
+        draw_title_frame(vcx);
+        assert_eq!(std::fs::read_to_string(root.join("Alpha.md")).unwrap(), "# Alpha\n");
+        assert!(!root.join("Beta.md").exists());
+        assert_eq!(std::fs::read_to_string(root.join("Linker.md")).unwrap(), "[link](Alpha.md)\n");
+        assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), page);
+        vcx.update(|w, cx| {
+            let sf = ed.read(cx).modes.source_focus.clone().expect("source focus");
+            w.focus(&sf, cx);
+        });
+        vcx.dispatch_action(crate::editor::Redo);
+        draw_title_frame(vcx);
+        vcx.update(|_, cx| {
+            assert_eq!(
+                ed.read(cx).img_insert.toast.as_deref(),
+                Some(marklore_core::i18n::t("改名无法重做"))
+            );
+        });
+        assert_eq!(std::fs::read_to_string(root.join("_目录.md")).unwrap(), page);
+        assert!(!root.join("Beta.md").exists());
+    }
+
+    #[test]
+    fn rare7_closing_tab_waits_for_inflight_save() {
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "rare7-inflight-save", &[
+            ("_目录.md", "- [Alpha](Alpha.md)\n"),
+            ("Alpha.md", "# Alpha\n\nbody\n"),
+        ], true);
+        let _cleanup = RemoveDirOnDrop(root.clone());
+        let note = root.join("Alpha.md");
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_paths(vec![note.clone()], w, cx)));
+        draw_title_frame(vcx);
+        let note_ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| {
+            note_ed.update(cx, |e, cx| {
+                e.set_mode(Mode::Edit, w, cx);
+                e.move_to(marklore_core::edit::Caret { path: marklore_core::edit::TextPath::top(1), at: 4 }, false, cx);
+                e.paste_text(" edited", cx);
+            });
+            let _ = ed;
+            shell.update(cx, |s, cx| {
+                s.save_active(w, cx);
+                note_ed.update(cx, |e, cx| e.undo(&crate::editor::Undo, w, cx));
+                assert!(!note_ed.read(cx).has_changes(), "undo returned to old baseline before save finished");
+                let ix = s.index_of(note_ed.entity_id()).unwrap();
+                s.close(ix, w, cx);
+                assert!(s.index_of(note_ed.entity_id()).is_some(), "tab must wait for in-flight save");
+                assert!(
+                    s.toast.as_ref().is_some_and(|t| t.message.contains(marklore_core::i18n::t("文件正在保存，请完成后再关闭")))
+                );
+            });
+        });
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| {
+            assert!(note_ed.read(cx).is_dirty(), "undone text differs from just-saved text");
+            shell.update(cx, |s, cx| {
+                let ix = s.index_of(note_ed.entity_id()).unwrap();
+                s.close(ix, w, cx);
+                assert!(s.pending.is_some(), "closing now asks about the unsaved undo");
+            });
         });
     }
 
@@ -2510,7 +2944,7 @@ mod suite {
                     let page = |s: &str| s.replace('␊', eol).replace('␉', "\t") + last;
                     let text = page(before);
                     let scan = index_list::scan_index(&text);
-                    let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                    let at = |n| index_list::FolderNames::default().entry_of(&scan.entries, n).unwrap();
                     let i = at(name);
                     let edit = match action {
                         "title" => index_list::retitle_entry(&text, i, "New"),

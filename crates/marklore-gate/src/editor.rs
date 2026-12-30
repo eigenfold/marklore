@@ -32,7 +32,7 @@ mod outline_step;
 pub(crate) use outline_step::*;
 
 mod render;
-pub(crate) use render::EditorHost;
+pub(crate) use render::{EditorHost, ViewportChange};
 
 #[path = "editor_savebase.rs"]
 mod savebase;
@@ -597,6 +597,7 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
+        let keep_unlisted = self.has_unfinished_index_title();
         if self.is_diff() || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
                 text: if self.is_diff() { self.saved_text().clone() } else { self.page_text() },
@@ -618,14 +619,14 @@ impl Editor {
             src.update(cx, |s, cx| s.apply_text_edits(&applied.applied_edits, cx));
             let mut old_doc = self.replace_doc(Self::open_doc_for_file(&self.file, &applied.text));
             self.undo.materialize_raw_text(&mut old_doc);
-            self.caret = sanitize_caret(&self.doc, self.caret.clone());
+            self.bump_rev();
+            self.caret = self.sanitize_caret_cached(self.caret.clone());
             self.anchor = None;
             self.editable = self.rich_active();
-            self.bump_rev();
             self.undo.init_shadow(&self.doc, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
-            self.reconcile_title_edit_after_replace(cx);
+            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
             self.on_find_doc_edited(cx);
             cx.notify();
             return applied;
@@ -661,6 +662,7 @@ impl Editor {
         if !self.modes.sync_echo_guard.get() {
             self.commit_pending_source(cx);
         }
+        let keep_unlisted = self.has_unfinished_index_title();
         self.drop_math_pop();
         if !from_source {
             self.checkpoint_isolated();
@@ -669,6 +671,7 @@ impl Editor {
         self.diff_offsets = next_diff;
         let old_open = self.raw_block_open();
         let mut old = self.replace_doc(new_doc);
+        let prev_rev = self.bump_rev();
         let new = &self.doc.blocks;
         let lo = old
             .blocks
@@ -690,17 +693,16 @@ impl Editor {
         if !self.editable {
             self.doc.set_open_raw_block(None);
         } else if old_open.as_ref() == Some(&self.caret.path)
-            && let Some(new_open) = self.doc.open_raw_block()
+            && let Some(new_open) = self.raw_block_open()
         {
             self.caret.path = new_open;
         }
-        self.caret = sanitize_caret(&self.doc, self.caret.clone());
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
         self.stop_drag();
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
         self.stored_marks = None;
-        let prev_rev = self.bump_rev();
         self.undo.materialize_raw_text(&mut old);
         if from_source {
             self.undo.follow_rev(prev_rev, self.doc_rev);
@@ -714,8 +716,9 @@ impl Editor {
         self.active = None;
         self.upstream = false;
         self.sync_list_after_replace(lo, old_hi, new_hi);
+        self.note_heights_if_refs_changed(old.ref_defs().hash());
         self.settle();
-        self.reconcile_title_edit_after_replace(cx);
+        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -1006,7 +1009,6 @@ impl Editor {
         };
         let (lo, old_hi, new_hi) = (lo, (lo + span_old).min(old), (lo + span_new).min(new));
         self.finish_edited_doc(lo, old_hi, new_hi, cx);
-        self.note_edited_heights(lo, old_hi, new_hi);
         if let Some(pk) = self.note_peek().cloned() {
             let path = self.file.clone();
             pk.update(cx, |p, cx| p.schedule_live_refresh(&path, cx));
@@ -1078,8 +1080,12 @@ impl Editor {
     }
 
     pub(crate) fn edited_range(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
-        self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
+        self.finish_edited_range(lo, old_hi, new_hi, cx);
+    }
+
+    pub(crate) fn finish_edited_range(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
+        self.dismiss_link_tooltip(false, cx);
         if self.composition_before.is_none() {
             self.mark_dirty();
         }
@@ -1087,20 +1093,6 @@ impl Editor {
         self.active = None;
         self.upstream = false;
         self.finish_edited_doc(lo, old_hi, new_hi, cx);
-        self.note_edited_heights(lo, old_hi, new_hi);
-    }
-
-    /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
-    /// became `lo..new_hi` (either range may be empty).
-    pub(crate) fn span_after_edit(&self, lo: usize, old_hi: usize) -> (usize, usize, usize) {
-        let (old, new) = (
-            if self.is_index_view() { self.undo.shadow_len() } else { self.list.item_count() },
-            self.doc.blocks.len(),
-        );
-        let lo = lo.min(old).min(new);
-        let old_hi = old_hi.max(lo + old.saturating_sub(new)).clamp(lo, old);
-        let new_hi = (old_hi + new - old).clamp(lo, new);
-        (lo, old_hi, new_hi)
     }
 
     /// Before an edit: the note as it is goes into the history, unless this
@@ -1142,6 +1134,7 @@ impl Editor {
             quote_gap: self.quote_gap,
             sel_edge: self.sel_edge.clone(),
             cells: self.cells.sel.clone(),
+            ref_defs: Some(std::sync::Arc::clone(self.doc.ref_defs_arc())),
             raw_text: None,
             source_sel: None,
             index_line: None,
@@ -1173,7 +1166,8 @@ impl Editor {
     /// Puts the note back as it was; only the blocks that differ are
     /// measured again, so the view stays where it is.
     pub(crate) fn restore(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
-        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, self.doc_rev);
+        let prev_refs = self.doc.ref_defs().hash();
+        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
         self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
         if self.composition_before.is_none() {
@@ -1181,7 +1175,7 @@ impl Editor {
         }
         // Keep `raw_block_open` aligned before sanitizing the caret or settling.
         self.blocks_edited(lo, old_hi, new_hi);
-        self.note_edited_heights(lo, old_hi, new_hi);
+        self.note_heights_if_refs_changed(prev_refs);
         self.picked_inline = false;
         self.marked = None;
         self.composition_before = None;
@@ -1250,7 +1244,7 @@ impl Editor {
         self.commit_pending_source(cx);
         let raw_top = self.undo.past.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
-        if self.is_index_view() && self.try_undo_index_rename(window, cx) { return; }
+        if self.try_index_rename_history(false, Some(window), cx) { return; }
         self.travel(false, cx);
     }
 
@@ -1258,7 +1252,7 @@ impl Editor {
         self.commit_pending_source(cx);
         let raw_top = self.undo.future.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
-        if self.is_index_view() && self.try_redo_index_rename_guard(cx) { return; }
+        if self.try_index_rename_history(true, None, cx) { return; }
         self.travel(true, cx);
     }
 
@@ -1585,10 +1579,9 @@ pub(crate) fn resolve_library_root_for_path(
     current.filter(|root| path_in_root(path, root)).map(Path::to_owned)
 }
 
-/// Across a press's own edit, keep a hit only outside the affected path
-/// range and while the live path still holds the painted text.
+#[cfg(test)]
 pub(crate) fn caret_path_kept(doc: &Document, change: Option<&Range<usize>>, path: &TextPath, text: &str) -> bool {
-    change.is_some_and(|paths| !paths.contains(&path.block)) && doc.flat(path).is_some_and(|f| f.text == text)
+    crate::editsplit::caret_path_kept_with(change, path, text, |p| doc.flat(p))
 }
 
 impl Editor {
@@ -1742,8 +1735,7 @@ impl Editor {
                 self.pressed = Some(crate::quoteedit::PressedRange::inline_at(start, end, press_pos));
             } else if from_read {
                 let is_math = self
-                    .doc
-                    .flat(&start.path)
+                    .flat_cached(&start.path)
                     .is_some_and(|fl| matches!(fl.atom_at(start.at), Some(Inline::Math { .. })));
                 if is_math {
                     if crate::settings::current().formula_edit.inline_uses_popover() {
@@ -1888,6 +1880,9 @@ impl Editor {
         }
         self.flush_drag_move(cx);
         self.autoscroll = Some(ev.position);
+        if self.drag.pending_drag_sample.is_some() {
+            self.drag.pending_drag_sample = Some(ev.position);
+        }
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
         }
@@ -1896,7 +1891,7 @@ impl Editor {
 
     /// One frame of edge drag scroll using the real elapsed time since the last
     /// frame; post-paint selection extension runs against the newly drawn frame.
-    fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.autoscroll.filter(|_| self.dragging) else { return };
         let view = self.effective_drag_viewport();
         let mut track = self.drag.edge_track;
@@ -1912,6 +1907,7 @@ impl Editor {
                 return;
             }
             crate::find::input_drag::EdgeStep::AtEnd => {
+                self.drag.edge_track.park_at_end(&self.list, pos);
                 self.drag.pending_drag_sample = Some(pos);
                 self.autoscroll = None;
                 cx.notify();
@@ -1924,6 +1920,7 @@ impl Editor {
                 self.drag.pending_drag_sample = Some(pos);
                 cx.notify();
                 if !more {
+                    self.drag.edge_track.park_at_end(&self.list, pos);
                     self.autoscroll = None;
                     return;
                 }
@@ -2187,9 +2184,10 @@ impl Editor {
         &mut self,
         scan: Option<&std::sync::Arc<marklore_core::index_list::IndexScan>>,
         edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+        keep_unlisted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.close_title_if(|field| !field.relocate(scan, edit), cx);
+        self.close_title_if(|field| !field.relocate(scan, edit, keep_unlisted), cx);
     }
 
     /// A tree operation may take only changes to the page itself. A pending
@@ -2316,8 +2314,9 @@ impl Editor {
             self.index_view = Some(crate::indexview::IndexViewState::new());
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
+            let keep_unlisted = self.has_unfinished_index_title();
             self.index_view = None;
-            self.reconcile_title_edit_after_replace(cx);
+            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2333,6 +2332,7 @@ impl Editor {
     }
 
     pub(crate) fn apply_document_text(&mut self, text: String, dirty: bool, cx: &mut Context<Self>) {
+        let keep_unlisted = self.has_unfinished_index_title();
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
@@ -2354,7 +2354,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.reconcile_title_edit_after_replace(cx);
+        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2630,6 +2630,7 @@ impl Editor {
     pub(crate) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
+        self.commit_open_footnote();
         self.flush_source_before_save(cx);
     }
 
@@ -2638,6 +2639,7 @@ impl Editor {
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
+        self.commit_open_footnote();
     }
 
     /// Commits non-title edits before Save As and returns the written text,
@@ -2648,12 +2650,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        self.commit_image_box(cx);
-        self.commit_prop_edit_only(false, window, cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
-        self.take_away_emptied_frontmatter(cx);
+        self.commit_non_title_edits(Some(window), cx);
         if stamp {
             self.stamp_modified_before_save(cx);
         }

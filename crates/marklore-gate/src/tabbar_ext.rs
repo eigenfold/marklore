@@ -582,9 +582,9 @@ impl TabStripGlide {
         view_id: EntityId,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> crate::smooth_scroll::WheelOutcome {
         if !delta.is_finite() || delta == 0.0 {
-            return;
+            return crate::smooth_scroll::WheelOutcome::IGNORED;
         }
         let cur = scroll.offset();
         let max_x = f32::from(scroll.max_offset().x).max(0.0);
@@ -598,19 +598,30 @@ impl TabStripGlide {
         {
             s.stop();
         }
+        let was_active = s.target.is_some();
         let target = s.retarget(f64::from(cur_left), f64::from(max_x), f64::from(delta)) as f32;
         if instant {
             s.stop();
             drop(s);
             if (target - cur_left).abs() > 1e-4 {
                 scroll.set_offset(point(px(-target), cur.y));
+                crate::smooth_scroll::note_view_scroll(view_id);
                 cx.notify(view_id);
+                return crate::smooth_scroll::WheelOutcome::MOVED;
             }
-            return;
+            return if was_active {
+                crate::smooth_scroll::WheelOutcome::USED_ONLY
+            } else {
+                crate::smooth_scroll::WheelOutcome::IGNORED
+            };
         }
         if (target - cur_left).abs() < 1e-4 {
             s.stop();
-            return;
+            return if was_active {
+                crate::smooth_scroll::WheelOutcome::USED_ONLY
+            } else {
+                crate::smooth_scroll::WheelOutcome::IGNORED
+            };
         }
         s.last_placed = Some(cur_left);
         if !s.scheduled {
@@ -620,6 +631,8 @@ impl TabStripGlide {
             let scroll = scroll.clone();
             window.on_next_frame(move |window, cx| me.tick(scroll, view_id, window, cx));
         }
+        crate::smooth_scroll::note_view_scroll(view_id);
+        crate::smooth_scroll::WheelOutcome::MOVED
     }
 
     pub(crate) fn direct_horizontal(
@@ -628,10 +641,15 @@ impl TabStripGlide {
         scroll: &ScrollHandle,
         view_id: EntityId,
         cx: &mut App,
-    ) {
+    ) -> crate::smooth_scroll::WheelOutcome {
+        let was_active = self.inner.borrow().target.is_some();
         self.stop();
         if !delta.is_finite() || delta == 0.0 {
-            return;
+            return if was_active {
+                crate::smooth_scroll::WheelOutcome::USED_ONLY
+            } else {
+                crate::smooth_scroll::WheelOutcome::IGNORED
+            };
         }
         let cur = scroll.offset();
         let max_x = f32::from(scroll.max_offset().x).max(0.0);
@@ -639,7 +657,13 @@ impl TabStripGlide {
         let next_left = (cur_left + delta).clamp(0.0, max_x);
         if (next_left - cur_left).abs() > 1e-4 {
             scroll.set_offset(point(px(-next_left), cur.y));
+            crate::smooth_scroll::note_view_scroll(view_id);
             cx.notify(view_id);
+            crate::smooth_scroll::WheelOutcome::MOVED
+        } else if was_active {
+            crate::smooth_scroll::WheelOutcome::USED_ONLY
+        } else {
+            crate::smooth_scroll::WheelOutcome::IGNORED
         }
     }
 
@@ -1688,13 +1712,7 @@ impl Shell {
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-                if matches!(
-                    ed.read(cx).unfinished_index_title(),
-                    Some(
-                        crate::indexview::UnfinishedTitle::Renaming
-                            | crate::indexview::UnfinishedTitle::WillRename
-                    )
-                ) {
+                if self.tab_write_busy(&ed, cx) {
                     self.tab_ext.pending_batch_close.clear();
                     self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
                     return;

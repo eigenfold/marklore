@@ -604,6 +604,7 @@ impl Render for TreeListView {
         let view_id = cx.entity_id();
         let list_bounds_paint = self.list_bounds.clone();
         let bounds_shell = shell_weak.clone();
+        let scroll_shell = shell_weak.clone();
         let (bounds_dn, bounds_up, bounds_rt, bounds_mv) = (
             self.list_bounds.clone(),
             self.list_bounds.clone(),
@@ -801,9 +802,12 @@ impl Render for TreeListView {
             .child(crate::smooth_scroll::wheel_for_handle(
                 "library-tree-smooth",
                 wheel_handle,
-                Some(Rc::new(move |window, _| {
+                Some(Rc::new(move |window, cx| {
                     if !window.last_input_was_touch() {
                         pointer_scroll.set(Some(window.mouse_position()));
+                    }
+                    if let Some(shell) = scroll_shell.upgrade() {
+                        shell.update(cx, |s, cx| s.on_sidebar_tree_scrolled(cx));
                     }
                 })),
             ))

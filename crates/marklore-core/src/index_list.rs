@@ -1358,8 +1358,9 @@ impl FolderNames {
         self.resolve(name).one()
     }
 
-    /// [`entry_of`] in the index of this folder, never the entry of another of
-    /// its files.
+    /// The entry that stands for the file or folder `name` in the index of this
+    /// folder: the first spelled so, else the first in other letter case, never
+    /// the entry of another of its files.
     pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
         let meant = self.find(name);
         let first = |fits: &dyn Fn(&str) -> bool| {
@@ -1370,14 +1371,6 @@ impl FolderNames {
         let lower = name.to_lowercase();
         first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
     }
-}
-
-/// The entry that stands for the file or folder `name`: the first spelled so,
-/// else the first in other letter case.
-pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
-    let first = |fits: &dyn Fn(&str) -> bool| entries.iter().position(|e| e.name.as_deref().is_some_and(fits));
-    let lower = name.to_lowercase();
-    first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
 }
 
 fn heading_path(scan: &IndexScan, entry_idx: usize) -> Vec<(u8, &str)> {
@@ -1443,27 +1436,24 @@ pub fn same_entry_after_rename(
     let orig_heading = heading_path(before, i);
     let want_title = new_title.and_then(writable_title);
     let want_lower = new_name.to_lowercase();
-    let matches_renamed = |e: &IndexListEntry| {
-        e.parent == parent
-            && heading_path(now, e.index) == orig_heading
+    let matches_renamed_in = |scan: &IndexScan, e: &IndexListEntry, under: Option<usize>| {
+        e.parent == under
+            && heading_path(scan, e.index) == orig_heading
             && e.name.as_deref().is_some_and(|n| {
                 n == new_name || (old_name == new_name && n.to_lowercase() == want_lower)
             })
             && (want_title.as_deref().is_none_or(|t| e.title == t) || e.title == entry.title)
     };
-    let mut fitting = now.entries.iter().filter(|e| matches_renamed(e));
-    if let Some(first) = fitting.next()
-        && fitting.next().is_none()
+    if before
+        .entries
+        .iter()
+        .any(|e| e.index != i && matches_renamed_in(before, e, entry.parent))
     {
-        return Some(first.index);
+        return None;
     }
-    if before.lines.len() == now.lines.len()
-        && before.entries.len() == now.entries.len()
-        && now.entries.get(i).is_some_and(|e| e.line == entry.line && matches_renamed(e))
-    {
-        return Some(i);
-    }
-    None
+    let mut fitting = now.entries.iter().filter(|e| matches_renamed_in(now, e, parent));
+    let found = fitting.next()?.index;
+    fitting.next().is_none().then_some(found)
 }
 
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {
@@ -2820,6 +2810,20 @@ mod tests {
         let gone = scan_index("- [Other](Other.md)\n");
         assert_eq!(
             same_entry_after_rename(&before, 0, &gone, "Alpha.md", "Beta.md", Some("Beta")),
+            None
+        );
+        // Duplicate matching entries refuse to guess by line number.
+        let dup_before = scan_index("- [Alpha](Alpha.md)\n- [Alpha](Alpha.md)\n");
+        let dup_now = scan_index("- [Beta](Beta.md)\n- [Beta](Beta.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&dup_before, 0, &dup_now, "Alpha.md", "Beta.md", Some("Beta")),
+            None
+        );
+        // Pre-existing target entry in `before` makes matching `now` ambiguous.
+        let pre_before = scan_index("- [New](New.md)\n- [Old](New.md)\n");
+        let pre_now = scan_index("- [New](New.md)\n- [Custom](New.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&pre_before, 1, &pre_now, "New.md", "New.md", Some("New")),
             None
         );
     }
