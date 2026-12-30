@@ -1324,6 +1324,214 @@ fn heading_anchors() {
     }
 }
 
+#[test]
+fn note_title() {
+    use marklore_core::outline;
+    for row in rows(include_str!("fixtures/rules/note-title.tsv")) {
+        let [what, md, title, begins, export_title] = row[..] else { panic!("{row:?}") };
+        let (md, title) = (written(md), title.parse::<usize>().ok());
+        let doc = Document::open(&md);
+        assert_eq!(outline::title_block_index(&doc), title, "{what}");
+        assert_eq!(outline::doc_leading_h1(&doc).is_some(), begins == "yes", "{what}");
+        let in_outline = outline::extract_outline(&doc).iter().any(|i| i.path.steps.is_empty() && Some(i.path.block) == title);
+        assert!(!in_outline, "{what}: the title stands in the outline");
+
+        let exported = |md: &str| {
+            export::export_html_document(
+                md,
+                &export::ExportOptions { name: "file.md".into(), ..Default::default() },
+                &mut export::PlainFormulaRenderer,
+                &export::NoopHighlighter,
+            )
+            .unwrap()
+            .html
+        };
+        let titles = |html: &str| html.matches(" class=\"note-title\"").count();
+        assert_eq!(titles(&exported(&md)), title.is_some() as usize, "{what}: single export");
+        // The title of the front matter shows only above a text that does not begin with one.
+        if !md.starts_with("---") {
+            let html = exported(&format!("---\ntitle: Front\n---\n\n{md}\n"));
+            assert_eq!(html.contains("class=\"fm-title\""), begins == "no", "{what}: title of the front matter in {html}");
+        }
+
+        // In one page with others a note has one title, its own or one made for it.
+        let note = export_multi::PlannedNote {
+            path: Some(PathBuf::from("file.md")),
+            title: "file".into(),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(md.clone()),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        };
+        let plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(note)],
+            ..Default::default()
+        };
+        let html = export_multi::export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &export_multi::MultiExportOptions {
+                title: "Book".into(),
+                page_breaks: false,
+                paged: false,
+                library_roots: Vec::new(),
+                image_grants: Default::default(),
+                export: Default::default(),
+            },
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap()
+        .html;
+        assert_eq!(titles(&html), 1, "{what}: one page: {html}");
+        let made = html.contains(&format!("id=\"n1:title\" class=\"note-title\">{export_title}<"));
+        assert_eq!(made, title.is_none(), "{what}: {export_title} in {html}");
+    }
+}
+
+#[test]
+fn html_anchors() {
+    use marklore_core::{ctxanchor, htmltarget, preview_scan};
+    let filler = "filler text ".repeat(preview_scan::PARTIAL_THRESHOLD_BYTES / 12 + 1);
+    let planned = |name: String, path: PathBuf, text: String| {
+        export_multi::PlanItem::Note(export_multi::PlannedNote {
+            path: Some(path),
+            title: name,
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(text),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        })
+    };
+    let dir = fresh("rule-html-anchors");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    let (mut notes, mut links) = (Vec::new(), Vec::new());
+    // The note, the name a link uses, the `id` of the exported element.
+    let mut targets: Vec<(usize, String, String)> = Vec::new();
+    let mut none: Vec<(usize, String)> = Vec::new();
+    for (ix, row) in rows(include_str!("fixtures/rules/html-anchors.tsv")).enumerate() {
+        let [what, md, line, wanted, no, preview] = row[..] else { panic!("{row:?}") };
+        let (md, line) = (written(md), line.parse::<usize>().unwrap());
+        let wanted: Vec<(&str, &str)> = wanted
+            .split(' ')
+            .filter(|w| *w != "-")
+            .map(|w| w.split_once('>').unwrap_or((w, w)))
+            .collect();
+        let doc = Document::open(&md);
+        let taken = ctxanchor::collect_taken_anchor_ids(&doc);
+        let badges: Vec<String> = (0..doc.blocks.len()).flat_map(|b| backlinks::block_anchor_ids(&doc, b)).collect();
+        let big = format!("{md}\n\n{filler}\n");
+        for (name, id) in &wanted {
+            assert!(taken.contains(*name), "{what}: {name} is free");
+            assert!(badges.iter().any(|b| b == name), "{what}: no badge for {name} in {badges:?}");
+            assert!(preview == "full" || htmltarget::html_has_target(&md, name), "{what}: {name} not read");
+            match preview_scan::slice_for_preview(&big, Some(name)) {
+                preview_scan::ScanResult::Slice(s) => {
+                    assert_eq!((preview, s.target_line), ("yes", Some(line)), "{what}: preview of {name}");
+                }
+                other => assert_eq!((preview, &other), ("full", &preview_scan::ScanResult::FallbackFull), "{what}: {name}"),
+            }
+            targets.push((ix, name.to_string(), id.to_string()));
+            links.push(format!("[l{}](r{ix}.md#{name})", targets.len() - 1));
+        }
+        if no != "-" {
+            assert!(!taken.contains(no), "{what}: {no} is taken");
+            assert!(!badges.iter().any(|b| b == no), "{what}: badge for {no}");
+            assert_eq!(
+                preview_scan::slice_for_preview(&big, Some(no)),
+                preview_scan::ScanResult::FallbackFull,
+                "{what}: preview of {no}"
+            );
+            none.push((ix, no.to_string()));
+        }
+        // A note's own links, in its own page.
+        let own: String = wanted.iter().map(|(name, _)| format!(" [own](#{name})")).collect();
+        let html = export::export_html_document(
+            &format!("{md}\n\nlinks{own}\n"),
+            &export::ExportOptions { name: "main.md".into(), ..Default::default() },
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+        )
+        .unwrap()
+        .html;
+        for (name, id) in &wanted {
+            assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{what}: id {id} in {html}");
+            assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">own</a>")), "{what}: link to {name} in {html}");
+        }
+        let path = src_dir.join(format!("r{ix}.md"));
+        fs::write(&path, &md).unwrap();
+        notes.push(planned(format!("r{ix}"), path, md));
+    }
+    let links = links.join(" ");
+    fs::write(src_dir.join("links.md"), &links).unwrap();
+    notes.push(planned("links".into(), src_dir.join("links.md"), links));
+    let plan = export_multi::MultiExportPlan { note_count: notes.len(), items: notes, ..Default::default() };
+    let opts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+
+    // All notes in one page: each `id` has its note's number before it.
+    let html = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &opts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    for (n, (ix, name, id)) in targets.iter().enumerate() {
+        let id = format!("n{}-{id}", ix + 1);
+        assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "one page: id {id} in {html}");
+        assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">l{n}</a>")), "one page: r{ix}#{name} in {html}");
+    }
+    for (ix, no) in &none {
+        assert!(!html.contains(&format!(" id=\"n{}-{no}\"", ix + 1)), "one page: r{ix}#{no} in {html}");
+    }
+
+    // A page for each note.
+    export_multi::export_multi_html_folder_with_assets(
+        &plan,
+        &HashMap::new(),
+        &out_dir,
+        &opts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    let links_html = fs::read_to_string(out_dir.join("links.html")).unwrap();
+    for (n, (ix, name, id)) in targets.iter().enumerate() {
+        let page = fs::read_to_string(out_dir.join(format!("r{ix}.html"))).unwrap();
+        assert_eq!(page.matches(&format!(" id=\"{id}\"")).count(), 1, "folder: id {id} in {page}");
+        assert!(
+            links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">l{n}</a>")),
+            "folder: r{ix}#{name} in {links_html}"
+        );
+    }
+}
+
 fn assert_unique_footnote_targets(html: &str, label: &str) {
     let mut backrefs = 0usize;
     let mut rest = html;
@@ -1984,6 +2192,52 @@ fn raw_blocks() {
                 assert_eq!(d_open.flat_with(&p, read).map(|f| f.text), Some(source.clone()), "{case} ({what}): open flat");
                 assert_eq!(d_open.flat(&p).map(|f| f.text), Some(source), "{case} ({what}): open flat uncached");
             }
+        }
+    }
+}
+
+/// A bar inside a formula parts no cells of a table, and stays a bar wherever
+/// it is no table: the note read into blocks, its places in the text, and the
+/// exported page.
+#[test]
+fn table_math_pipes() {
+    let table = include_str!("fixtures/rules/table-math-pipes.tsv");
+    let opts = export::ExportOptions { name: "main.md".into(), ..Default::default() };
+    for row in rows(table) {
+        let [kinds, code, md, what] = row[..] else { panic!("{row:?}") };
+        let md = written(md);
+        let doc = Document::open(&md);
+        let got: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|e| match &e.block {
+                Block::Raw { kind: RawKind::Table, .. } => "table",
+                Block::Raw { kind: RawKind::Code, .. } => "code",
+                Block::Paragraph(_) => "text",
+                Block::List { .. } => "list",
+                Block::Quote(_) => "quote",
+                other => panic!("{what}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(got.join(" "), kinds, "{what}");
+        assert_eq!(doc.save(), md, "{what}");
+        for e in &doc.blocks {
+            if let Block::Raw { kind: RawKind::Table, source, .. } = &e.block {
+                let rawview::RawView::Table(view) = rawview::parse(RawKind::Table, source) else {
+                    panic!("{what}: {source}")
+                };
+                assert_eq!(view.header.len(), 2, "{what}");
+            }
+        }
+
+        let html = export::export_html_document(&md, &opts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter)
+            .unwrap()
+            .html;
+        let body = &html[html.find("<article").unwrap()..];
+        assert_eq!(body.contains("<table"), kinds.contains("table"), "{what}: {body}");
+        assert_eq!(body.matches("<th").count(), if kinds.contains("table") { 3 } else { 0 }, "{what}: {body}");
+        if code != "-" {
+            assert!(body.contains(&format!("<pre><code>{}</code></pre>", written(code))), "{what}: {body}");
         }
     }
 }

@@ -125,38 +125,56 @@ pub fn walk_block<B>(
     block_ix: usize,
     mut f: impl FnMut(&TextPath, &Block, bool) -> Option<B>,
 ) -> Option<B> {
-    fn walk<B>(
-        block: &Block,
-        path: &mut TextPath,
+    /// A container being walked, and the child that comes next. They are kept
+    /// in a list, not on the call stack: a note may nest lists hundreds deep.
+    struct Open<'a> {
+        block: &'a Block,
         in_fold: bool,
-        f: &mut impl FnMut(&TextPath, &Block, bool) -> Option<B>,
-    ) -> Option<B> {
-        if let Some(found) = f(path, block, in_fold) {
-            return Some(found);
-        }
-        let mut child = |step: Step, block: &Block, in_fold: bool, path: &mut TextPath| {
-            path.steps.push(step);
-            let found = walk(block, path, in_fold, f);
-            path.steps.pop();
-            found
-        };
-        match block {
-            Block::Quote(children) => {
-                children.iter().enumerate().find_map(|(i, c)| child(Step::Quote(i), c, in_fold, path))
+        at: (usize, usize),
+    }
+    impl<'a> Open<'a> {
+        fn next_child(&mut self) -> Option<(Step, &'a Block, bool)> {
+            loop {
+                let (i, c) = self.at;
+                let (step, child, in_fold) = match self.block {
+                    Block::Quote(children) => {
+                        self.at.0 += 1;
+                        return Some((Step::Quote(i), children.get(i)?, self.in_fold));
+                    }
+                    Block::Details { children, .. } => {
+                        self.at.0 += 1;
+                        return Some((Step::Details(i), children.get(i)?, true));
+                    }
+                    Block::List { items, .. } => (Step::List(i, c), items.get(i)?.blocks.get(c), self.in_fold),
+                    Block::Columns(cols) => (Step::Column(i, c), cols.get(i)?.blocks.get(c), self.in_fold),
+                    _ => return None,
+                };
+                if let Some(child) = child {
+                    self.at.1 += 1;
+                    return Some((step, child, in_fold));
+                }
+                self.at = (i + 1, 0);
             }
-            Block::Details { children, .. } => {
-                children.iter().enumerate().find_map(|(i, c)| child(Step::Details(i), c, true, path))
-            }
-            Block::List { items, .. } => items.iter().enumerate().find_map(|(i, item)| {
-                item.blocks.iter().enumerate().find_map(|(c, b)| child(Step::List(i, c), b, in_fold, path))
-            }),
-            Block::Columns(cols) => cols.iter().enumerate().find_map(|(i, col)| {
-                col.blocks.iter().enumerate().find_map(|(c, b)| child(Step::Column(i, c), b, in_fold, path))
-            }),
-            _ => None,
         }
     }
-    walk(block, &mut TextPath::top(block_ix), false, &mut f)
+    let mut path = TextPath::top(block_ix);
+    if let Some(found) = f(&path, block, false) {
+        return Some(found);
+    }
+    let mut open = vec![Open { block, in_fold: false, at: (0, 0) }];
+    while let Some(last) = open.last_mut() {
+        if let Some((step, child, in_fold)) = last.next_child() {
+            path.steps.push(step);
+            if let Some(found) = f(&path, child, in_fold) {
+                return Some(found);
+            }
+            open.push(Open { block: child, in_fold, at: (0, 0) });
+        } else {
+            open.pop();
+            path.steps.pop();
+        }
+    }
+    None
 }
 
 /// Visits every block of `doc` in document order, each container before what
@@ -264,7 +282,8 @@ fn heading_display_text(inlines: &[Inline]) -> String {
     crate::index_list::collapse_whitespace(&out)
 }
 
-fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
+/// [`heading_text`] with each picture read as its description.
+pub(crate) fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
     fn push(inlines: &[Inline], out: &mut String) {
         for i in inlines {
             match i {
@@ -975,6 +994,39 @@ mod tests {
     use crate::model::Block;
     use crate::outline::extract_outline;
     use crate::preview_scan::{PARTIAL_THRESHOLD_BYTES, ScanResult, slice_for_preview};
+
+    #[test]
+    fn a_walk_takes_no_more_stack_the_deeper_the_blocks() {
+        let walk = || {
+            let deep = 5000;
+            let mut block = Block::Paragraph(Vec::new());
+            for level in 0..deep {
+                let after = Block::Paragraph(Vec::new());
+                block = match level % 3 {
+                    0 => Block::Quote(vec![block, after]),
+                    1 => Block::Columns(vec![crate::model::ColumnBlock { width: None, blocks: vec![block, after] }]),
+                    _ => Block::List {
+                        start: None,
+                        marker: '-',
+                        tight: true,
+                        items: vec![crate::model::ListItem::new(None, Vec::new()), crate::model::ListItem::new(None, vec![block, after])],
+                    },
+                };
+            }
+            let (mut seen, mut deepest, mut last) = (0, 0, 0);
+            walk_block(&block, 0, |path, _, _| {
+                seen += 1;
+                deepest = deepest.max(path.steps.len());
+                last = path.steps.len();
+                None::<()>
+            });
+            // Dropping it would go down the call stack.
+            std::mem::forget(block);
+            (seen, deepest, last)
+        };
+        let small = std::thread::Builder::new().stack_size(256 * 1024).spawn(walk).unwrap();
+        assert_eq!(small.join().unwrap(), (2 * 5000 + 1, 5000, 1));
+    }
 
     fn note() -> String {
         SLUG_CASES.iter().map(|(h, _)| format!("## {h}\n\n")).collect()

@@ -17,6 +17,7 @@ use gpui::{
 };
 use marklore_core::edit::{ATOM, Caret, Flat, LinkMeta, TextPath};
 use marklore_core::htmlmark::HtmlMark;
+use marklore_core::htmltarget::is_bare_target;
 use marklore_core::model::plain;
 use marklore_core::rawview::{InlineAtom, inline_atom};
 use marklore_core::{Inline, Marks};
@@ -233,11 +234,6 @@ fn shape(window: &mut Window, text: String, size: Pixels, runs: &[TextRun]) -> S
     } else {
         window.text_system().shape_line(text.into(), size, runs, None)
     }
-}
-
-fn is_anchor(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("<a ") && (l.contains(" id=") || l.contains(" name=")) && !l.contains("href")
 }
 
 pub(crate) fn stroke_thickness(style: &TextStyle) -> Pixels {
@@ -475,13 +471,13 @@ fn atom_draw(
         // A link target (`<a id=…></a>`): in Edit a small mark, so it is seen
         // before it is deleted (`rich.css` `.raw-inline[data-kind="anchor"]`:
         // 0.75 em, muted at 60 %, 1 px each side); in Read nothing, as the page.
-        Inline::Raw { source } if is_anchor(source) && !read => {
+        Inline::Raw { source } if is_bare_target(source) && !read => {
             let clear = gpui::transparent_black();
             let pad = PillBox { pad_x: px(1.0), pad_y: px(0.0), bg: clear, border: clear, code: false, inset: true };
             let r = run(style, 0, style.font.clone(), style.muted.opacity(0.6));
             text_piece(window, "#".into(), r, style.size * 0.75, px(0.0), Some(pad))
         }
-        Inline::Raw { source } if is_anchor(source) || source.eq_ignore_ascii_case("</a>") => (Draw::Break, px(0.0), px(0.0), px(0.0), px(0.0), None),
+        Inline::Raw { source } if is_bare_target(source) || source.eq_ignore_ascii_case("</a>") => (Draw::Break, px(0.0), px(0.0), px(0.0), px(0.0), None),
         Inline::Raw { source } if read && inline_atom(source) != InlineAtom::Source => match inline_atom(source) {
             InlineAtom::Autolink { text, dest } => {
                 let mut r = run(style, 0, style.font.clone(), if dest.is_some() { style.link } else { style.color });

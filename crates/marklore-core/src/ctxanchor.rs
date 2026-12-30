@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::backlinks::{join_split, split_str_path};
 use crate::doc::{Document, Entry};
 use crate::edit::{Flat, Step, TextPath};
+use crate::htmltarget::{HtmlTarget, for_each_block_target, lone_link_target};
 use crate::i18n::t;
 use crate::linktarget::{LinkTarget, Place};
 use crate::localtime::LocalTime;
@@ -206,23 +207,7 @@ pub struct AnchorTarget {
 }
 
 fn extract_anchor_attr(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if !trimmed.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("<a"))
-        || !trimmed[2..].chars().next().is_some_and(char::is_whitespace)
-    {
-        return None;
-    }
-    // Check that the tag body (if closed) has no visible text content.
-    let attrs_src = if let Some(gt) = crate::rawview::find_tag_end(trimmed, 2) {
-        let after = trimmed[gt + 1..].trim();
-        if !after.is_empty() && !after.eq_ignore_ascii_case("</a>") {
-            return None;
-        }
-        &trimmed[2..gt]
-    } else {
-        &trimmed[2..]
-    };
-    crate::rawview::anchor_attr_value(attrs_src).map(str::to_string)
+    lone_link_target(raw).map(HtmlTarget::into_id)
 }
 
 fn find_inline_anchor(inlines: &[Inline]) -> Option<String> {
@@ -254,33 +239,16 @@ fn find_inline_anchor(inlines: &[Inline]) -> Option<String> {
     None
 }
 
+/// The id of the first anchor of a block that holds nothing else.
 pub(crate) fn anchor_only_block_id(block: &Block) -> Option<String> {
-    match block {
-        Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => extract_anchor_attr(source),
-        Block::Paragraph(inlines) => {
-            let mut found = None;
-            for item in inlines {
-                match item {
-                    Inline::Raw { source } => {
-                        if found.is_none() {
-                            if let Some(id) = extract_anchor_attr(source) {
-                                found = Some(id);
-                                continue;
-                            }
-                        }
-                        if source.trim().eq_ignore_ascii_case("</a>") {
-                            continue;
-                        }
-                        return None;
-                    }
-                    Inline::Text { text, .. } if text.trim().is_empty() => {}
-                    _ => return None,
-                }
-            }
-            found
-        }
-        _ => None,
+    if !crate::outline::is_anchor_only(block) {
+        return None;
     }
+    let mut first = None;
+    for_each_block_target(block, &mut |target| {
+        first.get_or_insert(target);
+    });
+    first.map(HtmlTarget::into_id)
 }
 
 pub(crate) fn block_explicit_anchor(block: &Block) -> Option<String> {
@@ -662,23 +630,7 @@ pub fn anchor_spot_at_block(doc: &Document, path: &TextPath) -> Option<AnchorSpo
     None
 }
 
-fn collect_inline_anchor_ids(inlines: &[Inline], taken: &mut HashSet<String>) {
-    for item in inlines {
-        match item {
-            Inline::Raw { source } => {
-                if let Some(id) = extract_anchor_attr(source) {
-                    taken.insert(id);
-                }
-            }
-            Inline::Link { children, .. } | Inline::Html { children, .. } => {
-                collect_inline_anchor_ids(children, taken);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Collects all heading slugs and explicit `<a id|name=...>` anchors in `doc`
+/// Collects all heading slugs and the names of all HTML jump targets in `doc`
 /// (`src/link-here.js::collectRichIds`).
 pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
     let mut taken = HashSet::new();
@@ -686,28 +638,14 @@ pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
         taken.insert(h.id.clone());
     }
     walk_blocks(doc, |_, block, _| {
-        match block {
-            Block::Heading { content, .. } => collect_inline_anchor_ids(content, &mut taken),
-            Block::Paragraph(inlines) => collect_inline_anchor_ids(inlines, &mut taken),
-            Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => {
-                if let Some(id) = extract_anchor_attr(source) {
-                    taken.insert(id);
-                }
-            }
-            _ => {}
-        }
+        for_each_block_target(block, &mut |target| taken.extend(target.names().map(str::to_string)));
         None::<()>
     });
     taken
 }
 
-/// Returns `true` if `id` already exists in the note (`taken` or `id="..."` in `note_text`).
-pub fn is_anchor_id_taken(id: &str, taken: &HashSet<String>, note_text: &str) -> bool {
-    !id.is_empty() && (taken.contains(id) || note_text.contains(&format!("id=\"{id}\"")))
-}
-
 /// Suggests a unique anchor id from `label` (`src/link-here.js::suggestId`).
-pub fn suggest_anchor_id(label: &str, taken: &HashSet<String>, note_text: &str) -> String {
+pub fn suggest_anchor_id(label: &str, taken: &HashSet<String>) -> String {
     let replaced: String = label
         .chars()
         .map(|c| {
@@ -751,7 +689,7 @@ pub fn suggest_anchor_id(label: &str, taken: &HashSet<String>, note_text: &str) 
     let base = if base.is_empty() { "section".to_string() } else { base };
     let mut id = base.clone();
     let mut n = 2usize;
-    while is_anchor_id_taken(&id, taken, note_text) {
+    while taken.contains(&id) {
         id = format!("{base}-{n}");
         n += 1;
     }
@@ -759,16 +697,12 @@ pub fn suggest_anchor_id(label: &str, taken: &HashSet<String>, note_text: &str) 
 }
 
 /// Validates and trims an anchor id entered by the user (`src/link-here.js::ask`).
-pub fn validate_anchor_id(
-    raw: &str,
-    taken: &HashSet<String>,
-    note_text: &str,
-) -> Result<String, &'static str> {
+pub fn validate_anchor_id(raw: &str, taken: &HashSet<String>) -> Result<String, &'static str> {
     let value = raw.trim();
     let valid_chars = !value.is_empty()
         && value.chars().count() <= ANCHOR_ID_MAX_CHARS
         && value.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-');
-    if valid_chars && is_anchor_id_taken(value, taken, note_text) {
+    if valid_chars && taken.contains(value) {
         return Err(t("这个名称已被本笔记使用"));
     }
     if !valid_chars {
@@ -1556,18 +1490,18 @@ mod tests {
         assert!(taken.contains("intro"));
         assert!(taken.contains("定义-1-连续"));
 
-        assert_eq!(suggest_anchor_id("定义 1（连续）", &taken, src), "定义-1-连续-2");
-        assert_eq!(suggest_anchor_id("!!!", &taken, src), "section");
+        assert_eq!(suggest_anchor_id("定义 1（连续）", &taken), "定义-1-连续-2");
+        assert_eq!(suggest_anchor_id("!!!", &taken), "section");
         let long_label = "a".repeat(80);
-        assert_eq!(suggest_anchor_id(&long_label, &taken, src).len(), 48);
+        assert_eq!(suggest_anchor_id(&long_label, &taken).len(), 48);
 
-        assert_eq!(validate_anchor_id("  valid_id-1  ", &taken, src), Ok("valid_id-1".into()));
-        assert_eq!(validate_anchor_id("中文_锚点-2", &taken, src), Ok("中文_锚点-2".into()));
-        assert_eq!(validate_anchor_id("intro", &taken, src), Err("这个名称已被本笔记使用"));
-        assert_eq!(validate_anchor_id("bad space", &taken, src), Err("名称只能包含文字、数字、- 和 _"));
-        assert_eq!(validate_anchor_id("", &taken, src), Err("名称只能包含文字、数字、- 和 _"));
+        assert_eq!(validate_anchor_id("  valid_id-1  ", &taken), Ok("valid_id-1".into()));
+        assert_eq!(validate_anchor_id("中文_锚点-2", &taken), Ok("中文_锚点-2".into()));
+        assert_eq!(validate_anchor_id("intro", &taken), Err("这个名称已被本笔记使用"));
+        assert_eq!(validate_anchor_id("bad space", &taken), Err("名称只能包含文字、数字、- 和 _"));
+        assert_eq!(validate_anchor_id("", &taken), Err("名称只能包含文字、数字、- 和 _"));
         assert_eq!(
-            validate_anchor_id(&"x".repeat(61), &taken, src),
+            validate_anchor_id(&"x".repeat(61), &taken),
             Err("名称只能包含文字、数字、- 和 _")
         );
     }

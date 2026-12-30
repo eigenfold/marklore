@@ -12,6 +12,7 @@ use gpui::{
     Subscription, Task, Window, px,
 };
 use marklore_core::edit::{Step, TextPath};
+use marklore_core::htmltarget::for_each_block_target;
 use marklore_core::i18n::{t, tf};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
@@ -419,18 +420,6 @@ pub(crate) fn resolve_target(base_file: &Path, link: LinkTarget) -> ResolvedLink
     }
 }
 
-fn collect_inline_anchor_ids(inlines: &[Inline], out: &mut Vec<String>) {
-    for i in inlines {
-        match i {
-            Inline::Raw { source } => marklore_core::rawview::html_explicit_anchor_ids(source, out),
-            Inline::Link { children, .. } | Inline::Html { children, .. } => {
-                collect_inline_anchor_ids(children, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn block_id_suffix(inlines: &[Inline]) -> Option<String> {
     let text = plain(inlines);
     let trimmed = text.trim_end();
@@ -449,7 +438,7 @@ thread_local! {
 }
 
 /// Cached per-document anchor table combining [`HeadingTable`] with explicit
-/// `<a id|name>` anchors and `^block-id` suffixes collected in one walk.
+/// HTML jump targets and `^block-id` suffixes collected in one walk.
 pub(crate) struct DocAnchorTable {
     headings: HeadingTable,
     heading_orders: Vec<usize>,
@@ -464,10 +453,14 @@ impl DocAnchorTable {
         let mut explicit = HashMap::new();
         let mut block_ids = HashMap::new();
         let mut order = 0usize;
-        let mut ids = Vec::new();
         walk_blocks(doc, |path, block, _| {
             let cur = order;
             order += 1;
+            for_each_block_target(block, &mut |target| {
+                for name in target.names() {
+                    explicit.entry(name.to_string()).or_insert_with(|| (cur, path.clone()));
+                }
+            });
             match block {
                 Block::Heading { content, .. } => {
                     heading_orders.push(cur);
@@ -476,20 +469,8 @@ impl DocAnchorTable {
                     }
                 }
                 Block::Paragraph(inlines) => {
-                    ids.clear();
-                    collect_inline_anchor_ids(inlines, &mut ids);
-                    for id in ids.drain(..) {
-                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
-                    }
                     if let Some(id) = block_id_suffix(inlines) {
                         block_ids.entry(id).or_insert_with(|| path.clone());
-                    }
-                }
-                Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. } => {
-                    ids.clear();
-                    marklore_core::rawview::html_explicit_anchor_ids(source, &mut ids);
-                    for id in ids.drain(..) {
-                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
                     }
                 }
                 _ => {}
@@ -2049,6 +2030,21 @@ mod tests {
             assert_eq!(matches!(opened, ResolvedLink::Note { .. }), row[1] == "yes", "{}: {opened:?}", row[0]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `marklore-core`'s table of HTML jump targets, as a click finds them.
+    #[test]
+    fn html_anchors() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/html-anchors.tsv");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let doc = Document::open(&row[1].replace("␊", "\n"));
+            for target in row[3].split(' ').filter(|t| *t != "-") {
+                let name = target.split('>').next().unwrap();
+                assert!(find_anchor_path_exact(&doc, name).is_some(), "{}: {name}", row[0]);
+            }
+            assert_eq!(find_anchor_path_exact(&doc, row[4]), None, "{}", row[0]);
+        }
     }
 
     /// `marklore-core`'s table of note bytes, as the title of a linked note is read.

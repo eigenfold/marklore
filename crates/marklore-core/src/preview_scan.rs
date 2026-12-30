@@ -5,6 +5,7 @@
 //! the target without running full-document `pulldown_cmark` parsing on the first frame.
 
 use crate::backlinks::parse_line_col_anchor;
+use crate::htmltarget::html_has_target;
 use crate::slug::HeadingLineAnchor;
 
 /// Files smaller than 32 KiB parse quickly in full without slicing.
@@ -194,12 +195,6 @@ pub(crate) fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-/// Checks for explicit `<a id="...">` or `name='...'` attribute matching `anchor`
-/// using the shared HTML tag/attribute reader in `rawview.rs`.
-fn line_has_explicit_anchor(line: &str, anchor: &str) -> bool {
-    crate::rawview::html_has_explicit_anchor(line, anchor)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContainerMarker {
     Quote,
@@ -338,12 +333,12 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
             continue;
         }
 
-        // Check explicit `<a id=...>` or `<a name=...>`.
+        // An HTML jump target.
         if row.contains('<')
-            && (line_has_explicit_anchor(row, anchor)
-                || block_id_target.is_some_and(|id| line_has_explicit_anchor(row, id)))
+            && (html_has_target(row, anchor) || block_id_target.is_some_and(|id| html_has_target(row, id)))
         {
-            return Some(AnchorHit::Line(line_ix));
+            // A tag in inline code is none: leave such a line to the full parse.
+            return (!row.contains('`')).then_some(AnchorHit::Line(line_ix));
         }
 
         // Headings inside columns, quotes or list items take their place in the
