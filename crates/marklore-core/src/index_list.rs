@@ -1423,7 +1423,7 @@ impl FolderNames {
     /// Whether `candidate` uniquely refers to `target` among `target` and
     /// `others`.
     pub fn matches_unique<'a>(
-        target: &str,
+        target: &'a str,
         others: impl IntoIterator<Item = &'a str>,
         candidate: &str,
     ) -> bool {

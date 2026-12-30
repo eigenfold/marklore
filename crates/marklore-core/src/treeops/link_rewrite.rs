@@ -152,7 +152,7 @@ impl Listings {
             }
             return FolderMatch::Unreadable;
         }
-        let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice);
+        let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice);
         let names: Vec<String> = alike.iter().map(|listed| listed.to_string_lossy().into_owned()).collect();
         FolderNames::new(names.iter().map(String::as_str))
             .resolve(&name.to_string_lossy())
@@ -314,7 +314,7 @@ impl CaseTwins {
                     }
                     continue;
                 }
-                let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice);
+                let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice);
                 for other in alike.iter().filter(|other| *other != name) {
                     twins.push((path_key(&parent.to_string_lossy()), other.to_string_lossy().into_owned()));
                 }

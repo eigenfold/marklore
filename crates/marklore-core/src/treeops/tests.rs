@@ -182,7 +182,7 @@ mod suite {
     fn folder_index_ops_match_electron() {
         let idx = "# Folder\n\n- [Alpha](Alpha.md)\n  - [Child](Child.md)\n- [Beta](Beta.md)\n";
         let names = crate::index_list::FolderNames::new(["Alpha.md", "Child.md", "Beta.md", "Sub2.md"]);
-        let sub = subtree_in(&index_list::scan_index(idx), &names, "Alpha.md");
+        let sub = subtree_in(&scan_index(idx), &names, "Alpha.md");
         assert_eq!(sub.len(), 2);
         assert_eq!(sub[0].name, "Alpha.md");
         assert_eq!(sub[0].parent, None);
