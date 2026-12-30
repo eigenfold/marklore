@@ -2579,7 +2579,7 @@ impl Element for TextBlock {
             }
             self.editor.update(cx, |e, _| {
                 e.zoom_pin = None;
-                e.reveal = 0;
+                e.cancel_reveal_if_caret();
             });
         }
         layout.paint_backgrounds(bounds.origin, layout.width, TextAlign::Left, window, cx);

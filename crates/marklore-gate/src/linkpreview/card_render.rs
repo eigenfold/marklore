@@ -383,6 +383,7 @@ impl NotePeek {
                             images: img_ctx.as_ref(),
                             footnotes: Some(&footnotes),
                             in_footnote: footnote_preview_num,
+                            footnote_drawn: None,
                             details_folds: Some(&details_folds),
                             code_open: Some(&code_open),
                             code_unwrapped: Some(&code_unwrapped),

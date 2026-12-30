@@ -182,27 +182,81 @@ pub(crate) fn indented_def(source: &str) -> Option<String> {
     (out != source).then_some(out)
 }
 
+/// One line of a definition: `len` bytes of text at `from` in what stands
+/// behind the label, and at `at` in the Markdown read from it.
+struct DefLine {
+    from: usize,
+    at: usize,
+    len: usize,
+}
+
 /// The Markdown inside a definition, `rest` being all of it behind its label,
 /// line for line: each line ends as the line of `rest` does.
+fn def_inner_lines(rest: &str) -> (String, Vec<DefLine>) {
+    let mut inner = String::with_capacity(rest.len());
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for (i, whole) in rest.split('\n').enumerate() {
+        let line = whole.trim_end_matches('\r');
+        let text = if i == 0 {
+            line.trim_start_matches([' ', '\t'])
+        } else if line.trim().is_empty() {
+            // Blank lines stay inside a definition of several paragraphs.
+            ""
+        } else {
+            strip_def_continuation(line)
+        };
+        if i > 0 {
+            inner.push('\n');
+        }
+        lines.push(DefLine { from: from + line.len() - text.len(), at: inner.len(), len: text.len() });
+        inner.push_str(text);
+        from += whole.len() + 1;
+    }
+    (inner, lines)
+}
+
 pub(crate) fn def_inner(rest: &str) -> String {
-    let mut lines = rest.split('\n').map(|line| line.trim_end_matches('\r'));
-    let mut inner = lines.next().unwrap_or("").trim_start_matches([' ', '\t']).to_owned();
-    for line in lines {
-        inner.push('\n');
-        // Blank lines stay inside a definition of several paragraphs.
-        if !line.trim().is_empty() {
-            inner.push_str(strip_def_continuation(line));
+    def_inner_lines(rest).0
+}
+
+/// The body of a definition: its Markdown without the empty ends.
+fn def_body(inner: &str) -> &str {
+    inner
+        .trim_end_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['\r', '\n'])
+}
+
+/// The body of the footnote definition `source`, and where the text of the
+/// byte `range` of `source` stands in it; `None` when no text of the body is
+/// in the range.
+pub fn def_source_to_body_range(
+    source: &str,
+    range: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    let (_, rest) = split_def_header(source)?;
+    let label_len = source.len() - rest.len();
+    let (inner, lines) = def_inner_lines(rest);
+    let body = def_body(&inner);
+    let lead = inner.len() - inner.trim_start_matches(['\r', '\n']).len();
+    let mut found: Option<std::ops::Range<usize>> = None;
+    for line in &lines {
+        let start = range.start.max(label_len + line.from) - label_len;
+        let end = range.end.min(label_len + line.from + line.len).saturating_sub(label_len);
+        if start < end {
+            let end = line.at + end - line.from;
+            found = Some(found.map_or(line.at + start - line.from, |f| f.start)..end);
         }
     }
-    inner
+    let found = found?;
+    let (start, end) = (found.start - lead, (found.end - lead).min(body.len()));
+    (start < end).then(|| (body.to_owned(), start..end))
 }
 
 fn parse_footnote_def_with_body(source: &str) -> Option<(String, Vec<Block>, String)> {
     let (label, rest) = split_def_header(source)?;
     let inner = def_inner(rest);
-    let trimmed = inner
-        .trim_end_matches([' ', '\t', '\r', '\n'])
-        .trim_start_matches(['\r', '\n']);
+    let trimmed = def_body(&inner);
     let blocks = if trimmed.trim().is_empty() {
         Vec::new()
     } else {
@@ -1677,6 +1731,28 @@ mod tests {
         assert_eq!(d_idx.entries.len(), MAX_INLINE_FOOTNOTE_DEPTH);
         assert!(d_idx.is_inline(16));
         assert_eq!(d_idx.ref_at(&RefPlace::InFootnote { owner: 16, path: TextPath::top(0) }, &format!("{}x & y{}", "^[x ".repeat(19_984), "]".repeat(19_984)), 0), None);
+    }
+
+    #[test]
+    fn def_source_to_body_range_maps_single_multi_and_crlf() {
+        let single = "[^1]: hello needle world";
+        let pos = single.find("needle").unwrap();
+        let (body, r) = def_source_to_body_range(single, pos..pos + 6).unwrap();
+        assert_eq!(body, "hello needle world");
+        assert_eq!(&body[r], "needle");
+        assert!(def_source_to_body_range(single, 0..5).is_none());
+
+        let multi = "[^a]:\n    First para.\n\n    Second tail_hit para.\n";
+        let pos = multi.find("tail_hit").unwrap();
+        let (body, r) = def_source_to_body_range(multi, pos..pos + 8).unwrap();
+        assert_eq!(body, "First para.\n\nSecond tail_hit para.");
+        assert_eq!(&body[r], "tail_hit");
+
+        let crlf = "[^b]: Line one.\r\n\r\n    Line two end_hit.\r\n";
+        let pos = crlf.find("end_hit").unwrap();
+        let (body, r) = def_source_to_body_range(crlf, pos..pos + 7).unwrap();
+        assert_eq!(body, "Line one.\n\nLine two end_hit.");
+        assert_eq!(&body[r], "end_hit");
     }
 
     #[test]

@@ -97,6 +97,10 @@ pub(crate) struct PreviewCard<'a> {
     pub(crate) peek: &'a WeakEntity<NotePeek>,
 }
 
+/// Drawn geometry of footnote body texts in Read mode (keyed by footnote number and inner path).
+pub(crate) type FootnoteDrawn =
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<(usize, TextPath), crate::rawdraw::DrawnText>>>;
+
 /// A note, or a part of one, where nothing is edited.
 #[derive(Clone, Copy)]
 pub(crate) struct PreviewHost<'a> {
@@ -109,6 +113,8 @@ pub(crate) struct PreviewHost<'a> {
     pub(crate) footnotes: Option<&'a Arc<FootnoteIndex>>,
     /// `Some(num)` when drawing the body of footnote `num` (`1`-based).
     pub(crate) in_footnote: Option<usize>,
+    /// Drawn geometry of footnote body texts in Read mode (for long-footnote find).
+    pub(crate) footnote_drawn: Option<&'a FootnoteDrawn>,
     /// The folds the reader opened or closed here; any other is as the note has it.
     pub(crate) details_folds: Option<&'a HashMap<TextPath, bool>>,
     /// Code blocks unfolded by the reader inside this preview card.
@@ -144,6 +150,7 @@ impl<'a> PreviewHost<'a> {
             images,
             footnotes,
             in_footnote: None,
+            footnote_drawn: None,
             details_folds: None,
             code_open: None,
             code_unwrapped: None,
@@ -166,6 +173,7 @@ impl<'a> PreviewHost<'a> {
         PreviewHost {
             viewport_h: self.viewport_h,
             in_footnote: Some(owner),
+            footnote_drawn: self.footnote_drawn,
             ..PreviewHost::new(doc, self.formulas, self.note_path, self.ed_weak, self.images, self.footnotes)
         }
     }
@@ -369,6 +377,7 @@ struct PreviewFlatElement {
     code_highlights: Option<Rc<Vec<crate::textblock::CodeSpan>>>,
     footnotes: Option<Arc<FootnoteIndex>>,
     in_footnote: Option<usize>,
+    footnote_drawn: Option<FootnoteDrawn>,
     ref_defs: Arc<marklore_core::refdefs::RefDefs>,
     align: TextAlign,
     /// Explicit image alignment (`<p align="...">`), if any.
@@ -392,6 +401,7 @@ impl PreviewFlatElement {
             code_highlights: None,
             footnotes: host.footnotes.cloned(),
             in_footnote: host.in_footnote,
+            footnote_drawn: host.footnote_drawn.cloned(),
             ref_defs: Arc::clone(host.doc.ref_defs_arc()),
             align: TextAlign::Left,
             image_align: None,
@@ -494,6 +504,12 @@ impl Element for PreviewFlatElement {
         }
         if let Some(pf) = &self.painted_flats {
             pf.borrow_mut().record((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
+        }
+        if let (Some(num), Some(sink)) = (self.in_footnote, &self.footnote_drawn) {
+            sink.borrow_mut().insert(
+                (num, self.path.clone()),
+                crate::rawdraw::DrawnText::laid(bounds, lay.clone(), self.align),
+            );
         }
         #[cfg(all(test, feature = "shot"))]
         crate::blockdraw::painted::record(&self.path, bounds, &self.style, &lay, window);

@@ -912,20 +912,22 @@ impl Editor {
     }
 
     pub(crate) fn preview_paint_is_stale(&self) -> bool {
-        self.paint_is_stale(self.doc_rev())
+        !self.drawn_layout_valid()
     }
 
     pub(crate) fn preview_hit_is_stale(&self, paint_rev: u64) -> bool {
-        self.hit_is_stale(self.doc_rev(), paint_rev)
+        !self.drawn_layout_valid() || self.hit_is_stale(self.doc_rev(), paint_rev)
     }
 
     /// Caret placement alone may use the paint current when the press arrived,
     /// across that press's own commit, while `path` still names the painted text.
     pub(crate) fn preview_caret_hit_is_stale(&self, paint_rev: u64, path: &TextPath, text: &str) -> bool {
         let rev = self.modes.preview_press_rev(self.doc_rev());
+        if rev == self.doc_rev() {
+            return self.preview_hit_is_stale(paint_rev);
+        }
         self.hit_is_stale(rev, paint_rev)
-            || (rev != self.doc_rev()
-                && !caret_path_kept_with(self.modes.press_change.as_ref(), path, text, |p| self.flat_cached(p)))
+            || !caret_path_kept_with(self.modes.press_change.as_ref(), path, text, |p| self.flat_cached(p))
     }
 }
 

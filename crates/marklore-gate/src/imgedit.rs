@@ -486,6 +486,7 @@ impl Editor {
     /// Forgets where the bodies of the folds of `block` were drawn: one of them opens or closes.
     pub(crate) fn forget_fold_rows(&mut self, block: usize) {
         self.img_edit.folds.retain(|fold| fold.path.block != block);
+        self.invalidate_drawn_layout();
     }
 
     pub(crate) fn is_moving_image(&self) -> bool {
