@@ -914,16 +914,6 @@ impl Editor {
         redo: bool,
         cur_text: &str,
         cur_sel: (usize, usize),
-        cx: &mut Context<Self>,
-    ) -> Option<(String, Option<(usize, usize)>)> {
-        self.travel_from_source_in(redo, cur_text, cur_sel, None, cx)
-    }
-
-    pub(crate) fn travel_from_source_in(
-        &mut self,
-        redo: bool,
-        cur_text: &str,
-        cur_sel: (usize, usize),
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<(String, Option<(usize, usize)>)> {

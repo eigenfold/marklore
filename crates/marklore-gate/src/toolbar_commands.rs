@@ -206,7 +206,7 @@ impl Action {
                         return;
                     }
                     match self {
-                        Undo | Redo => view.edit_history_in(matches!(self, Redo), Some(window), cx),
+                        Undo | Redo => view.edit_history(matches!(self, Redo), Some(window), cx),
                         BlockStyle(kind) => {
                             view.markdown_key(|b| Some(markdown::structure(b, kind)), cx);
                         }

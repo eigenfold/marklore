@@ -2062,7 +2062,7 @@ pub(crate) mod suite {
                 ed.apply_save_result("after\n", None, cx);
                 ed.set_file_path(path.clone(), cx);
                 assert!(reload_clean_editor(ed, &path, None, "after\n", cx));
-                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), cx).unwrap();
+                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), None, cx).unwrap();
                 assert_eq!(text, "before\n");
             });
         });
