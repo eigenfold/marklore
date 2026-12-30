@@ -1297,6 +1297,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 数据目录已更改，请重新启动 AI 连接。	The data folder has changed, so please restart the AI connection.
 请先关闭旧版 Marklore（Electron），然后重试	Close the older Marklore (Electron) first, then try again
 请将笔记文件和图片分开拖入，以免插入到错误的笔记。	Drop note files and images separately so images are not inserted into the wrong note.
+请按文件名的实际大小写修改链接	Match the capitalization of the file name in the link
 请至少勾选一篇笔记	Select at least one note
 请输入 #RRGGBB	Enter #RRGGBB
 请输入分组名称	Please enter a group name

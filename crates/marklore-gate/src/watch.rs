@@ -615,17 +615,24 @@ pub enum TargetRule {
     IndexLink { library_root: Option<PathBuf>, file_only: bool },
 }
 
-/// Sampled state of a polled target under a `TargetRule`: `(exists, is_dir)`.
-pub type TargetSample = (bool, bool);
+/// Sampled state of a polled target under a `TargetRule`: `(presence, is_dir)`. None indicates ambiguity.
+pub type TargetSample = (Option<bool>, bool);
 
 /// Evaluates `path` under `rule` using the owner's authoritative status check.
 pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
+    sample_in(&mut marklore_core::treeops::Listings::default(), path, rule)
+}
+
+fn sample_in(folders: &mut marklore_core::treeops::Listings, path: &Path, rule: &TargetRule) -> TargetSample {
+    use crate::indexview::TargetProbe;
     match rule {
-        TargetRule::Badge => (marklore_core::library::index_link_present(path), false),
+        TargetRule::Badge => (marklore_core::library::badge_presence_in(folders, path), false),
         TargetRule::IndexLink { library_root, file_only } => {
-            let (_, exists, is_dir) =
-                crate::indexview::probe_index_link_target(library_root.as_deref(), path, *file_only);
-            (exists, is_dir)
+            match crate::indexview::probe_index_link_target_in(folders, library_root.as_deref(), path, *file_only) {
+                TargetProbe::Found { is_dir, .. } => (Some(true), is_dir),
+                TargetProbe::Missing => (Some(false), false),
+                TargetProbe::Ambiguous => (None, false),
+            }
         }
     }
 }
@@ -637,22 +644,31 @@ pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
 pub struct TargetExpect {
     pub true_gen: u64,
     pub false_gen: u64,
+    pub ambiguous_gen: u64,
 }
 
 impl TargetExpect {
-    pub fn observe(&mut self, exists: bool, obs_gen: u64) {
-        let g = obs_gen.max(1);
-        if exists {
-            self.true_gen = self.true_gen.max(g);
-        } else {
-            self.false_gen = self.false_gen.max(g);
+    pub fn observe(&mut self, exists: Option<bool>, obs_gen: u64) {
+        let slot = match exists {
+            Some(true) => &mut self.true_gen,
+            Some(false) => &mut self.false_gen,
+            None => &mut self.ambiguous_gen,
+        };
+        *slot = (*slot).max(obs_gen.max(1));
+    }
+
+    fn disagreeing_generation(self, now: Option<bool>) -> u64 {
+        match now {
+            Some(true) => self.false_gen.max(self.ambiguous_gen),
+            Some(false) => self.true_gen.max(self.ambiguous_gen),
+            None => self.true_gen.max(self.false_gen),
         }
     }
 
     #[cfg(test)]
     pub fn from_obs(exists: bool, obs_gen: u64) -> Self {
         let mut out = Self::default();
-        out.observe(exists, obs_gen);
+        out.observe(Some(exists), obs_gen);
         out
     }
 }
@@ -863,7 +879,10 @@ fn poll_targets(shared: &Mutex<TargetPollState>, tx: &mpsc::Sender<Raw>, stop: &
         for key in removed {
             known.remove(&key);
         }
-        for c in sample_target_entries(&mut known, round.iter().map(|(k, e)| (k, *e)), sample_target) {
+        let mut folders = marklore_core::treeops::Listings::default();
+        for c in sample_target_entries(&mut known, round.iter().map(|(k, e)| (k, *e)), |p, rule| {
+            sample_in(&mut folders, p, rule)
+        }) {
             if tx.send(Raw::Change(c)).is_err() {
                 return;
             }
@@ -909,12 +928,12 @@ pub fn next_target_round(
 fn sample_target_entries<'a>(
     known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
     entries: impl IntoIterator<Item = (&'a (PathBuf, TargetRule), TargetExpect)>,
-    sample: impl Fn(&Path, &TargetRule) -> TargetSample,
+    mut sample: impl FnMut(&Path, &TargetRule) -> TargetSample,
 ) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     for (key, expect) in entries {
         let now = sample(&key.0, &key.1);
-        let stale_gen = if now.0 { expect.false_gen } else { expect.true_gen };
+        let stale_gen = expect.disagreeing_generation(now.0);
         let changed = match known.get_mut(key) {
             None => {
                 known.insert(key.clone(), (now, stale_gen));
@@ -936,7 +955,7 @@ fn sample_target_entries<'a>(
         if changed {
             let change = Change {
                 path: key.0.clone(),
-                action: if now.0 { Action::Added } else { Action::Removed },
+                action: if now.0 == Some(true) { Action::Added } else { Action::Removed },
             };
             if out.last() != Some(&change) {
                 out.push(change);
@@ -1428,7 +1447,7 @@ mod tests {
         let update = |w: &mut Watcher| {
             let (covered, _) = w.poll_coverage();
             w.poll_targets(crate::extsync::uncovered_targets(
-                &covered, true, std::iter::once((target.as_path(), TargetRule::Badge, false, 1, false)),
+                &covered, true, std::iter::once((target.as_path(), TargetRule::Badge, Some(false), 1, false)),
             ))
         };
         assert!(update(&mut watcher).is_empty());
@@ -1436,7 +1455,7 @@ mod tests {
         assert!(update(&mut watcher).is_empty());
         assert_eq!(watcher.polled_targets(), vec![target.clone()]);
         let wanted = watcher.targets.as_ref().unwrap().state.lock().unwrap().wanted.clone();
-        let changes = target_changes(&mut HashMap::new(), &wanted, |_, _| (true, false));
+        let changes = target_changes(&mut HashMap::new(), &wanted, |_, _| (Some(true), false));
         assert_eq!(changes, vec![Change { path: target.clone(), action: Action::Added }]);
         start.signal();
         assert_eq!(update(&mut watcher), vec![target.clone()]);
@@ -1615,6 +1634,23 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_observations_watch_both_possible_resolutions() {
+        let path = PathBuf::from("/outside/DUP.md");
+        for rule in [TargetRule::Badge, TargetRule::IndexLink { library_root: None, file_only: false }] {
+            let mut expect = TargetExpect::default();
+            expect.observe(None, next_obs_gen());
+            let wanted = BTreeMap::from([((path.clone(), rule), expect)]);
+            for (resolved, action) in [(true, Action::Added), (false, Action::Removed)] {
+                let mut known = HashMap::new();
+                assert!(target_changes(&mut known, &wanted, |_, _| (None, false)).is_empty());
+                let sample = |_: &Path, _: &TargetRule| (Some(resolved), false);
+                assert_eq!(target_changes(&mut known, &wanted, sample), [Change { path: path.clone(), action }]);
+                assert!(target_changes(&mut known, &wanted, sample).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn fresh_check_reconciles_against_known_baseline() {
         // Review folders7 #2 & folders8 #7 (#T368): poller last saw target present,
         // a second index page checked it during a brief absence, then it returned
@@ -1624,31 +1660,31 @@ mod tests {
         let rule = TargetRule::IndexLink { library_root: None, file_only: false };
         let mut known = HashMap::new();
         let present = BTreeMap::from([((p.clone(), rule.clone()), TargetExpect::from_obs(true, 1))]);
-        assert!(target_changes(&mut known, &present, |_, _| (true, false)).is_empty());
+        assert!(target_changes(&mut known, &present, |_, _| (Some(true), false)).is_empty());
         let missing1 = BTreeMap::from([((p.clone(), rule.clone()), TargetExpect::from_obs(false, 2))]);
         assert_eq!(
-            target_changes(&mut known, &missing1, |_, _| (true, false)),
+            target_changes(&mut known, &missing1, |_, _| (Some(true), false)),
             vec![Change { path: p.clone(), action: Action::Added }]
         );
         // No spurious repeat once reconciled under the same observation.
-        assert!(target_changes(&mut known, &missing1, |_, _| (true, false)).is_empty());
+        assert!(target_changes(&mut known, &missing1, |_, _| (Some(true), false)).is_empty());
         // Review folders8 #7: an inactive tab retains `(false, gen=2)`, then a
         // second tab observes `(false, gen=3)` during a brief absence while the
         // file returns before the next poll — combined expectation is still
         // `false`-only, yet the newer gen triggers one reconciliation.
         let mut missing_newer = TargetExpect::from_obs(false, 2);
-        missing_newer.observe(false, 3);
+        missing_newer.observe(Some(false), 3);
         let newer_map = BTreeMap::from([((p.clone(), rule.clone()), missing_newer)]);
         assert_eq!(
-            target_changes(&mut known, &newer_map, |_, _| (true, false)),
+            target_changes(&mut known, &newer_map, |_, _| (Some(true), false)),
             vec![Change { path: p.clone(), action: Action::Added }]
         );
         // After tab 2 resolves to `(true, gen=4)` while inactive tab 1 keeps
         // `(false, gen=2)`, already-reconciled gen 2 must not re-fire.
         let mut mixed = TargetExpect::from_obs(false, 2);
-        mixed.observe(true, 4);
+        mixed.observe(Some(true), 4);
         let mixed_map = BTreeMap::from([((p.clone(), rule), mixed)]);
-        assert!(target_changes(&mut known, &mixed_map, |_, _| (true, false)).is_empty());
+        assert!(target_changes(&mut known, &mixed_map, |_, _| (Some(true), false)).is_empty());
     }
 
     #[test]
@@ -1794,7 +1830,7 @@ mod tests {
             let sampled = std::cell::RefCell::new(Vec::new());
             let changes = target_changes_round(&mut known, &wanted, &mut cursor, MAX_TARGETS, |p, _| {
                 sampled.borrow_mut().push(p.to_path_buf());
-                (p == last, false)
+                (Some(p == last), false)
             });
             let paths = sampled.into_inner();
             assert!(paths.len() <= MAX_TARGETS, "round {round_ix} exceeded MAX_TARGETS: {}", paths.len());

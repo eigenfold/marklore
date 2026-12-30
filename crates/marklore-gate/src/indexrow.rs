@@ -51,6 +51,7 @@ pub(crate) enum RowRole {
     Header { navigable: bool },
     Prose { block_ix: usize },
     InlineInput,
+    Body,
     Passive,
 }
 

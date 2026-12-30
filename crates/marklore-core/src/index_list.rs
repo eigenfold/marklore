@@ -13,7 +13,12 @@ use std::path::is_separator;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
 
-use crate::codeblock::column_after;
+mod edit;
+pub use edit::{
+    indent_entry, insert_entry, insert_entry_in_run, move_entry, outdent_entry, remove_entry,
+    shift_entry,
+};
+pub(crate) use edit::transfer_entry;
 use crate::linktarget::{InlineAddress, LinkTarget, Place as LinkPlace, destination_span};
 use crate::properties::{behind_front, line_ranges, split_front};
 use crate::treeops::{self, DestKind, DestMatch, InlineSpan};
@@ -71,6 +76,8 @@ pub struct IndexScan {
     pub skip: Vec<bool>,
     pub entries: Vec<IndexListEntry>,
     pub runs: Vec<IndexRun>,
+    layout: Vec<Layout>,
+    comments: Vec<Range<usize>>,
     pub(crate) headings: Vec<(usize, u8, String)>,
 }
 
@@ -154,8 +161,6 @@ pub fn writable_title(title: &str) -> Option<String> {
 /// A parsed index entry whose first item content is a single-line inline link.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedEntryItem {
-    pub(crate) item_start: usize,
-    pub(crate) item_end: usize,
     pub(crate) link_from: usize,
     pub(crate) link_end: usize,
     pub(crate) label_from: usize,
@@ -168,10 +173,30 @@ pub(crate) struct ParsedEntryItem {
     pub(crate) ast_parent: Option<usize>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Layout {
+    item: Option<ListItem>,
+    paragraph: bool,
+    html: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListItem {
+    parent: Option<usize>,
+    end: usize,
+    marker: Range<usize>,
+    gap_end: usize,
+    indent: usize,
+    content: usize,
+}
+
 /// Result of a single `pulldown-cmark` pass over the body behind front matter.
 #[derive(Debug, Default)]
 pub(crate) struct PageParse {
     pub(crate) body_start: usize,
+    list_items: Vec<(Range<usize>, Option<usize>)>,
+    paragraphs: Vec<usize>,
+    html_ends: Vec<usize>,
     pub(crate) skipped: Vec<Range<usize>>,
     pub(crate) comments: Vec<Range<usize>>,
     pub(crate) items: Vec<ParsedEntryItem>,
@@ -595,6 +620,17 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
 
     for (event, raw_range) in parser.into_offset_iter() {
         let range = (body_start + raw_range.start)..(body_start + raw_range.end);
+        // Tight lists omit Paragraph events. Direct inline content of the
+        // item is its paragraph, including an ordinary (non-link) item.
+        if want_items && non_list_depth == 0 && (
+            matches!(&event, Event::Start(Tag::Paragraph))
+            || (matches!(stack.last(), Some(OpenNode::Item { .. }))
+                && matches!(&event, Event::Start(Tag::Link { .. } | Tag::Image { .. } |
+                    Tag::Emphasis | Tag::Strong | Tag::Strikethrough) |
+                    Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_)))
+        ) {
+            parsed.paragraphs.push(range.end);
+        }
         match event {
             Event::Start(tag) => {
                 bump_inline_link(&mut stack, range.end);
@@ -605,22 +641,14 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                         let own_line = text[ls..range.start]
                             .bytes()
                             .all(|b| b == b' ' || b == b'\t');
-                        let mut saw_item = false;
-                        let mut immediate_is_none = false;
-                        let mut has_entry_ancestor = false;
-                        for n in stack.iter().rev() {
-                            if let OpenNode::Item { entry_idx, .. } = n {
-                                if !saw_item {
-                                    saw_item = true;
-                                    immediate_is_none = entry_idx.is_none();
-                                } else if entry_idx.is_some() {
-                                    has_entry_ancestor = true;
-                                    break;
-                                }
-                            }
+                        if want_items && non_list_depth == 0 && own_line {
+                            let parent = stack.iter().rev().find_map(|n| match n {
+                                OpenNode::Item { item_start, .. } => Some(*item_start),
+                                _ => None,
+                            });
+                            parsed.list_items.push((range.clone(), parent));
                         }
-                        let trapped_under_non_entry = immediate_is_none && has_entry_ancestor;
-                        let state = if want_items && non_list_depth == 0 && own_line && !trapped_under_non_entry {
+                        let state = if want_items && non_list_depth == 0 && own_line {
                             ItemState::Fresh
                         } else {
                             ItemState::Done
@@ -794,24 +822,17 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                                 _ => None,
                             };
                             if let Some(owner_pos) = owner_pos {
-                                let item_start = match &stack[owner_pos] {
-                                    OpenNode::Item { item_start, .. } => *item_start,
-                                    _ => start,
-                                };
                                 let ast_parent = stack[..owner_pos]
                                     .iter()
                                     .rev()
                                     .find_map(|n| match n {
-                                        OpenNode::Item { entry_idx, .. } => Some(*entry_idx),
+                                        OpenNode::Item { entry_idx, .. } => *entry_idx,
                                         _ => None,
-                                    })
-                                    .flatten();
+                                    });
                                 let target = LinkTarget::of(&dest_url);
                                 let name = treeops::child_of(&target);
                                 let idx = parsed.items.len();
                                 parsed.items.push(ParsedEntryItem {
-                                    item_start,
-                                    item_end: end,
                                     link_from: start,
                                     link_end: end,
                                     label_from,
@@ -842,6 +863,9 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                     OpenNode::HtmlBlock { start, top_level, slices } => {
                         non_list_depth = non_list_depth.saturating_sub(1);
                         let end = range.end.max(start);
+                        if want_items && !is_comment_only_open(&text[start..end]) {
+                            parsed.html_ends.push(end);
+                        }
                         if !html_block_is_closed(text, start, end) {
                             mark_open_items_unsafe(&mut stack);
                         }
@@ -871,8 +895,6 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                                 || matches!(text.as_bytes()[trimmed], b'\n' | b'\r');
                             if unsafe_structure || !ends_cleanly {
                                 parsed.items.truncate(idx);
-                            } else if let Some(item) = parsed.items.get_mut(idx) {
-                                item.item_end = end;
                             }
                         }
                         bump_inline_link(&mut stack, end);
@@ -1100,18 +1122,39 @@ fn trim_trailing_eol(text: &str, start: usize, mut end: usize) -> usize {
     end
 }
 
-fn split_item_prefix(before_link: &str) -> (&str, &str, &str) {
-    let bytes = before_link.as_bytes();
-    let lead_end = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
-    let marker_end = lead_end
-        + bytes[lead_end..]
-            .iter()
-            .take_while(|&&b| b != b' ' && b != b'\t')
-            .count();
-    (&before_link[..lead_end], &before_link[lead_end..marker_end], &before_link[marker_end..])
+fn line_layout(text: &str, lines: &[IndexLine], parsed: &PageParse) -> Vec<Layout> {
+    let mut layout = vec![Layout::default(); lines.len()];
+    let row = |at| lines.partition_point(|l| l.start <= at) - 1;
+    for (range, parent) in &parsed.list_items {
+        let k = row(range.start);
+        let prefix = crate::read::list_item_prefix(&lines[k].text, range.start - lines[k].start);
+        let mut end = row(trim_trailing_eol(text, range.start, range.end));
+        while end > k && lines[end].text.trim().is_empty() {
+            end -= 1;
+        }
+        layout[k].item = Some(ListItem {
+            parent: parent.map(row),
+            end,
+            marker: prefix.marker,
+            gap_end: prefix.gap_end,
+            indent: prefix.indent,
+            content: prefix.content,
+        });
+    }
+    for &end in &parsed.paragraphs {
+        layout[row(trim_trailing_eol(text, parsed.body_start, end))].paragraph = true;
+    }
+    for &end in &parsed.html_ends {
+        layout[row(trim_trailing_eol(text, parsed.body_start, end))].html = true;
+    }
+    layout
 }
 
 pub fn scan_index(text: &str) -> IndexScan {
+    from_parse(text, parse_page(text, true, false))
+}
+
+pub(crate) fn from_parse(text: &str, parsed: PageParse) -> IndexScan {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
     let body = &text[bom.len()..];
     let lines: Vec<IndexLine> = line_ranges(body)
@@ -1121,7 +1164,6 @@ pub fn scan_index(text: &str) -> IndexScan {
             text: body[range].to_string(),
         })
         .collect();
-    let parsed = parse_page(text, true, false);
     let mut skip = vec![false; lines.len()];
     for (k, line) in lines.iter().enumerate() {
         if line.start < parsed.body_start {
@@ -1132,6 +1174,7 @@ pub fn scan_index(text: &str) -> IndexScan {
     }
     mark_skipped_lines(text, &lines, &parsed.skipped, &mut skip);
 
+    let layout = line_layout(text, &lines, &parsed);
     let mut by_line: Vec<Option<(usize, ParsedEntryItem, usize)>> = vec![None; lines.len()];
     for (ast_idx, item) in parsed.items.into_iter().enumerate() {
         let k = lines.partition_point(|l| l.start + l.text.len() <= item.link_from);
@@ -1139,17 +1182,7 @@ pub fn scan_index(text: &str) -> IndexScan {
             && item.link_from >= lines[k].start
             && item.link_end <= lines[k].start + lines[k].text.len()
         {
-            let trimmed_end = trim_trailing_eol(text, item.item_start, item.item_end);
-            let mut end_line = if trimmed_end > item.link_from {
-                lines.partition_point(|l| l.start < trimmed_end).saturating_sub(1)
-            } else {
-                k
-            }
-            .max(k)
-            .min(lines.len().saturating_sub(1));
-            while end_line > k && lines[end_line].text.trim().is_empty() {
-                end_line -= 1;
-            }
+            let end_line = layout[k].item.as_ref().unwrap().end;
             skip[k] = false;
             if by_line[k].is_none() {
                 by_line[k] = Some((ast_idx, item, end_line));
@@ -1203,10 +1236,12 @@ pub fn scan_index(text: &str) -> IndexScan {
             end: item.link_end - base,
             target: item.target,
         };
-        let (lead, marker, gap) = split_item_prefix(&line.text[..link_rel]);
+        let prefix = layout[k].item.as_ref().unwrap();
+        let lead = &line.text[..prefix.marker.start];
+        let marker = &line.text[prefix.marker.clone()];
+        let gap = &line.text[prefix.marker.end..link_rel];
         let label = &line.text[label_from..label_to];
-        let indent = column_after(0, lead);
-        let content = column_after(indent, &line.text[..link_rel][lead.len()..]);
+        let (indent, content) = (prefix.indent, prefix.content);
         let parent = item.ast_parent.and_then(|p| in_run.get(&p).copied());
         let depth = parent.map_or(0, |p| entries[p].depth + 1);
         let idx = entries.len();
@@ -1252,6 +1287,8 @@ pub fn scan_index(text: &str) -> IndexScan {
         skip,
         entries,
         runs,
+        layout,
+        comments: parsed.comments,
         headings: parsed.headings,
     }
 }
@@ -1462,218 +1499,6 @@ pub fn siblings(scan: &IndexScan, i: usize) -> &[usize] {
     }
 }
 
-fn make_indent(cols: usize, use_tabs: bool) -> String {
-    if use_tabs {
-        format!("{}{}", "\t".repeat(cols / 4), " ".repeat(cols % 4))
-    } else {
-        " ".repeat(cols)
-    }
-}
-
-fn child_lead(goal: &IndexListEntry) -> String {
-    make_indent(goal.content, goal.lead.contains('\t'))
-}
-
-fn safe_gap(lead: &str, marker: &str, gap: &str, orig_lead: &str, orig_marker: &str) -> String {
-    let marker_end = column_after(0, &format!("{lead}{marker}"));
-    let gap_cols = column_after(marker_end, gap) - marker_end;
-    if gap_cols <= 4 {
-        return gap.to_string();
-    }
-    let orig_end = column_after(0, &format!("{orig_lead}{orig_marker}"));
-    let orig_cols = (column_after(orig_end, gap) - orig_end).clamp(1, 4);
-    " ".repeat(orig_cols)
-}
-
-fn reindent_entry_line(
-    out: &mut String,
-    orig: &str,
-    entry: &IndexListEntry,
-    new_lead: &str,
-    new_marker: &str,
-) -> (usize, usize) {
-    let new_gap = safe_gap(new_lead, new_marker, &entry.gap, &entry.lead, &entry.marker);
-    let prefix = format!("{new_lead}{new_marker}{new_gap}");
-    let rest_from = entry.lead.len() + entry.marker.len() + entry.gap.len();
-    *out = format!("{prefix}{}", &orig[rest_from..]);
-    (column_after(0, new_lead), column_after(0, &prefix))
-}
-
-fn reindent_continuation_lines(
-    scan: &IndexScan,
-    entry_range: std::ops::RangeInclusive<usize>,
-    new_pos: &HashMap<usize, (usize, usize)>,
-    buf: &mut [LineBuf],
-    buf_start_line: usize,
-) {
-    let entry_lines: HashSet<usize> = entry_range
-        .clone()
-        .map(|idx| scan.entries[idx].line)
-        .collect();
-    let max_end = entry_range
-        .clone()
-        .map(|idx| scan.entries[idx].end_line)
-        .max()
-        .unwrap_or(buf_start_line);
-    let min_start = scan.entries[*entry_range.start()].line;
-    for row in min_start..=max_end {
-        if entry_lines.contains(&row) {
-            continue;
-        }
-        let Some(buf_ix) = row.checked_sub(buf_start_line) else { continue };
-        let Some(line_buf) = buf.get_mut(buf_ix) else { continue };
-        if line_buf.text.trim().is_empty() {
-            continue;
-        }
-        let Some(owner_idx) = entry_range
-            .clone()
-            .rev()
-            .find(|&idx| row >= scan.entries[idx].line && row <= scan.entries[idx].end_line)
-        else {
-            continue;
-        };
-        let Some(&(new_indent, new_content)) = new_pos.get(&owner_idx) else { continue };
-        let owner = &scan.entries[owner_idx];
-        if (new_indent, new_content) == (owner.indent, owner.content) {
-            continue;
-        }
-        let orig = &scan.lines[row].text;
-        let lead_len = orig.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-        let old_lead = &orig[..lead_len];
-        let old_col = column_after(0, old_lead);
-        let new_col = if old_col >= owner.content {
-            new_content + (old_col - owner.content)
-        } else if old_col >= owner.indent {
-            new_indent + (old_col - owner.indent)
-        } else {
-            old_col
-        };
-        let new_lead = make_indent(new_col, old_lead.contains('\t'));
-        line_buf.text = format!("{new_lead}{}", &orig[lead_len..]);
-    }
-}
-
-fn is_ordered(marker: &str) -> bool {
-    marker.as_bytes().first().is_some_and(u8::is_ascii_digit)
-}
-
-fn marker_like(like: &str, n: usize) -> String {
-    if is_ordered(like) {
-        let delim = like.chars().last().unwrap_or('.');
-        format!("{n}{delim}")
-    } else {
-        like.to_string()
-    }
-}
-
-fn number_of(marker: &str) -> usize {
-    if is_ordered(marker) {
-        let digits: String = marker.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<usize>().unwrap_or(1)
-    } else {
-        1
-    }
-}
-
-struct Spot {
-    at: usize,
-    lead: String,
-    marker: String,
-    gap: String,
-}
-
-fn placement(scan: &IndexScan, goal: &IndexListEntry, place: Place) -> Spot {
-    match place {
-        Place::Before => Spot {
-            at: goal.line,
-            lead: goal.lead.clone(),
-            marker: marker_like(&goal.marker, number_of(&goal.marker)),
-            gap: goal.gap.clone(),
-        },
-        Place::After => {
-            let marker = marker_like(&goal.marker, number_of(&goal.marker) + 1);
-            let gap = safe_gap(&goal.lead, &marker, &goal.gap, &goal.lead, &goal.marker);
-            Spot {
-                at: goal.end_line + 1,
-                lead: goal.lead.clone(),
-                marker,
-                gap,
-            }
-        }
-        Place::Into => {
-            if let Some(&last_child) = goal.children.last() {
-                placement(scan, &scan.entries[last_child], Place::After)
-            } else {
-                let lead = child_lead(goal);
-                let marker = if is_ordered(&goal.marker) {
-                    marker_like(&goal.marker, 1)
-                } else {
-                    goal.marker.clone()
-                };
-                let gap = safe_gap(&lead, &marker, &goal.gap, &goal.lead, &goal.marker);
-                Spot {
-                    at: goal.end_line + 1,
-                    lead,
-                    marker,
-                    gap,
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-struct LineBuf {
-    text: String,
-    eol: String,
-    /// The line an entry begins on.
-    entry: bool,
-}
-
-fn copy_lines(scan: &IndexScan) -> Vec<LineBuf> {
-    let mut lines: Vec<LineBuf> = scan
-        .lines
-        .iter()
-        .map(|l| LineBuf {
-            text: l.text.clone(),
-            eol: l.eol.clone(),
-            entry: false,
-        })
-        .collect();
-    for e in &scan.entries {
-        lines[e.line].entry = true;
-    }
-    lines
-}
-
-/// The columns an entry line's marker and its text begin at.
-fn entry_columns(text: &str) -> (usize, usize) {
-    let blank = |c: char| c == ' ' || c == '\t';
-    let rest = text.trim_start_matches(blank);
-    let lead = text.len() - rest.len();
-    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    let rest = rest.get(1..).unwrap_or("").trim_start_matches(blank);
-    (column_after(0, &text[..lead]), column_after(0, &text[..text.len() - rest.len()]))
-}
-
-/// A numbered list right under the text of the item it stands in has to begin
-/// with 1; with another number its first line is more of that text and no
-/// entry. The entry that comes first there gets that number, as wide as its old one.
-fn begin_lists_with_one(lines: &mut [LineBuf]) {
-    for k in 1..lines.len() {
-        let text = &lines[k].text;
-        let from = text.len() - text.trim_start().len();
-        let digits = text[from..].bytes().take_while(u8::is_ascii_digit).count();
-        if !lines[k].entry || digits == 0 || number_of(&text[from..]) == 1 {
-            continue;
-        }
-        let above = lines[..k].iter().rev().take_while(|l| !l.text.trim().is_empty()).find(|l| l.entry);
-        if above.is_some_and(|above| entry_columns(text).0 >= entry_columns(&above.text).1) {
-            lines[k].text.replace_range(from..from + digits, &format!("{:0digits$}", 1));
-        }
-    }
-}
-
 pub fn difference(a: &str, b: &str) -> Option<TextChange> {
     if a == b {
         return None;
@@ -1703,99 +1528,6 @@ pub fn difference(a: &str, b: &str) -> Option<TextChange> {
     })
 }
 
-fn finish(
-    scan: &IndexScan,
-    mut lines: Vec<LineBuf>,
-    line: Option<usize>,
-    entry_map: EntryMap,
-) -> Option<IndexEdit> {
-    begin_lists_with_one(&mut lines);
-    let len = lines.len();
-    for line_item in lines.iter_mut().take(len.saturating_sub(1)) {
-        if line_item.eol.is_empty() {
-            line_item.eol = scan.eol.to_string();
-        }
-    }
-    if let Some(last) = lines.last_mut() {
-        last.eol.clear();
-    }
-    let mut text = String::from(scan.bom);
-    for l in &lines {
-        treeops::append_fragment(&mut text, &l.text);
-        treeops::append_fragment(&mut text, &l.eol);
-    }
-    let change = difference(&scan.source, &text)?;
-    Some(IndexEdit { text, change, line, entry_map })
-}
-
-pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let from = scan.entries.get(i)?;
-    let goal = scan.entries.get(target)?;
-    if within(&scan, target, i) {
-        return None;
-    }
-    let spot = placement(&scan, goal, place);
-    let start = from.line;
-    let last = last_under(&scan, i);
-    let end = from.end_line;
-    let mut lines = copy_lines(&scan);
-    let mut block: Vec<LineBuf> = lines[start..=end].to_vec();
-    let mut new_pos: HashMap<usize, (usize, usize)> = HashMap::new();
-
-    let new_marker = if is_ordered(&from.marker) != is_ordered(&spot.marker) {
-        marker_like(&spot.marker, number_of(&spot.marker))
-    } else if !is_ordered(&from.marker) && from.marker != spot.marker {
-        spot.marker.clone()
-    } else {
-        from.marker.clone()
-    };
-    let head_pos = reindent_entry_line(&mut block[0].text, &lines[start].text, from, &spot.lead, &new_marker);
-    new_pos.insert(from.index, head_pos);
-
-    for d in &scan.entries[i + 1..=last] {
-        let Some(parent) = d.parent else { continue };
-        let Some(&(_, parent_content)) = new_pos.get(&parent) else { continue };
-        let need = parent_content + d.indent.saturating_sub(scan.entries[parent].content);
-        let new_lead = make_indent(need, d.lead.contains('\t'));
-        let pos = reindent_entry_line(&mut block[d.line - start].text, &lines[d.line].text, d, &new_lead, &d.marker);
-        new_pos.insert(d.index, pos);
-    }
-    reindent_continuation_lines(&scan, i..=last, &new_pos, &mut block, start);
-
-    let mut at = spot.at;
-    let block_len = block.len();
-    lines.drain(start..start + block_len);
-    if at > start {
-        at -= block_len;
-    }
-    lines.splice(at..at, block);
-
-    let new_line_of = |old_line: usize| -> usize {
-        if old_line >= start && old_line <= end {
-            at + (old_line - start)
-        } else if old_line < start {
-            if old_line >= spot.at { old_line + block_len } else { old_line }
-        } else if old_line < spot.at {
-            old_line - block_len
-        } else {
-            old_line
-        }
-    };
-    let mut order: Vec<(usize, usize)> = scan
-        .entries
-        .iter()
-        .map(|e| (new_line_of(e.line), e.index))
-        .collect();
-    order.sort_unstable();
-    let mut forward = vec![None; scan.entries.len()];
-    for (new_idx, &(_, old_idx)) in order.iter().enumerate() {
-        forward[old_idx] = Some(new_idx);
-    }
-    let entry_map = EntryMap { forward, after_len: scan.entries.len() };
-    finish(&scan, lines, Some(at), entry_map)
-}
-
 /// The entry before `i` in `level`, or the one behind it.
 fn beside(level: &[usize], i: usize, before: bool) -> Option<usize> {
     let at = level.iter().position(|&x| x == i)?;
@@ -1812,278 +1544,51 @@ pub fn beside_across_headings(scan: &IndexScan, i: usize, before: bool) -> Optio
     beside(&roots, i, before)
 }
 
-pub fn indent_entry(text: &str, i: usize) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    scan.entries.get(i)?;
-    move_entry(text, i, beside(siblings(&scan, i), i, true)?, Place::Into)
-}
-
-pub fn outdent_entry(text: &str, i: usize) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let entry = scan.entries.get(i)?;
-    let parent = entry.parent?;
-    move_entry(text, i, parent, Place::After)
-}
-
-pub fn shift_entry(text: &str, i: usize, step: isize) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    scan.entries.get(i)?;
-    let other = beside(siblings(&scan, i), i, step < 0)?;
-    move_entry(
-        text,
-        i,
-        other,
-        if step < 0 { Place::Before } else { Place::After },
-    )
-}
-
-pub fn insert_entry(
-    text: &str,
-    title: &str,
-    href: &str,
-    target: Option<usize>,
-    place: Place,
-) -> Option<IndexEdit> {
-    insert_entry_impl(text, title, href, target, place, None)
-}
-
-pub fn insert_entry_in_run(
-    text: &str,
-    title: &str,
-    href: &str,
-    run_idx: usize,
-) -> Option<IndexEdit> {
-    insert_entry_impl(text, title, href, None, Place::After, Some(run_idx))
-}
-
-fn insert_entry_impl(
-    text: &str,
-    title: &str,
-    href: &str,
-    target: Option<usize>,
-    mut place: Place,
-    run_idx: Option<usize>,
-) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let link = format!("[{}]({})", escape_label(title), href);
-    let mut lines = copy_lines(&scan);
-    let mut goal = target.and_then(|t| scan.entries.get(t));
-    if goal.is_none() {
-        let chosen_run = match run_idx {
-            Some(ri) => {
-                if scan.runs.is_empty() && ri == 0 {
-                    None
-                } else {
-                    Some(scan.runs.get(ri)?)
-                }
-            }
-            None => scan.runs.last(),
-        };
-        if let Some(run) = chosen_run {
-            if let Some(&last_root) = run.roots.last() {
-                goal = scan.entries.get(last_root);
-                place = Place::After;
-            }
-        }
-    }
-    let Some(goal) = goal else {
-        if let Some(last) = lines.last() {
-            if !last.text.trim().is_empty() {
-                lines.push(LineBuf {
-                    text: String::new(),
-                    eol: String::new(),
-                    entry: false,
-                });
-                lines.push(LineBuf {
-                    text: String::new(),
-                    eol: String::new(),
-                    entry: false,
-                });
-            } else if lines.len() > 1 && !lines[lines.len() - 2].text.trim().is_empty() {
-                let pos = lines.len() - 1;
-                lines.insert(
-                    pos,
-                    LineBuf {
-                        text: String::new(),
-                        eol: String::new(),
-                        entry: false,
-                    },
-                );
-            }
-        }
-        let at = lines.len().saturating_sub(1);
-        lines.insert(
-            at,
-            LineBuf {
-                text: format!("- {link}"),
-                eol: String::new(),
-                entry: true,
-            },
-        );
-        let inserted_at = scan.entries.iter().filter(|e| e.line < at).count();
-        let entry_map = EntryMap {
-            forward: (0..scan.entries.len())
-                .map(|k| Some(if k < inserted_at { k } else { k + 1 }))
-                .collect(),
-            after_len: scan.entries.len() + 1,
-        };
-        return finish(&scan, lines, Some(at), entry_map);
-    };
-    let spot = placement(&scan, goal, place);
-    lines.insert(
-        spot.at,
-        LineBuf {
-            text: format!("{}{}{}{}", spot.lead, spot.marker, spot.gap, link),
-            eol: String::new(),
-            entry: true,
-        },
-    );
-    let inserted_at = scan.entries.iter().filter(|e| e.line < spot.at).count();
-    let entry_map = EntryMap {
-        forward: (0..scan.entries.len())
-            .map(|k| Some(if k < inserted_at { k } else { k + 1 }))
-            .collect(),
-        after_len: scan.entries.len() + 1,
-    };
-    finish(&scan, lines, Some(spot.at), entry_map)
-}
-
-pub fn remove_entry(text: &str, i: usize) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let entry = scan.entries.get(i)?;
-    let mut lines = copy_lines(&scan);
-    let last = last_under(&scan, i);
-    let mut remove_line = vec![false; lines.len()];
-    if let Some(&first_child) = entry.children.first() {
-        let last_child = *entry.children.last().unwrap();
-        let first_child_line = scan.entries[first_child].line;
-        let last_child_end = scan.entries[last_child].end_line;
-        let mut keep_line = vec![false; lines.len()];
-        for d in &scan.entries[i + 1..=last] {
-            for slot in &mut keep_line[d.line..=d.end_line] {
-                *slot = true;
-            }
-        }
-        for row in entry.line..=entry.end_line {
-            let between_children = row > first_child_line
-                && row < last_child_end
-                && lines[row].text.trim().is_empty();
-            if !keep_line[row] && !between_children {
-                remove_line[row] = true;
-            }
-        }
-        let next_sib_indent = scan
-            .entries
-            .get(last + 1)
-            .filter(|ns| ns.parent == entry.parent && ns.run == entry.run)
-            .map(|ns| ns.indent);
-        let last_direct_child = *entry.children.last().unwrap();
-        let mut new_pos: HashMap<usize, (usize, usize)> = HashMap::new();
-        for d in &scan.entries[first_child..=last] {
-            let new_lead = if d.parent == Some(i) {
-                entry.lead.clone()
-            } else if let Some(parent) = d.parent
-                && let Some(&(_, parent_content)) = new_pos.get(&parent)
-            {
-                let need = parent_content + d.indent.saturating_sub(scan.entries[parent].content);
-                make_indent(need, d.lead.contains('\t'))
-            } else {
-                d.lead.clone()
-            };
-            let mut pos = reindent_entry_line(&mut lines[d.line].text, &scan.lines[d.line].text, d, &new_lead, &d.marker);
-            // Keep a following sibling outside the promoted last child if the
-            // removed parent had a wider content column than the child's marker.
-            if d.index == last_direct_child
-                && let Some(ns_indent) = next_sib_indent
-                && ns_indent >= pos.1
-                && ns_indent < entry.content
-            {
-                let marker_end = column_after(0, &format!("{new_lead}{}", d.marker));
-                let need_gap = (ns_indent + 1).saturating_sub(marker_end);
-                if (1..=4).contains(&need_gap) {
-                    let rest_from = d.lead.len() + d.marker.len() + d.gap.len();
-                    let prefix = format!("{new_lead}{}{}", d.marker, " ".repeat(need_gap));
-                    lines[d.line].text = format!("{prefix}{}", &scan.lines[d.line].text[rest_from..]);
-                    pos = (column_after(0, &new_lead), column_after(0, &prefix));
-                }
-            }
-            new_pos.insert(d.index, pos);
-        }
-        reindent_continuation_lines(&scan, first_child..=last, &new_pos, &mut lines, 0);
-    } else {
-        for slot in &mut remove_line[entry.line..=entry.end_line] {
-            *slot = true;
-        }
-    }
-    let orig_next = if let Some(&first_child) = entry.children.first() {
-        Some(scan.entries[first_child].line)
-    } else if i > 0 {
-        Some(scan.entries[i - 1].line)
-    } else {
-        None
-    };
-    let next = orig_next.map(|ln| ln - remove_line[..ln].iter().filter(|&&r| r).count());
-    let mut keep_iter = remove_line.iter();
-    lines.retain(|_| !*keep_iter.next().unwrap_or(&false));
-    let n = scan.entries.len();
-    let entry_map = EntryMap {
-        forward: (0..n)
-            .map(|k| {
-                if k == i {
-                    None
-                } else if k < i {
-                    Some(k)
-                } else {
-                    Some(k - 1)
-                }
-            })
-            .collect(),
-        after_len: n - 1,
-    };
-    finish(&scan, lines, next, entry_map)
+fn replace_entry_range(scan: &IndexScan, entry: &IndexListEntry, range: Range<usize>, value: &str) -> Option<IndexEdit> {
+    let mut text = scan.source.clone();
+    let base = scan.lines[entry.line].start;
+    text.replace_range(base + range.start..base + range.end, value);
+    let change = difference(&scan.source, &text)?;
+    Some(IndexEdit { text, change, line: Some(entry.line), entry_map: EntryMap::identity(scan.entries.len()) })
 }
 
 /// The index with the title `title` for its entry `i`: words with one blank
 /// between them, as a heading shows them. None where that changes nothing.
 pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let entry = scan.entries.get(i)?;
-    let clean = writable_title(title)?;
-    if clean == entry.title {
-        return None;
+    scan_index(text).retitle(i, title)
+}
+
+impl IndexScan {
+    pub fn retitle(&self, i: usize, title: &str) -> Option<IndexEdit> {
+        let entry = self.entries.get(i)?;
+        let clean = writable_title(title)?;
+        if clean == entry.title {
+            return None;
+        }
+        replace_entry_range(self, entry, entry.label_from..entry.label_to, &escape_label(&clean))
     }
-    let mut lines = copy_lines(&scan);
-    let own = &lines[entry.line].text;
-    lines[entry.line].text = format!(
-        "{}{}{}",
-        &own[..entry.label_from],
-        escape_label(&clean),
-        &own[entry.label_to..]
-    );
-    finish(&scan, lines, Some(entry.line), EntryMap::identity(scan.entries.len()))
 }
 
 pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
-    let scan = scan_index(text);
-    let entry = scan.entries.get(i)?;
-    // In angle brackets a space may stand as it is; the rest keeps the form
-    // the writer of addresses gave it.
-    let replacement = if entry.address.angle {
-        format!("<{}>", href.replace("%20", " "))
-    } else {
-        href.to_string()
-    };
-    let mut lines = copy_lines(&scan);
-    let own = &lines[entry.line].text;
-    lines[entry.line].text = format!("{}{replacement}{}", &own[..entry.address.from], &own[entry.address.to..]);
-    finish(&scan, lines, Some(entry.line), EntryMap::identity(scan.entries.len()))
+    scan_index(text).relink(i, href)
+}
+
+impl IndexScan {
+    pub fn relink(&self, i: usize, href: &str) -> Option<IndexEdit> {
+        let entry = self.entries.get(i)?;
+        // In angle brackets a space may stand as it is; the rest keeps the form
+        // the writer of addresses gave it.
+        let replacement = if entry.address.angle {
+            format!("<{}>", href.replace("%20", " "))
+        } else {
+            href.to_string()
+        };
+        replace_entry_range(self, entry, entry.address.from..entry.address.to, &replacement)
+    }
 }
 
 pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
-    let parsed = parse_page(&scan.source, false, false);
-    parsed
-        .comments
-        .into_iter()
+    scan.comments.iter()
         .filter_map(|r| {
             let from = r.start;
             let to = trim_trailing_eol(&scan.source, from, r.end);
