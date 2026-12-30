@@ -18,6 +18,7 @@ use marklore_core::images::{
 
 use crate::images::raster_cache::MAX_GPU_TEXTURE_DIM;
 use crate::images::{GRANT_PATH_CHANGED, LocalImage};
+use crate::imganim::AnimBudget;
 
 #[derive(Clone)]
 pub(super) struct LoadFailure {
@@ -165,8 +166,12 @@ pub(super) async fn load_local(
     grants: &ImageGrants,
     renderer: SvgRenderer,
     target: DecodeTarget,
-    decoded_budget: usize,
+    anim_budget: Arc<AnimBudget>,
 ) -> Result<(DecodedImage, ImageMeta, u32), LoadFailure> {
+    enum ReadOutcome {
+        Svg(Result<(DecodedImage, ImageMeta, u32), String>),
+        Raster(Vec<u8>),
+    }
     let info = source.info(grants).map_err(|error| LoadFailure {
         reason: image_error(error),
         path: Some(source.path.canonicalize().unwrap_or_else(|_| source.path.clone())),
@@ -182,25 +187,34 @@ pub(super) async fn load_local(
     if !info.authorized {
         return Err(failure(marklore_core::i18n::t("图片位于当前授权目录之外。").into(), true));
     }
-    let file = std::fs::File::open(&info.path)
-        .map_err(|error| failure(image_error(error.into()), false))?;
-    let meta = file.metadata().map_err(|error| failure(image_error(error.into()), false))?;
-    if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
-        return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
-    }
-    if marklore_core::paths::opened_path(&file).ok().as_ref() != Some(&info.path) {
-        return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut bytes)
-        .map_err(|error| failure(image_error(error.into()), false))?;
-    if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
-        return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
-    }
-    let decoded = if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
-        svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0))
-    } else {
-        decode_local_raster(renderer, bytes, target, decoded_budget).await
+    let read_outcome = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let file = std::fs::File::open(&info.path)
+            .map_err(|error| failure(image_error(error.into()), false))?;
+        let meta = file.metadata().map_err(|error| failure(image_error(error.into()), false))?;
+        if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+            return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
+        }
+        if marklore_core::paths::opened_path(&file).ok().as_ref() != Some(&info.path) {
+            return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut bytes)
+            .map_err(|error| failure(image_error(error.into()), false))?;
+        if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+            return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
+        }
+        if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+            ReadOutcome::Svg(svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0)))
+        } else {
+            ReadOutcome::Raster(bytes)
+        }
+    };
+    let decoded = match read_outcome {
+        ReadOutcome::Svg(res) => res,
+        ReadOutcome::Raster(bytes) => {
+            decode_local_raster_with_budget(renderer, bytes, target, anim_budget).await
+        }
     };
     decoded.map_err(|reason| {
         // No decoder for AVIF is built in.
@@ -217,24 +231,28 @@ pub(super) async fn load_data(
     src: &str,
     renderer: &SvgRenderer,
     target: DecodeTarget,
-    decoded_budget: usize,
+    anim_budget: Arc<AnimBudget>,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
-    if let Some(svg) = decode_svg_data_uri(src) {
-        return svg_content(renderer, &svg?, false).map(|(content, meta)| (content, meta, 0));
-    }
-    match resolve_editor_image_source(Path::new(""), src) {
-        ImageSource::DataUri { mime, bytes } => {
-            let format = match mime {
-                DataMime::Png => image::ImageFormat::Png,
-                DataMime::Jpeg => image::ImageFormat::Jpeg,
-                DataMime::Gif => image::ImageFormat::Gif,
-                DataMime::Webp => image::ImageFormat::WebP,
-            };
-            decode_raster_bytes(format, bytes, target, decoded_budget).await
+    let resolved = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        if let Some(svg) = decode_svg_data_uri(src) {
+            return svg_content(renderer, &svg?, false).map(|(content, meta)| (content, meta, 0));
         }
-        ImageSource::Invalid { reason } => Err(reason.into()),
-        ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
-    }
+        match resolve_editor_image_source(Path::new(""), src) {
+            ImageSource::DataUri { mime, bytes } => {
+                let format = match mime {
+                    DataMime::Png => image::ImageFormat::Png,
+                    DataMime::Jpeg => image::ImageFormat::Jpeg,
+                    DataMime::Gif => image::ImageFormat::Gif,
+                    DataMime::Webp => image::ImageFormat::WebP,
+                };
+                Ok((format, bytes))
+            }
+            ImageSource::Invalid { reason } => Err(reason.into()),
+            ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
+        }
+    }?;
+    decode_raster_bytes(resolved.0, resolved.1, target, anim_budget).await
 }
 
 /// A shown image whose file changed, read again: what takes its place.
@@ -317,16 +335,30 @@ pub(super) fn reread(
     Some(Reread { image, meta, max_dim, bitmaps })
 }
 
+#[cfg(test)]
 pub(super) async fn decode_local_raster(
     renderer: SvgRenderer,
     bytes: Vec<u8>,
     target: DecodeTarget,
     decoded_budget: usize,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
-    let Ok(format) = image::guess_format(&bytes) else {
-        return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
+    decode_local_raster_with_budget(renderer, bytes, target, AnimBudget::new(decoded_budget)).await
+}
+
+pub(super) async fn decode_local_raster_with_budget(
+    renderer: SvgRenderer,
+    bytes: Vec<u8>,
+    target: DecodeTarget,
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let format = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let Ok(format) = image::guess_format(&bytes) else {
+            return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
+        };
+        format
     };
-    decode_raster_bytes(format, bytes, target, decoded_budget).await
+    decode_raster_bytes(format, bytes, target, anim_budget).await
 }
 
 #[cfg(test)]
@@ -334,7 +366,9 @@ pub(super) fn parse_gif_repeat(bytes: &[u8]) -> ImageRepeat {
     crate::imganim::parse_gif_header(bytes).map_or(ImageRepeat::Finite(1), |h| h.repeat)
 }
 
-pub(crate) fn gif_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u32, u32) {
+/// Proportional scale-down to fit within `max_dim` on the longest side.
+/// Returns `(out_w, out_h, decoded_max_dim)` where `u32::MAX` means native size.
+pub(crate) fn scaled_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u32, u32) {
     if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
         let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
         let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
@@ -348,37 +382,42 @@ pub(crate) fn gif_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u32,
 async fn decode_gif_initial(
     bytes: Vec<u8>,
     target: DecodeTarget,
-    decoded_budget: usize,
+    anim_budget: Arc<AnimBudget>,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
-    let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
-    let header = crate::imganim::parse_gif_header(&bytes).ok_or_else(decode_error)?;
-    let (nat_w, nat_h) = (header.width, header.height);
-    if nat_w == 0
-        || nat_h == 0
-        || nat_w > MAX_GPU_TEXTURE_DIM
-        || nat_h > MAX_GPU_TEXTURE_DIM
-        || u64::from(nat_w) * u64::from(nat_h) > MAX_IMAGE_PIXELS
-        || header.delays.is_empty()
-    {
-        return Err(decode_error());
-    }
-    let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
-    let (out_w, out_h, decoded_max_dim) = gif_dimensions(nat_w, nat_h, max_dim);
-    let frame_bytes = (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4);
-    if frame_bytes > decoded_budget {
-        return Err(decode_error());
-    }
-    let max_alloc = u64::from(nat_w)
-        .saturating_mul(u64::from(nat_h))
-        .saturating_mul(4)
-        .saturating_mul(3)
-        .max(decoded_budget as u64)
-        .min(MAX_IMAGE_PIXELS * 4);
+    let (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc) = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
+        let header = crate::imganim::parse_gif_header(&bytes).ok_or_else(decode_error)?;
+        let (nat_w, nat_h) = (header.width, header.height);
+        if nat_w == 0
+            || nat_h == 0
+            || nat_w > MAX_GPU_TEXTURE_DIM
+            || nat_h > MAX_GPU_TEXTURE_DIM
+            || u64::from(nat_w) * u64::from(nat_h) > MAX_IMAGE_PIXELS
+            || header.timeline.is_empty()
+        {
+            return Err(decode_error());
+        }
+        let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
+        let (out_w, out_h, decoded_max_dim) = scaled_dimensions(nat_w, nat_h, max_dim);
+        let frame_bytes = (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4);
+        let decoded_budget = anim_budget.budget();
+        if frame_bytes > decoded_budget {
+            return Err(decode_error());
+        }
+        let max_alloc = u64::from(nat_w)
+            .saturating_mul(u64::from(nat_h))
+            .saturating_mul(4)
+            .saturating_mul(3)
+            .max(decoded_budget as u64)
+            .min(MAX_IMAGE_PIXELS * 4);
+        (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc)
+    };
 
     let gif = crate::imganim::DecodedGif::open(
-        bytes.into(), out_w, out_h, max_alloc, header,
+        bytes.into(), out_w, out_h, max_alloc, header, anim_budget,
     ).await.ok_or_else(decode_error)?;
-    if gif.delays.len() == 1 {
+    if gif.timeline.len() == 1 {
         return raster_content_with_natural(gif.frame0, nat_w, nat_h, density, decoded_max_dim);
     }
     let meta = ImageMeta::Raster { nat_w, nat_h, density };
@@ -389,11 +428,12 @@ async fn decode_raster_bytes(
     format: image::ImageFormat,
     bytes: Vec<u8>,
     target: DecodeTarget,
-    decoded_budget: usize,
+    anim_budget: Arc<AnimBudget>,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
     if format == image::ImageFormat::Gif {
-        return decode_gif_initial(bytes, target, decoded_budget).await;
+        return decode_gif_initial(bytes, target, anim_budget).await;
     }
+    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     if format == image::ImageFormat::WebP {
         let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
@@ -413,6 +453,7 @@ fn decode_still(
     density: f32,
     target: DecodeTarget,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
     // The header gives the size, before anything is allocated for the pixels.
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS || decoder.total_bytes() > MAX_IMAGE_PIXELS * 4 {
@@ -430,15 +471,13 @@ fn decode_still(
         pixel.swap(0, 2);
     }
     let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
-    let (final_img, decoded_max_dim) = if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
-        let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
-        let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
-        let th = (nat_h as f32 * scale).round().max(1.0) as u32;
+    let (tw, th, decoded_max_dim) = scaled_dimensions(nat_w, nat_h, max_dim);
+    let final_img = if tw != nat_w || th != nat_h {
         let scaled = resize_bgra_u8(&pixels, nat_w, nat_h, tw, th).ok_or_else(decode_error)?;
         drop(pixels);
-        (Arc::new(RenderImage::new(vec![image::Frame::new(scaled)])), max_dim)
+        Arc::new(RenderImage::new(vec![image::Frame::new(scaled)]))
     } else {
-        (Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])), u32::MAX)
+        Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
     };
     raster_content_with_natural(final_img, nat_w, nat_h, density, decoded_max_dim)
 }

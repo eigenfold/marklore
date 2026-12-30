@@ -1082,7 +1082,7 @@ pub struct App {
 #[derive(Clone)]
 enum PendingAnimOp {
     Drop(crate::ImageId),
-    Prune(Arc<dyn crate::AnimatedImageSource>),
+    Prune(std::sync::Weak<dyn crate::AnimatedImageSource>),
 }
 
 #[derive(Clone)]
@@ -1836,7 +1836,9 @@ impl App {
                                     window.drop_animated_image(image_id);
                                 }
                                 PendingAnimOp::Prune(source) => {
-                                    window.prune_animated_image_frames(source.as_ref());
+                                    if let Some(source) = source.upgrade() {
+                                        window.prune_animated_image_frames(source.as_ref());
+                                    }
                                 }
                             }
                         }
@@ -3596,7 +3598,7 @@ impl App {
             if Some(entry.window_id) != current_window_id {
                 entry
                     .pending_anim_ops
-                    .push(PendingAnimOp::Prune(Arc::clone(&source)));
+                    .push(PendingAnimOp::Prune(Arc::downgrade(&source)));
             }
         }
 
@@ -3660,7 +3662,9 @@ impl App {
                             window.drop_animated_image(image_id);
                         }
                         PendingAnimOp::Prune(source) => {
-                            window.prune_animated_image_frames(source.as_ref());
+                            if let Some(source) = source.upgrade() {
+                                window.prune_animated_image_frames(source.as_ref());
+                            }
                         }
                     }
                 }

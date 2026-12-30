@@ -8,12 +8,18 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, BackgroundExecutor, Bounds, ContentMask, Corners, Edges,
     HitboxId, Hsla, ImageId, NativeViewId, Path, PathTiles, Pixels, Point, Radians, RenderImage,
-    ScaledPixels, Size, Task, TimedTransformation, bounds_tree::BoundsTree, point,
+    ScaledPixels, Size, Task, TimedTransformation, WindowId, bounds_tree::BoundsTree, point,
 };
 use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
+    collections::VecDeque,
+    fmt::Debug,
+    iter::Peekable,
+    ops::Range,
+    rc::Rc,
+    slice,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -151,6 +157,9 @@ impl Scene {
         mut sprite: PolychromeSprite,
         animation: ImageAnimation,
     ) {
+        if animation.is_expired() {
+            return;
+        }
         // A recorded operation owns no atlas allocation. Resolve its tile only
         // after all row, layer and rounded-clip replay has finished.
         sprite.tile = unresolved_image_tile();
@@ -158,6 +167,22 @@ impl Scene {
         if self.try_insert_primitive(sprite.into()) {
             self.image_animations.push(animation);
         }
+    }
+
+    /// Resolves an animated sprite's tile from `source` when replaying
+    /// operations directly into another scene without re-running animation advance.
+    pub(crate) fn resolved_primitive(source: &Scene, primitive: &Primitive) -> Primitive {
+        if let Primitive::PolychromeSprite(sprite) = primitive
+            && let Some(anim_ix) = image_animation_index(sprite.pad)
+            && let Some(anim) = source.image_animations.get(anim_ix)
+            && let Some(live) = source.polychrome_sprites.get(anim.sprite_index)
+        {
+            let mut sprite = *sprite;
+            sprite.tile = live.tile;
+            sprite.pad = 0;
+            return Primitive::PolychromeSprite(sprite);
+        }
+        primitive.clone()
     }
 
     /// Visits this scene and any rounded-clip child scenes (`tile_size == 0`).
@@ -239,8 +264,10 @@ impl Scene {
                             rem
                         }
                     }
-                    ImageAnimationKind::Source(source) if include_sources => source.next_delay(now),
-                    ImageAnimationKind::Source(_) => None,
+                    ImageAnimationKind::Source { source, .. } if include_sources => {
+                        source.upgrade().and_then(|s| s.next_delay(now))
+                    }
+                    ImageAnimationKind::Source { .. } => None,
                 };
                 if let Some(wait) = wait {
                     next = Some(next.map_or(wait, |cur| cur.min(wait)));
@@ -1353,6 +1380,44 @@ impl ImageTimeline {
         }).collect())
     }
 
+    /// Build the index directly from already accumulated frame end times.
+    pub fn from_ends(ends: Vec<Duration>) -> Self {
+        Self(Arc::from(ends))
+    }
+
+    /// Number of frames in this timeline.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether this timeline contains no frames.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Total duration of one complete cycle.
+    pub fn cycle(&self) -> Duration {
+        self.0.last().copied().unwrap_or(Duration::ZERO)
+    }
+
+    /// Elapsed time within a cycle at which `index` begins.
+    pub fn frame_start(&self, index: usize) -> Duration {
+        if index == 0 {
+            Duration::ZERO
+        } else {
+            self.0.get(index - 1).copied().unwrap_or(Duration::ZERO)
+        }
+    }
+
+    /// Duration of frame `index`.
+    pub fn frame_delay(&self, index: usize) -> Duration {
+        self.0
+            .get(index)
+            .copied()
+            .unwrap_or(Duration::ZERO)
+            .saturating_sub(self.frame_start(index))
+    }
+
     /// Frame due and time to the next boundary, including the final stop.
     pub fn at(&self, repeat: ImageRepeat, elapsed: Duration) -> (usize, Option<Duration>) {
         let ends = &self.0;
@@ -1382,8 +1447,10 @@ impl ImageTimeline {
 pub struct AnimatedImageFrame {
     /// Logical frame index within the animation sequence.
     pub frame_index: usize,
-    /// Decoded pixel buffer holding this frame.
-    pub image: Arc<RenderImage>,
+    /// Content/size generation of this frame; bumps when pixels or size change.
+    pub version: u64,
+    /// Decoded pixel buffer holding this frame, or `None` if it should already be in the atlas.
+    pub image: Option<Arc<RenderImage>>,
     /// Frame index inside `image` (typically `0` for single-frame buffers).
     pub image_frame_index: usize,
 }
@@ -1405,7 +1472,10 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
     fn image_id(&self) -> ImageId;
 
     /// Largest placement in a visible window. Dropping the lease removes its vote.
-    fn display_size(&self, _placement: &Arc<Size<crate::DevicePixels>>) {}
+    fn display_size(&self, _window_id: WindowId, _placement: &Arc<Size<crate::DevicePixels>>) {}
+
+    /// Called when a window releases its visible placement leases.
+    fn on_placements_changed(&self, _window_id: WindowId) {}
 
     /// Returns the frame to display at `now`, optionally scheduling background
     /// decoding on `executor` when provided.
@@ -1416,11 +1486,37 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
         executor: Option<&BackgroundExecutor>,
     ) -> AnimatedImageStep;
 
+    /// Called after a frame is confirmed resident in a window's sprite atlas.
+    fn frame_uploaded(
+        &self,
+        _window_id: WindowId,
+        _frame_index: usize,
+        _version: u64,
+        _window_atlas_bytes: usize,
+    ) {}
+
+    /// Called when a window's atlas bytes for this source change.
+    fn atlas_bytes_changed(&self, _window_id: WindowId, _window_atlas_bytes: usize) {}
+
+    /// Requests pixels for `frame_index` when the window atlas lacks a matching tile.
+    fn request_pixels(
+        &self,
+        _frame_index: usize,
+        _executor: &BackgroundExecutor,
+    ) -> Option<Task<()>> {
+        None
+    }
+
     /// Remaining time until the next scheduled frame change, or `None` if stopped.
     fn next_delay(&self, now: Instant) -> Option<Duration>;
 
     /// Whether `frame_index` should remain resident in the sprite atlas.
     fn is_frame_retained(&self, frame_index: usize) -> bool;
+
+    /// Monotonic epoch bumped when the retained frame set changes.
+    fn retention_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -1432,7 +1528,10 @@ pub(crate) enum ImageAnimationKind {
         epoch: Instant,
         base_elapsed: Duration,
     },
-    Source(Arc<dyn AnimatedImageSource>),
+    Source {
+        id: ImageId,
+        source: Weak<dyn AnimatedImageSource>,
+    },
 }
 
 #[derive(Clone)]
@@ -1447,8 +1546,12 @@ impl ImageAnimation {
     pub(crate) fn image_id(&self) -> ImageId {
         match &self.kind {
             ImageAnimationKind::Static { data, .. } => data.id,
-            ImageAnimationKind::Source(source) => source.image_id(),
+            ImageAnimationKind::Source { id, .. } => *id,
         }
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        matches!(&self.kind, ImageAnimationKind::Source { source, .. } if source.strong_count() == 0)
     }
 }
 

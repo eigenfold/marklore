@@ -143,7 +143,7 @@ enum PaintedBitmap {
 pub(crate) enum DroppedImage {
     Still(Arc<RenderImage>),
     AnimDrop(gpui::ImageId),
-    AnimPrune(Arc<dyn gpui::AnimatedImageSource>),
+    AnimPrune(std::sync::Weak<dyn gpui::AnimatedImageSource>),
 }
 
 pub(crate) fn defer_drop_images(images: Vec<DroppedImage>, cx: &mut App) {
@@ -155,7 +155,11 @@ pub(crate) fn defer_drop_images(images: Vec<DroppedImage>, cx: &mut App) {
             match image {
                 DroppedImage::Still(img) => cx.drop_image(img, None),
                 DroppedImage::AnimDrop(id) => cx.drop_animated_image(id, None),
-                DroppedImage::AnimPrune(src) => cx.prune_animated_image_frames(src, None),
+                DroppedImage::AnimPrune(src) => {
+                    if let Some(src) = src.upgrade() {
+                        cx.prune_animated_image_frames(src, None);
+                    }
+                }
             }
         }
     });
@@ -187,6 +191,7 @@ enum Entry {
         bytes: usize,
         last_used: u64,
         painted_frame: u64,
+        retained_frame: u64,
         decoded_max_dim: u32,
     },
     Evicted {
@@ -339,6 +344,20 @@ impl ImageStore {
         self.cache.borrow_mut().finish_paint_frame(doc_rev, visible_rows, &self.raster_queue)
     }
 
+    pub(crate) fn finish_paint_frame_with_retained(
+        &self,
+        doc_rev: u64,
+        visible_rows: Option<std::ops::Range<usize>>,
+        retained_rows: Option<std::ops::Range<usize>>,
+    ) -> Vec<DroppedImage> {
+        self.cache.borrow_mut().finish_paint_frame_with_retained(
+            doc_rev,
+            visible_rows,
+            retained_rows,
+            &self.raster_queue,
+        )
+    }
+
     #[cfg(any(feature = "shot", test))]
     pub(crate) fn thrash_count(&self) -> u64 {
         let c = self.cache.borrow();
@@ -354,6 +373,13 @@ impl ImageStore {
                 let mut r = rec.clone();
                 r.block = *block;
                 let loading = c.entries.get(key).is_some_and(|e| matches!(e, Entry::Loading { .. }));
+                if let Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) =
+                    c.entries.get(key)
+                {
+                    let (bmp_px, anim_upgrading) = stream.current_size_and_upgrading(r.displayed_dev);
+                    r.bitmap_px = bmp_px;
+                    r.upgrading = r.upgrading || anim_upgrading;
+                }
                 r.upgrading = r.upgrading
                     || loading
                     || self.upgrading.contains_key(key)
@@ -371,20 +397,19 @@ impl ImageStore {
         key: &ImageKey,
         kind: &'static str,
         displayed_dev: Size<DevicePixels>,
-        bitmap: &RenderImage,
+        bitmap_px: (i32, i32),
         natural_px: Option<(i32, i32)>,
         upgrading: bool,
     ) {
         let mut c = self.cache.borrow_mut();
         let painted_frame = c.paint_frame;
-        let bmp_sz = bitmap.size(0);
         c.resolution_records.insert(
             (block, key.clone()),
             ImageResolutionRecord {
                 block,
                 kind,
                 displayed_dev: (displayed_dev.width.0, displayed_dev.height.0),
-                bitmap_px: (bmp_sz.width.0, bmp_sz.height.0),
+                bitmap_px,
                 natural_px,
                 upgrading,
                 painted_frame,
@@ -410,7 +435,7 @@ impl ImageStore {
     fn spawn_decode(
         source: LoadSource,
         target: DecodeTarget,
-        decoded_budget: usize,
+        anim_budget: Arc<AnimBudget>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(DecodedImage, ImageMeta, u32), LoadFailure>> {
         let svg_renderer = cx.svg_renderer();
@@ -418,11 +443,11 @@ impl ImageStore {
             LoadSource::Local(source) => {
                 let grants = imggrants::snapshot(cx);
                 cx.background_executor().spawn(async move {
-                    load_local(&source, &grants, svg_renderer, target, decoded_budget).await
+                    load_local(&source, &grants, svg_renderer, target, anim_budget).await
                 })
             }
             LoadSource::Data(src) => cx.background_executor().spawn(async move {
-                load_data(&src, &svg_renderer, target, decoded_budget).await.map_err(Into::into)
+                load_data(&src, &svg_renderer, target, anim_budget).await.map_err(Into::into)
             }),
         }
     }
@@ -435,17 +460,18 @@ impl ImageStore {
         target: DecodeTarget,
         cx: &mut Context<Self>,
     ) {
-        let (prior_meta, decoded_budget) = {
+        let (prior_meta, anim_budget) = {
             let mut c = self.cache.borrow_mut();
-            let decoded_budget = c.decoded_budget();
+            let anim_budget = Arc::clone(&c.anim_budget);
             c.record_row_entry(block_ix, &key);
             let paint_frame = c.paint_frame;
             c.clock += 1;
             let tick = c.clock;
             match c.entries.get_mut(&key) {
-                Some(Entry::Loaded { last_used, painted_frame, .. }) => {
+                Some(Entry::Loaded { last_used, painted_frame, retained_frame, .. }) => {
                     *last_used = tick;
                     *painted_frame = paint_frame;
+                    *retained_frame = paint_frame;
                     return;
                 }
                 Some(Entry::Failed { .. }) => return,
@@ -461,13 +487,13 @@ impl ImageStore {
                         return;
                     }
                     c.note_entry_miss(&key, "image_load");
-                    (Some(meta), decoded_budget)
+                    (Some(meta), anim_budget)
                 }
-                None => (None, decoded_budget),
+                None => (None, anim_budget),
             }
         };
 
-        let bg_fut = Self::spawn_decode(source, target, decoded_budget, cx);
+        let bg_fut = Self::spawn_decode(source, target, anim_budget, cx);
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let res = bg_fut.await;
@@ -508,8 +534,8 @@ impl ImageStore {
             .map(|(_, _, w)| w)
             .unwrap_or_default();
         waiters.insert(block_ix);
-        let decoded_budget = self.cache.borrow().decoded_budget();
-        let bg_fut = Self::spawn_decode(source, DecodeTarget::DeviceDim(want_max), decoded_budget, cx);
+        let anim_budget = Arc::clone(&self.cache.borrow().anim_budget);
+        let bg_fut = Self::spawn_decode(source, DecodeTarget::DeviceDim(want_max), anim_budget, cx);
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let res = bg_fut.await;
@@ -676,6 +702,7 @@ impl ImageStore {
                         bytes,
                         last_used,
                         painted_frame,
+                        retained_frame: painted_frame,
                         decoded_max_dim,
                     },
                 );
@@ -781,7 +808,7 @@ impl ImageStore {
         let ImageKey::Local(local) = &key else { return };
         let source = LoadSource::Local(local.clone());
         let upgrade = self.upgrading.remove(&key).map_or(0, |(dim, ..)| dim);
-        let (old, old_anim_bytes, old_meta, dim, sizes, budget) = {
+        let (old, old_anim_bytes, old_meta, dim, sizes, anim_budget) = {
             let c = self.cache.borrow();
             let (old, anim_bytes, meta, dim) = match c.entries.get(&key) {
                 Some(Entry::Loaded { image: ImageContent::Raster(image), meta, decoded_max_dim, .. }) => {
@@ -796,14 +823,14 @@ impl ImageStore {
             let pic = old.as_ref().map_or_else(|| VariantPicture::Svg(key.clone()), |i| VariantPicture::Raster(i.id));
             let sizes: HashSet<VariantSize> =
                 c.row_bitmaps.values().flatten().filter(|(p, _)| *p == pic).map(|(_, size)| *size).collect();
-            (old, anim_bytes, meta, dim, sizes.into_iter().collect::<Vec<_>>(), c.decoded_budget())
+            (old, anim_bytes, meta, dim, sizes.into_iter().collect::<Vec<_>>(), Arc::clone(&c.anim_budget))
         };
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut again = true;
             let res = loop {
                 let Ok((load, renderer)) = this.update(cx, |_, cx| {
-                    let load = Self::spawn_decode(source.clone(), DecodeTarget::DeviceDim(dim), budget, cx);
+                    let load = Self::spawn_decode(source.clone(), DecodeTarget::DeviceDim(dim), Arc::clone(&anim_budget), cx);
                     (load, cx.svg_renderer())
                 }) else {
                     return;
@@ -1459,6 +1486,7 @@ impl ImageStore {
         let c = self.cache.borrow();
         let mut out = ImageStoreMemDetail {
             decoded_bytes: c.decoded_bytes(),
+            working_bytes: c.anim_budget.working_bytes(),
             variant_bytes: c.bitmaps.bytes(),
             ..Default::default()
         };
@@ -1493,6 +1521,7 @@ pub(crate) struct ImageStoreMemDetail {
     pub loaded: usize,
     pub evicted: usize,
     pub decoded_bytes: usize,
+    pub working_bytes: usize,
     pub variant_bytes: usize,
     pub natural_bytes: usize,
     pub parsed_svgs: usize,
@@ -1658,15 +1687,13 @@ pub(crate) fn finish_media_paint_frame_from(
     cx: &mut App,
 ) {
     let visible = list.laid_out_item_range();
-    // Overscan rows stay retained by the list; keep their images (and GIF
-    // animations) pinned so scrolling them back in never re-uploads.
+    // Overscan rows remain evictable under budget pressure; only visible rows are pinned.
     let retained = list.retained_item_range();
-    let keep = if retained.is_empty() {
-        visible.clone()
-    } else {
-        retained.start.min(visible.start)..retained.end.max(visible.end)
-    };
-    let dropped = images.read(cx).finish_paint_frame(doc_rev, Some(keep));
+    let dropped = images.read(cx).finish_paint_frame_with_retained(
+        doc_rev,
+        Some(visible.clone()),
+        (!retained.is_empty()).then_some(retained),
+    );
     defer_drop_images(dropped, cx);
     crate::diagram_view::finish_paint_frame(editor_id, doc_rev, visible, None, cx);
 }
@@ -2106,11 +2133,17 @@ impl ImagePaint {
             };
             match painted {
                 PaintedBitmap::Still(bmp) => {
-                    store.record_resolution(self.block, &self.key, kind, pixels, bmp, natural_px, upgrading);
+                    let px = bmp.size(0);
+                    store.record_resolution(
+                        self.block, &self.key, kind, pixels, (px.width.0, px.height.0), natural_px, upgrading,
+                    );
                 }
                 PaintedBitmap::Animated(stream) => {
-                    let bmp = stream.current_render_image();
-                    store.record_resolution(self.block, &self.key, kind, pixels, &bmp, natural_px, upgrading);
+                    let (bmp_px, anim_upgrading) =
+                        stream.current_size_and_upgrading((pixels.width.0, pixels.height.0));
+                    store.record_resolution(
+                        self.block, &self.key, kind, pixels, bmp_px, natural_px, upgrading || anim_upgrading,
+                    );
                 }
             }
         }

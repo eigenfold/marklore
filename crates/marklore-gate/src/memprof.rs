@@ -324,7 +324,7 @@ mod inner {
                 let mut total = shell.note_peek().read(cx).mem_stats(cx).3.map_or(0, |(_, dec, var)| dec + var);
                 for (_, ed) in shell.mem_tabs() {
                     let d = ed.read(cx).images.read(cx).mem_detail();
-                    total += d.decoded_bytes + d.variant_bytes;
+                    total += d.decoded_bytes + d.working_bytes + d.variant_bytes;
                 }
                 Some(total)
             }

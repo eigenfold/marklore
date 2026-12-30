@@ -65,7 +65,7 @@ impl ImageCache {
 
     pub(super) fn decoded_bytes(&self) -> usize {
         self.static_decoded_bytes
-            .saturating_add(self.anim_budget.anim_bytes())
+            .saturating_add(self.anim_budget.kept_bytes())
     }
 
     pub(super) fn set_static_bytes(&mut self, bytes: usize) {
@@ -116,10 +116,19 @@ impl ImageCache {
     }
 
     pub(super) fn mark_entry_painted(&mut self, key: &ImageKey) {
-        if let Some(Entry::Loaded { last_used, painted_frame, .. }) = self.entries.get_mut(key) {
+        if let Some(Entry::Loaded { last_used, painted_frame, retained_frame, .. }) =
+            self.entries.get_mut(key)
+        {
             self.clock += 1;
             *last_used = self.clock;
             *painted_frame = self.paint_frame;
+            *retained_frame = self.paint_frame;
+        }
+    }
+
+    pub(super) fn mark_entry_retained(&mut self, key: &ImageKey) {
+        if let Some(Entry::Loaded { retained_frame, .. }) = self.entries.get_mut(key) {
+            *retained_frame = self.paint_frame;
         }
     }
 
@@ -231,13 +240,14 @@ impl ImageCache {
                         image: ImageContent::Raster(_) | ImageContent::Animated(_),
                         last_used,
                         painted_frame,
+                        retained_frame,
                         ..
                     } if keep != Some(k) && !self.is_pinned_frame(*painted_frame) => {
-                        Some((k.clone(), *last_used))
+                        Some((k.clone(), (self.is_pinned_frame(*retained_frame), *last_used)))
                     }
                     _ => None,
                 })
-                .min_by_key(|(_, lu)| *lu)
+                .min_by_key(|(_, prio)| *prio)
                 .map(|(k, _)| k);
 
             let Some(k) = victim else { break };
@@ -269,7 +279,8 @@ impl ImageCache {
         }
         // If still over budget, drop kept round frames of animated pictures
         // (oldest first, then `keep` itself). Each continues playing from its current frame.
-        while self.decoded_bytes() > target_budget {
+        let mut pending_freed = 0usize;
+        while self.decoded_bytes().saturating_sub(pending_freed) > target_budget {
             let victim = self
                 .entries
                 .iter()
@@ -284,9 +295,10 @@ impl ImageCache {
                 .min_by_key(|(_, prio, _)| *prio)
                 .map(|(_, _, stream)| stream);
             let Some(stream) = victim else { break };
-            if stream.evict_kept_frames() {
-                drop_image(DroppedImage::AnimPrune(stream));
-            }
+            let freed = stream.evict_kept_frames();
+            pending_freed = pending_freed.saturating_add(freed);
+            let source: Arc<dyn gpui::AnimatedImageSource> = stream;
+            drop_image(DroppedImage::AnimPrune(Arc::downgrade(&source)));
         }
         if self.decoded_bytes() > budget {
             #[cfg(feature = "shot")]
@@ -398,10 +410,29 @@ impl ImageCache {
         visible_rows: Option<std::ops::Range<usize>>,
         raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
     ) -> Vec<DroppedImage> {
+        self.finish_paint_frame_with_retained(doc_rev, visible_rows, None, raster_queue)
+    }
+
+    pub(super) fn finish_paint_frame_with_retained(
+        &mut self,
+        doc_rev: u64,
+        visible_rows: Option<std::ops::Range<usize>>,
+        retained_rows: Option<std::ops::Range<usize>>,
+        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
+    ) -> Vec<DroppedImage> {
         if doc_rev != self.row_doc_rev {
             self.row_entries.clear();
             self.row_bitmaps.clear();
             self.row_doc_rev = doc_rev;
+        }
+        if let Some(ref rows) = retained_rows {
+            for block in rows.clone() {
+                if let Some(keys) = self.row_entries.get(&block).cloned() {
+                    for key in keys {
+                        self.mark_entry_retained(&key);
+                    }
+                }
+            }
         }
         if let Some(ref rows) = visible_rows {
             for block in rows.clone() {
