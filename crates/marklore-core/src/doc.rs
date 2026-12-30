@@ -3142,7 +3142,6 @@ mod tests {
 
     #[test]
     fn version_comparison_checks_subtree_ids_and_ignores_live_fold_state() {
-        use crate::edit::Step;
         let samples = [
             "- a\n\n  ~~~\n  x\n  ~~~\n",
             "> ```\n> x\n> ```\n",

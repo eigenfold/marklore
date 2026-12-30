@@ -50,29 +50,10 @@ pub fn toggle_format_mark(mut m: Marks, kind: FormatMark) -> Marks {
 /// Inserts `s` at `caret`, applying `stored` marks when present (or inheriting
 /// marks at `caret.at`), matching ProseMirror's `storedMarks`.
 pub fn insert_text_with_marks(doc: &mut Document, caret: &Caret, s: &str, stored: Option<Marks>) -> Caret {
-    let clean: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
-    if clean.is_empty() {
+    if s.chars().all(|c| c == '\r' || c == '\n') {
         return caret.clone();
     }
-    let Some(mut f) = doc.flat(&caret.path) else {
-        return caret.clone();
-    };
-    let at = caret.at.min(f.text.len());
-    let at_marks = f.marks_at(at);
-    let marks = if at_marks.src {
-        at_marks
-    } else {
-        stored.unwrap_or(Marks { code: at_marks.code && at > 0, ..at_marks })
-    };
-    let link = f.link_for_insert(at);
-    let html = f.html_marks_at(at).to_vec();
-    let piece = Flat::text_piece(&clean, marks, link, html);
-    f.splice(at, at, &piece);
-    doc.set_flat(&caret.path, &f);
-    Caret {
-        path: caret.path.clone(),
-        at: at + clean.len(),
-    }
+    replace_range_with_marks(doc, &caret.path, caret.at, caret.at, s, stored)
 }
 
 /// Replaces `from..to` with `s` in a single `set_flat` call (applying `stored`
