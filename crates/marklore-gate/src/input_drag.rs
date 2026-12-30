@@ -1260,7 +1260,8 @@ mod tests {
             assert!((src_d - fld_d).abs() <= px(0.5), "{}: split_source={src_d:?} vs field={fld_d:?}", row.case);
         }
 
-        // Wrapped MathInput selects to start (0) above top and to end (len) below bottom, with no trailing frames.
+        // Wrapped MathInput shows all its text: past its top or bottom the first or last row is
+        // selected to the column under the pointer, with no trailing frames.
         {
             let mut app = TestAppContext::single();
             let text = "x+1 ".repeat(120);
@@ -1273,12 +1274,15 @@ mod tests {
             cx.update(|w, cx| w.draw(cx).clear(cx));
             drag(cx, point(px(80.0), px(100.0)), point(px(80.0), px(-40.0)));
             assert_eq!(frame(cx, 16), 0, "MathInput grows with content: no edge frame upward");
-            assert_eq!(cx.update(|_, cx| math.read(cx).buf.head), 0, "MathInput drag above top selects to start");
-            cx.simulate_mouse_up(point(px(80.0), px(-40.0)), Left, Modifiers::default());
-            drag(cx, point(px(80.0), px(100.0)), point(px(80.0), px(900.0)));
+            // Every glyph is 9.6 px wide here: 80 px is the ninth.
+            assert_eq!(cx.update(|_, cx| math.read(cx).buf.head), 8, "MathInput drag above top keeps the column");
+            cx.simulate_mouse_move(point(px(-40.0), px(-40.0)), Some(Left), Modifiers::default());
+            assert_eq!(cx.update(|_, cx| math.read(cx).buf.head), 0, "MathInput drag past the top left corner selects to start");
+            cx.simulate_mouse_up(point(px(-40.0), px(-40.0)), Left, Modifiers::default());
+            drag(cx, point(px(80.0), px(100.0)), point(px(900.0), px(900.0)));
             assert_eq!(frame(cx, 16), 0, "MathInput grows with content: no edge frame downward");
-            assert_eq!(cx.update(|_, cx| math.read(cx).buf.head), len, "MathInput drag below bottom selects to end");
-            cx.simulate_mouse_up(point(px(80.0), px(900.0)), Left, Modifiers::default());
+            assert_eq!(cx.update(|_, cx| math.read(cx).buf.head), len, "MathInput drag past the bottom right corner selects to end");
+            cx.simulate_mouse_up(point(px(900.0), px(900.0)), Left, Modifiers::default());
         }
     }
 
