@@ -829,31 +829,32 @@ impl LocNode {
             .rev()
             .map(|(i, n)| (TextPath::top(base_block + i), n))
             .collect();
-        while let Some((path, node)) = stack.pop() {
-            match node {
+        while let Some((path, mut node)) = stack.pop() {
+            // `LocNode` has a `Drop`, so its children are taken out, not moved.
+            match &mut node {
                 LocNode::None => {}
                 LocNode::Leaf(off, kind) => {
-                    out.entry((line_of(off), kind)).or_insert(path);
+                    out.entry((line_of(*off), *kind)).or_insert(path);
                 }
                 LocNode::Details(off, children) => {
                     let mut sum = path.clone();
                     sum.steps.push(Step::Details(0));
-                    out.entry((line_of(off), BlockRefKind::DetailsSummary)).or_insert(sum);
-                    for (i, c) in children.into_iter().enumerate().rev() {
+                    out.entry((line_of(*off), BlockRefKind::DetailsSummary)).or_insert(sum);
+                    for (i, c) in std::mem::take(children).into_iter().enumerate().rev() {
                         let mut cp = path.clone();
                         cp.steps.push(Step::Details(i));
                         stack.push((cp, c));
                     }
                 }
                 LocNode::Quote(children) => {
-                    for (i, c) in children.into_iter().enumerate().rev() {
+                    for (i, c) in std::mem::take(children).into_iter().enumerate().rev() {
                         let mut cp = path.clone();
                         cp.steps.push(Step::Quote(i));
                         stack.push((cp, c));
                     }
                 }
                 LocNode::List(items) => {
-                    for (ii, item) in items.into_iter().enumerate().rev() {
+                    for (ii, item) in std::mem::take(items).into_iter().enumerate().rev() {
                         for (bi, c) in item.into_iter().enumerate().rev() {
                             let mut cp = path.clone();
                             cp.steps.push(Step::List(ii, bi));
@@ -862,7 +863,7 @@ impl LocNode {
                     }
                 }
                 LocNode::Columns(cols) => {
-                    for (ci, col) in cols.into_iter().enumerate().rev() {
+                    for (ci, col) in std::mem::take(cols).into_iter().enumerate().rev() {
                         for (bi, c) in col.into_iter().enumerate().rev() {
                             let mut cp = path.clone();
                             cp.steps.push(Step::Column(ci, bi));
