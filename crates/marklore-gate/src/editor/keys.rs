@@ -15,7 +15,7 @@ impl Editor {
         let whole = self.node_selection() == Some(None);
         if !self.editable
             || self.marked.is_some()
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
             || self.node_selected().is_some()
@@ -1256,7 +1256,7 @@ impl EntityInputHandler for Editor {
             self.commit_pending_source(cx);
         }
         if !self.editable
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
             || self.prop_card.editing.is_some()
@@ -1328,7 +1328,7 @@ impl EntityInputHandler for Editor {
             self.commit_pending_source(cx);
         }
         if !self.editable
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
             || self.prop_card.editing.is_some()

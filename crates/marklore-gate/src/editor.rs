@@ -220,8 +220,7 @@ pub struct Editor {
     pub(crate) prop_key_input: Entity<crate::find::FindInput>,
     pub(crate) prop_value_input: Entity<crate::find::FindInput>,
     pub(crate) modal_dialog: Option<crate::dialog::ModalDialog>,
-    /// Still `pub(crate)` because `export_ui.rs` and `tabbar_ext.rs` (other branches) write it directly.
-    pub(crate) shell_modal_open: bool,
+    shell_modal_open: bool,
     pub(crate) chrome_insets: Rc<std::cell::Cell<crate::shell_style::ChromeInsets>>,
     pub(crate) note_top_inset: Pixels,
     pub(crate) dialog_focus: crate::dialog::DialogFocus,
@@ -811,23 +810,23 @@ impl Editor {
         cx.emit(event);
     }
 
-    pub(crate) fn set_shell_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.shell_modal_open = open;
-        cx.notify();
+    pub(crate) fn shell_modal_open(&self) -> bool { self.shell_modal_open }
+
+    pub(crate) fn sync_shell_modal(&mut self, open: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if open && !self.shell_modal_open && let Some(window) = window {
+            self.leave_tab(window, cx);
+        }
+        if self.shell_modal_open != open {
+            self.shell_modal_open = open;
+            cx.notify();
+        }
     }
 
-    pub(crate) fn begin_shell_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_tab(window, cx);
-        self.shell_modal_open = true;
-        cx.notify();
+    pub(crate) fn has_own_l3_modal(&self) -> bool {
+        self.modal_dialog.is_some() || self.backlinks.repair_dialog.is_some() || self.diagram_viewer.is_some()
     }
 
-    pub(crate) fn has_l3_modal(&self) -> bool {
-        self.shell_modal_open
-            || self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.toolbar.form.is_some()
-    }
+    pub(crate) fn has_l3_modal(&self) -> bool { self.shell_modal_open || self.has_own_l3_modal() }
 
     pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);

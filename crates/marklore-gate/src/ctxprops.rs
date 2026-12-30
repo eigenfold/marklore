@@ -113,9 +113,8 @@ pub fn with_property_entries(
     has_front: bool,
     can_add_defaults: bool,
     editable: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
-    let disabled = !editable || composing;
+    let disabled = !editable;
     let mut extra = Vec::new();
     if !has_front {
         extra.push(MenuEntry::Item {
@@ -800,11 +799,11 @@ mod tests {
         };
 
         // Heading with link + no front matter
-        let items = build_entries_with_link(true, false, true, false, Some(&target), false);
+        let items = build_entries_with_link(true, false, true, Some(&target), false);
         let items = with_anchor_entry(items, Some(&anchor), false);
-        let items = with_table_entries(items, false, true, false);
-        let items = with_image_entry(items, false, true, false);
-        let items = with_property_entries(items, false, true, true, false);
+        let items = with_table_entries(items, false, true);
+        let items = with_image_entry(items, false, true);
+        let items = with_property_entries(items, false, true, true);
         assert_eq!(
             labels(&items),
             [
@@ -828,11 +827,11 @@ mod tests {
         );
 
         // Plain heading (no link) + partial front matter
-        let items = build_entries_with_link(true, false, true, false, None, false);
+        let items = build_entries_with_link(true, false, true, None, false);
         let items = with_anchor_entry(items, Some(&anchor), false);
-        let items = with_table_entries(items, false, true, false);
-        let items = with_image_entry(items, false, true, false);
-        let items = with_property_entries(items, true, true, true, false);
+        let items = with_table_entries(items, false, true);
+        let items = with_image_entry(items, false, true);
+        let items = with_property_entries(items, true, true, true);
         assert_eq!(
             labels(&items),
             [
@@ -852,10 +851,10 @@ mod tests {
         );
 
         // Full front matter (all defaults present) -> no property entries
-        let items = build_entries_with_link(true, false, true, false, None, false);
-        let items = with_table_entries(items, false, true, false);
-        let items = with_image_entry(items, false, true, false);
-        let items = with_property_entries(items, true, false, true, false);
+        let items = build_entries_with_link(true, false, true, None, false);
+        let items = with_table_entries(items, false, true);
+        let items = with_image_entry(items, false, true);
+        let items = with_property_entries(items, true, false, true);
         assert_eq!(
             labels(&items),
             ["插入表格", "插入图片", "---", "剪切", "复制", "粘贴", "---", "全选"]
@@ -872,9 +871,9 @@ mod tests {
             },
             has_file: false,
         };
-        let items = build_entries_with_link(false, false, true, false, None, false);
+        let items = build_entries_with_link(false, false, true, None, false);
         let items = with_anchor_entry(items, Some(&unsaved), false);
-        let items = with_property_entries(items, false, true, false, false);
+        let items = with_property_entries(items, false, true, false);
         assert_eq!(
             disableds(&items),
             [
@@ -892,11 +891,10 @@ mod tests {
         assert_eq!(step_selection(&items, Some(6), true), Some(6));
 
         let editable_items = with_property_entries(
-            build_entries_with_link(true, false, true, false, None, false),
+            build_entries_with_link(true, false, true, None, false),
             false,
             true,
             true,
-            false,
         );
         assert!(find_entry_by_name(&editable_items, "添加属性").is_some());
         assert!(find_entry_by_name(&editable_items, "添加默认属性").is_some());

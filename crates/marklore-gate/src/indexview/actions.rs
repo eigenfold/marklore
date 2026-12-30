@@ -1264,7 +1264,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     window.focus(&fh, cx);
     let id = input.entity_id();
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, move |e, w, cx| {
-        if e.modal_dialog.is_none() && e.title_edit().is_some_and(|f| f.input().entity_id() == id) {
+        if !e.has_l3_modal() && e.title_edit().is_some_and(|f| f.input().entity_id() == id) {
             actions::hand_in_index_title(e, false, Some(w), cx);
         }
     });

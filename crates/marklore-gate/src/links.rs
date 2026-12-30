@@ -922,7 +922,7 @@ impl Editor {
             || self.dragging
             || ev.pressed_button.is_some()
             || self.ctx_menu.is_some()
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.find_bar_bounds().is_some_and(|b| b.contains(&ev.position))
             || !self.list.viewport_bounds().contains(&ev.position)

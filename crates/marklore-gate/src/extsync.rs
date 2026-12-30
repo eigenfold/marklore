@@ -1661,7 +1661,7 @@ impl Shell {
     /// "另存我的副本": opens Save As prefilled with the note's folder and name,
     /// as Electron's `save(true, doc)` (`src/document-sync.js:187-189`).
     pub(crate) fn conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_l3_modal(cx) || self.tree_dialog.is_some() {
+        if self.blocks_shell_keys(cx) {
             return;
         }
         let Some(ix) = self.active else { return };

@@ -307,7 +307,7 @@ impl Shell {
 
     /// The toolbar Export button opens the export dialog directly.
     pub(crate) fn export_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting {
+        if self.export_dialog_blocked(cx) {
             return;
         }
         self.tree_menu = None;
@@ -595,8 +595,8 @@ impl Shell {
 
     /// Whether a question, the settings or a running export keep the export
     /// dialog from opening.
-    fn export_dialog_blocked(&self) -> bool {
-        self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting
+    fn export_dialog_blocked(&self, cx: &gpui::App) -> bool {
+        self.blocks_shell_keys(cx) || self.exporting
     }
 
     fn open_multi_export_dialog(
@@ -605,7 +605,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.export_dialog_blocked() {
+        if self.export_dialog_blocked(cx) {
             return;
         }
         self.tree_menu = None;
@@ -615,8 +615,6 @@ impl Shell {
         if let Some(ed) = self.editor() {
             ed.update(cx, |e, cx| {
                 e.leave_tab(window, cx);
-                e.shell_modal_open = true;
-                cx.notify();
             });
         }
         let open_drafts = self.collect_open_drafts(cx);
@@ -672,10 +670,11 @@ impl Shell {
             )
         });
         let shell_focus = self.focus.clone();
+        self.set_multi_export(Some(dlg.clone()));
+        self.sync_shell_modal_open(Some(window), cx);
         dlg.update(cx, |d, cx| {
             d.focus.sync(true, &shell_focus, window, cx);
         });
-        self.set_multi_export(Some(dlg));
         cx.notify();
     }
 
@@ -747,7 +746,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.export_dialog_blocked() {
+        if self.export_dialog_blocked(cx) {
             return;
         }
         let Some(group_name) = self
@@ -813,7 +812,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.export_dialog_blocked() {
+        if self.export_dialog_blocked(cx) {
             return;
         }
         let roots = self.roots();
@@ -860,13 +859,10 @@ impl Shell {
             dlg.update(cx, |d, cx| {
                 d.focus.sync(false, &fallback, window, cx);
             });
-            if let Some(ed) = self.editor() {
-                ed.update(cx, |e, cx| {
-                    e.shell_modal_open = false;
-                    cx.notify();
-                });
+            self.sync_shell_modal_open(None, cx);
+            if !self.has_l3_modal(cx) {
+                self.restore_focus(window, cx);
             }
-            self.restore_focus(window, cx);
             if let Some(msg) = toast {
                 self.show_toast(msg, false, cx);
             }

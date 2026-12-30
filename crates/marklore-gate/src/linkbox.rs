@@ -233,7 +233,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_format() || self.marked.is_some() || self.modal_dialog.is_some() {
+        if !self.can_format() || self.marked.is_some() || self.has_l3_modal() {
             return false;
         }
         ensure_keys_bound(cx);

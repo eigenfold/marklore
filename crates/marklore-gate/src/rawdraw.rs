@@ -386,7 +386,7 @@ fn register_raw_mark_clicks(
                 cx.stop_propagation();
                 *click.pressed.borrow_mut() = Some(id);
                 click.editor.update(cx, |ed, cx| {
-                    if !ed.shell_modal_open && (ed.anchor.is_some() || ed.cells.sel.is_some()) {
+                    if !ed.has_l3_modal() && (ed.anchor.is_some() || ed.cells.sel.is_some()) {
                         ed.anchor = None;
                         ed.cells.sel = None;
                         cx.notify();
@@ -409,7 +409,7 @@ fn register_raw_mark_clicks(
             if click.pressed.borrow().as_deref() == Some(id.as_str()) {
                 *click.pressed.borrow_mut() = None;
                 let ed = click.editor.read(cx);
-                if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
+                if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.has_l3_modal() {
                     let shell = ed.ai_marks.shell.clone();
                     crate::aimarks::EditorMarks::open(shell, id, window, cx);
                 }

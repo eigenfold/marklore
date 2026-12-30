@@ -85,7 +85,6 @@ pub fn with_image_entry(
     mut items: Vec<MenuEntry>,
     in_table: bool,
     editable: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
     if in_table {
         return items;
@@ -95,7 +94,7 @@ pub fn with_image_entry(
         label: t("插入图片"),
         shortcut: "",
         action: CtxAction::InsertImage,
-        disabled: !editable || composing,
+        disabled: !editable,
     };
     let at = items
         .iter()
@@ -1101,9 +1100,9 @@ mod tests {
 
     #[test]
     fn context_menu_includes_insert_image_outside_tables() {
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let with_tbl = with_table_entries(base.clone(), false, true, false);
-        let items = with_image_entry(with_tbl, false, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let with_tbl = with_table_entries(base.clone(), false, true);
+        let items = with_image_entry(with_tbl, false, true);
         let labels: Vec<&str> = items
             .iter()
             .map(|e| match e {
@@ -1115,8 +1114,8 @@ mod tests {
         assert_eq!(find_entry_by_name(&items, "插入图片"), Some(1));
         assert_eq!(find_entry_by_name(&items, "insert-image"), Some(1));
 
-        let in_tbl = with_table_entries(base, true, true, false);
-        let in_tbl_with_img = with_image_entry(in_tbl.clone(), true, true, false);
+        let in_tbl = with_table_entries(base, true, true);
+        let in_tbl_with_img = with_image_entry(in_tbl.clone(), true, true);
         assert_eq!(in_tbl_with_img.len(), in_tbl.len());
     }
 

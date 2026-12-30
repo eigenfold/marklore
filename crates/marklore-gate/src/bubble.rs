@@ -693,7 +693,7 @@ impl Editor {
             && self.sel().is_some()
             && self.marked.is_none()
             && !self.smooth_scroll.is_animating()
-            && self.modal_dialog.is_none()
+            && !self.has_l3_modal()
             && self.ctx_menu.is_none()
             && self.link_box.is_none()
             // One transient popup per selection: the picker replaces the bubble.

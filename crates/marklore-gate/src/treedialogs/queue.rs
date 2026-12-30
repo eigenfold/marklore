@@ -1400,9 +1400,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 SaveAfter::None => {}
                                 SaveAfter::ConfirmClose(ac) => {
                                     shell.dialog_focus.sync(false, &shell.focus, window, cx);
-                                    if let Some(editor) = shell.editor() {
-                                        editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-                                    }
+                                    shell.sync_shell_modal_open(None, cx);
                                     finish_after_close(shell, cur_ix, Some(ac), draft_unchanged, defer_window_close, window, cx);
                                 }
                                 SaveAfter::SaveAsClose(ac, focus) if cur_ix.is_some() => {
@@ -1434,6 +1432,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                             id: shell.tabs[cur_ix].id,
                                             after: ac,
                                         });
+                                        shell.sync_shell_modal_open(Some(window), cx);
                                         cx.notify();
                                     }
                                     SaveAfter::SaveAsClose(_, focus) => {

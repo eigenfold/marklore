@@ -583,7 +583,7 @@ pub(crate) fn defer_library_menu(
 ) {
     window.defer(cx, move |w, cx| {
         let _ = owner.update(cx, |s, cx| {
-            if s.has_l3_modal(cx) || s.tree_dialog.is_some() || s.library_root_for(&path).is_none() {
+            if s.blocks_shell_keys(cx) || s.library_root_for(&path).is_none() {
                 return;
             }
             let top = s.tree.as_ref().is_some_and(|t| t.roots.index_of(&path).is_some());
@@ -1480,15 +1480,7 @@ impl Shell {
             self.tab_ext.menu = None;
             self.hide_tab_preview(None, cx);
         }
-        if let Some(ed) = self.editor().cloned() {
-            ed.update(cx, |e, cx| {
-                if open {
-                    e.begin_shell_modal(window, cx);
-                } else {
-                    e.set_shell_modal_open(false, cx);
-                }
-            });
-        }
+        self.sync_shell_modal_open(open.then_some(window), cx);
     }
 
     /// A link question owns the queue head and can leave only by an answer

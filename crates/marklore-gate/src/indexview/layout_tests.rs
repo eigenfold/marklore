@@ -1205,13 +1205,13 @@ mod suite {
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_find(w, cx)));
         draw_title_frame(vcx);
 
-        // 3. Toolbar form open: `has_l3_modal` is true and Save As must not steal focus.
+        // 3. Toolbar form open: not L3 modal, yet Save As must not steal focus.
         vcx.update(|w, cx| {
             let field = ed.read(cx).title_edit().unwrap().input().read(cx).focus_handle(cx);
             w.focus(&field, cx);
             shell.update(cx, |s, cx| s.save_as_dialog(0, None, w, cx));
             ed.update(cx, |e, cx| e.open_table_form(w, cx));
-            assert!(shell.read(cx).has_l3_modal(cx));
+            assert!(!shell.read(cx).has_l3_modal(cx));
             w.blur(cx);
         });
         vcx.simulate_new_path_selection(|_| Some(copy.clone()));

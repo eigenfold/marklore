@@ -197,7 +197,7 @@ impl BlockHost for EditorHost<'_> {
                 popup: ed.ai_marks.popup.clone(),
                 rects: ed.ai_marks.raw_rects.clone(),
                 pressed: ed.ai_marks.pressed_raw.clone(),
-                has_dialog: ed.shell_modal_open || ed.modal_dialog.is_some(),
+                has_dialog: ed.has_l3_modal(),
             }),
             table_hits: Some(&ed.table_hits),
             note: ed.note_table(path),
@@ -933,7 +933,7 @@ impl Render for Editor {
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
-        if self.shell_modal_open {
+        if self.has_l3_modal() {
             self.clear_pressed_mark();
         }
         self.queue_caret_reveal();
@@ -1160,7 +1160,7 @@ impl Render for Editor {
                                     e.list.viewport_bounds(),
                                     e.ctx_menu.is_some(),
                                     e.has_dismissible_float(cx),
-                                    e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.diagram_viewer.is_some(),
+                                    e.has_l3_modal(),
                                 )
                             };
                             if has_dialog {
@@ -1277,7 +1277,7 @@ impl Render for Editor {
                             if zoomer.read(cx).preview_contains(ev.position, cx) {
                                 return;
                             }
-                            if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
+                            if zoomer.read(cx).has_l3_modal() {
                                 cx.stop_propagation();
                                 return;
                             }

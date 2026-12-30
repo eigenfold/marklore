@@ -2260,8 +2260,7 @@ impl Editor {
 
     pub(crate) fn click_editor_blank(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview_paint_is_stale()
-            || self.modal_dialog.is_some()
-            || self.shell_modal_open
+            || self.has_l3_modal()
             || self.preview_overlay_contains(ev.position, cx)
             || self.section_rail_contains(ev.position)
         {

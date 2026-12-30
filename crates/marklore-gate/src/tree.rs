@@ -2039,16 +2039,13 @@ impl Shell {
                     })
             }
             ContentsSurface::LinkPicker => {
-                !self.has_shell_modal(cx)
+                !self.has_l3_modal(cx)
                     && self.tree_menu.is_none()
                     && self.tab_ext.menu.is_none()
                     && self.editor().is_some_and(|ed| {
                         let e = ed.read(cx);
                         e.link_picker.open
                             && !e.dragging
-                            && !e.shell_modal_open
-                            && e.modal_dialog.is_none()
-                            && e.backlinks.repair_dialog.is_none()
                             && e.ctx_menu.is_none()
                             && !e.breadcrumb.has_open_menu()
                             && (e.toolbar.is_link_form() || (e.link_box.is_some() && e.toolbar.form.is_none()))
@@ -2062,8 +2059,7 @@ impl Shell {
                         let e = ed.read(cx);
                         e.backlinks.repair_dialog.is_some()
                             && !e.dragging
-                            && !e.shell_modal_open
-                            && e.modal_dialog.is_none()
+                            && e.modal_dialog.is_none() && e.diagram_viewer.is_none()
                             && e.toolbar.form.is_none()
                             && e.ctx_menu.is_none()
                     })
@@ -2076,7 +2072,6 @@ impl Shell {
                         let e = ed.read(cx);
                         e.breadcrumb.has_open_menu()
                             && !e.dragging
-                            && !e.has_l3_modal()
                             && e.ctx_menu.is_none()
                             && e.link_box.is_none()
                     })

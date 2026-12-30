@@ -408,9 +408,7 @@ fn trimmed_source_span(source_text: &str, r: Range<usize>) -> Range<usize> {
 }
 
 fn preview_dblclick_excluded(ed: &Editor, pos: Point<Pixels>, cx: &App) -> bool {
-    if ed.modal_dialog.is_some()
-        || ed.backlinks.repair_dialog.is_some()
-        || ed.diagram_viewer.is_some()
+    if ed.has_l3_modal()
         || ed.find_bar_bounds().is_some_and(|b| b.contains(&pos))
         || ed.link_box_bounds().is_some_and(|b| b.contains(&pos))
         || ed.link_picker_bounds().is_some_and(|b| b.contains(&pos))

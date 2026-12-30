@@ -1631,10 +1631,22 @@ mod render_io {
         stays_closed(vcx);
 
         hover_first(vcx);
-        vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_shell_modal_open(true, cx)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.open_dialog(
+                crate::dialog::ModalDialog {
+                    title: "Test".into(),
+                    message: "Modal".into(),
+                    buttons: Vec::new(),
+                    default_ix: 0,
+                    cancel_ix: 0,
+                },
+                w,
+                cx,
+            );
+        }));
         stays_closed(vcx);
-        vcx.update(|_, cx| ed.update(cx, |e, cx| {
-            e.set_shell_modal_open(false, cx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.close_dialog(w, cx);
             let target = &mut e.backlinks.targets[0];
             let entries = &mut target.groups[0].1;
             let entry = entries[0].clone();

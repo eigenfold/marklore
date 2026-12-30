@@ -530,7 +530,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable || self.modal_dialog.is_some() {
+        if !self.editable || self.has_l3_modal() {
             return;
         }
         self.clear_index_focus();
@@ -587,7 +587,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editable || self.modal_dialog.is_some() {
+        if !self.editable || self.has_l3_modal() {
             return;
         }
         self.clear_index_focus();
@@ -698,7 +698,7 @@ impl Editor {
     }
 
     pub(crate) fn start_add_prop(&mut self, block: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable || self.modal_dialog.is_some() {
+        if !self.editable || self.has_l3_modal() {
             return;
         }
         self.clear_index_focus();
