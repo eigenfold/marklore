@@ -3,8 +3,6 @@
 //! `desktop/settings-schema.mjs` and `src/typography.js`.
 
 use std::path::{Path, PathBuf};
-#[cfg(not(test))]
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -27,30 +25,6 @@ pub const UI_SIZE_MIN: u16 = 10;
 pub const UI_SIZE_MAX: u16 = 16;
 pub const UI_SIZE_DEFAULT: u16 = 12;
 pub const PROPERTY_TEMPLATE_MAX_UTF16: usize = 2000;
-
-#[cfg(not(test))]
-static WIDE_COLUMN_BITS: AtomicU32 = AtomicU32::new(0);
-// In tests, of the thread's own window, like `CURRENT`.
-#[cfg(test)]
-thread_local! {
-    static WIDE_COLUMN_PX: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-}
-
-pub(crate) fn set_wide_column_px(px: f32) {
-    let clamped = if px.is_finite() && px > 0.0 { px } else { 0.0 };
-    #[cfg(not(test))]
-    WIDE_COLUMN_BITS.store(clamped.to_bits(), Ordering::Relaxed);
-    #[cfg(test)]
-    WIDE_COLUMN_PX.set(clamped);
-}
-
-pub(crate) fn wide_column_px() -> f32 {
-    #[cfg(not(test))]
-    let px = f32::from_bits(WIDE_COLUMN_BITS.load(Ordering::Relaxed));
-    #[cfg(test)]
-    let px = WIDE_COLUMN_PX.get();
-    px
-}
 
 /// What a wide column fills of a note's pane `pane_w` wide.
 pub(crate) fn wide_column_in(pane_w: f32) -> f32 {
@@ -1551,7 +1525,7 @@ impl Settings {
     }
 
     pub fn column_width_px(&self, note_size: f32) -> f32 {
-        self.column_width_in(note_size, wide_column_px())
+        self.column_width_in(note_size, 0.0)
     }
 
     /// The text column where a wide one has `wide_px` (`wide_column_in`; 0 while unknown).
@@ -3264,12 +3238,10 @@ mod tests {
         assert!(bom_parsed.wide);
         assert!(bom_parsed.serialize().contains("wide=true\n"));
 
-        set_wide_column_px(1080.0);
         assert_eq!(s.narrow_column_width_px(16.0), 680.0);
-        assert_eq!(s.column_width_px(16.0), 680.0);
+        assert_eq!(s.column_width_in(16.0, 1080.0), 680.0);
         s.wide = true;
-        assert_eq!(s.column_width_px(16.0), 1080.0);
-        set_wide_column_px(0.0);
+        assert_eq!(s.column_width_in(16.0, 1080.0), 1080.0);
     }
 
     #[test]

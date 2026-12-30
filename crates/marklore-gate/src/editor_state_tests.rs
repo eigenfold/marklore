@@ -1104,7 +1104,7 @@ mod drag {
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.reveal_find_match_at("number 5 ", None, w, cx)));
             vcx.run_until_parked();
             let before = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
-            vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_current_match(w, cx)));
             vcx.run_until_parked();
             let after = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
             assert_ne!(after.0, before.0);
@@ -1659,7 +1659,7 @@ mod drag {
             assert_eq!((content, content - shown - offset), (px(4_194_320.0), px(rest)));
             vcx.update(|w, cx| match motion {
                 "a wheel" => smooth.scroll_by(rest, w, cx),
-                "the caret" => smooth.scroll_by_caret(rest, w, cx),
+                "the caret" => smooth.scroll_by_caret(rest, None, w, cx),
                 _ => {
                     smooth.hold_thumb(0.5);
                     smooth.drag_thumb(1.0, w, cx);
@@ -2966,6 +2966,8 @@ mod drag {
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
         vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
         vcx.update(|_, cx| {
             let e = ed.read(cx);
             for ix in 1..second_head {

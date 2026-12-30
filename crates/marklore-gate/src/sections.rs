@@ -75,12 +75,24 @@ pub(crate) fn block_has_diagram(block: &Block) -> bool {
     }
 }
 
-fn is_footnote_def_block(block: &Block) -> bool {
-    matches!(
+/// Returns the last index in `0..len` that is drawn (not undrawn).
+pub(crate) fn last_visible_row(len: usize, is_undrawn: impl Fn(usize) -> bool) -> Option<usize> {
+    (0..len).rev().find(|&ix| !is_undrawn(ix))
+}
+
+fn is_hidden_fn(view: &EstimateView<'_>, block: &Block, path: &TextPath) -> bool {
+    crate::blockdraw::is_hidden_footnote_def_in(
+        view.hidden_footnotes,
+        view.hidden_footnotes.is_some(),
         block,
-        Block::Raw { kind: RawKind::Other, source, .. }
-            if marklore_core::footnotes::is_footnote_def_source(source)
+        path,
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of list items visited during height estimation (for early-stop tests).
+    static LIST_ITEMS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -788,33 +800,31 @@ pub(crate) fn undrawn_row_height(
     }
 }
 
-/// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
-/// so the scrollbar thumb starts near its true size and position before idle layout
-/// measures every block.
-pub(crate) fn estimate_block_heights(
-    blocks: &[&Block],
+/// Fast O(1)-per-block height estimate for `ListState` hints, reading blocks
+/// directly by index without allocating a slice of references.
+pub(crate) fn estimate_block_heights_by_index<'a>(
+    block_at: impl Fn(usize) -> &'a Block,
     places: &[Place],
-    rows: std::ops::Range<usize>,
-    font_px: f32,
-    line_height: f32,
+    rows: impl IntoIterator<Item = usize>,
+    est: &EstimateStyle,
     row_width: impl Fn(usize, f32) -> f32,
     top_inset: f32,
     bottom_pad: impl Fn(usize) -> f32,
     undrawn: impl Fn(usize, bool) -> Option<Pixels>,
     view: &EstimateView<'_>,
 ) -> Vec<Pixels> {
-    let est = EstimateStyle::current(font_px, line_height);
-    rows.map(|ix| {
-        let place = places.get(ix).copied().unwrap_or_default();
-        if let Some(h) = undrawn(ix, place.anchor) {
-            return h;
-        }
-        let eff_w = row_width(ix, place.indent);
-        let body = block_height_hint_in(blocks[ix], TextPath::top(ix), &est, eff_w, view);
-        let first_pad = if ix == 0 { top_inset } else { 0.0 };
-        px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
-    })
-    .collect()
+    rows.into_iter()
+        .map(|ix| {
+            let place = places.get(ix).copied().unwrap_or_default();
+            if let Some(h) = undrawn(ix, place.anchor) {
+                return h;
+            }
+            let eff_w = row_width(ix, place.indent);
+            let body = block_height_hint_in(block_at(ix), TextPath::top(ix), est, eff_w, view);
+            let first_pad = if ix == 0 { top_inset } else { 0.0 };
+            px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
+        })
+        .collect()
 }
 
 /// How a code block is shown, by its path and optional block identity.
@@ -829,7 +839,8 @@ pub(crate) fn default_details_folded(_: &TextPath, folded: bool) -> bool {
 pub(crate) struct EstimateView<'a> {
     pub code_look: CodeLooks<'a>,
     pub details_folded: &'a dyn Fn(&TextPath, bool) -> bool,
-    pub hide_footnote_defs: bool,
+    /// When `Some`, footnote definitions confirmed by this index are hidden at their inline site.
+    pub hidden_footnotes: Option<&'a marklore_core::footnotes::FootnoteIndex>,
 }
 
 /// A code block as a view that only shows it draws it, on a page of the usual scale.
@@ -848,7 +859,7 @@ pub(crate) fn block_height_hint(
     let view = EstimateView {
         code_look: &look,
         details_folded: &default_details_folded,
-        hide_footnote_defs: false,
+        hidden_footnotes: None,
     };
     block_height_hint_in(block, TextPath::top(0), &est, eff_w, &view)
 }
@@ -897,25 +908,31 @@ fn estimate_list_item(
     view: &EstimateView<'_>,
     limit: Option<f32>,
 ) -> f32 {
+    #[cfg(test)]
+    LIST_ITEMS_VISITED.with(|n| n.set(n.get() + 1));
     let rs = est.reading_style;
     let item = &items[i];
-    let mut total = if i > 0 { list_item_gap(&items[i - 1], item, rs, est.font_px) } else { 0.0 };
-    if item.blocks.is_empty() {
-        total += est.font_px * est.line_height;
-    }
-    for (j, b) in item.blocks.iter().enumerate() {
-        if limit.is_some_and(|l| total >= l) {
-            break;
-        }
-        if j > 0 {
-            total += list_child_gap(&item.blocks[j - 1], b, rs, est.font_px);
-        }
-        path.steps.push(Step::List(i, j));
-        let left = limit.map(|l| (l - total).max(0.0));
-        total += estimate_block_body(b, path, est, inner_w, view, left);
-        path.steps.pop();
-    }
-    total
+    let item_gap = if i > 0 { list_item_gap(&items[i - 1], item, rs, est.font_px) } else { 0.0 };
+    let mut body_h = 0.0f32;
+    crate::blockdraw::for_each_visible_list_child(
+        item,
+        i,
+        path,
+        view.hidden_footnotes,
+        view.hidden_footnotes.is_some(),
+        rs,
+        est.font_px,
+        |_c, b, child_path, gap| {
+            if limit.is_some_and(|l| item_gap + body_h >= l) {
+                return false;
+            }
+            let left = limit.map(|l| (l - item_gap - body_h - gap).max(0.0));
+            let mut cp = child_path.clone();
+            body_h += gap + estimate_block_body(b, &mut cp, est, inner_w, view, left);
+            true
+        },
+    );
+    item_gap + body_h.max(crate::blockdraw::list_item_min_height(est.font_px, est.line_height))
 }
 
 fn estimate_quote(
@@ -934,13 +951,14 @@ fn estimate_quote(
         if limit.is_some_and(|l| total >= l) {
             return total;
         }
-        if view.hide_footnote_defs && is_footnote_def_block(b) {
+        path.steps.push(Step::Quote(j));
+        if is_hidden_fn(view, b, path) {
+            path.steps.pop();
             continue;
         }
         if shown > 0 {
             total += qm.gap;
         }
-        path.steps.push(Step::Quote(j));
         let left = limit.map(|l| (l - total).max(0.0));
         total += estimate_block_body(b, path, est, inner_w, view, left);
         path.steps.pop();
@@ -984,7 +1002,7 @@ fn estimate_block_body(
                 let left = limit.map(|l| (l - total).max(0.0));
                 total += estimate_list_item(items, i, path, est, inner_w, view, left);
             }
-            total.max(font_px * line_height)
+            total.max(crate::blockdraw::list_item_min_height(font_px, line_height))
         }
         Block::Quote(children) => estimate_quote(children, path, est, eff_w, view, limit),
         Block::Details { fold, children } => {
@@ -1007,10 +1025,11 @@ fn estimate_block_body(
                     if limit.is_some_and(|l| total >= l) {
                         break;
                     }
-                    if view.hide_footnote_defs && is_footnote_def_block(b) {
+                    path.steps.push(Step::Details(i));
+                    if is_hidden_fn(view, b, path) {
+                        path.steps.pop();
                         continue;
                     }
-                    path.steps.push(Step::Details(i));
                     let left = limit.map(|l| (l - total - gap).max(0.0));
                     total += gap + estimate_block_body(b, path, est, inner_w, view, left);
                     path.steps.pop();
@@ -1035,18 +1054,19 @@ fn estimate_block_body(
                 let mut h = 0.0f32;
                 let mut below = 0.0f32;
                 let mut first_shown = true;
-                let last_shown = c
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, b)| !(view.hide_footnote_defs && is_footnote_def_block(b)))
-                    .map(|(bi, _)| bi);
+                let last_shown = c.blocks.iter().enumerate().rev().find_map(|(bi, b)| {
+                    path.steps.push(Step::Column(ci, bi));
+                    let hidden = is_hidden_fn(view, b, path);
+                    path.steps.pop();
+                    (!hidden).then_some(bi)
+                });
                 for (bi, b) in c.blocks.iter().enumerate() {
                     if col_limit.is_some_and(|l| h >= l) {
                         break;
                     }
-                    if view.hide_footnote_defs && is_footnote_def_block(b) {
+                    path.steps.push(Step::Column(ci, bi));
+                    if is_hidden_fn(view, b, path) {
+                        path.steps.pop();
                         continue;
                     }
                     let (above, after, image) =
@@ -1055,7 +1075,6 @@ fn estimate_block_body(
                         h += above.max(below);
                     }
                     first_shown = false;
-                    path.steps.push(Step::Column(ci, bi));
                     let left = col_limit.map(|l| (l - h).max(0.0));
                     h += estimate_block_body(b, path, est, cw, view, left);
                     path.steps.pop();
@@ -1105,7 +1124,7 @@ fn estimate_block_body(
             },
             RawKind::Other => {
                 if marklore_core::footnotes::is_footnote_def_source(source) {
-                    if view.hide_footnote_defs {
+                    if is_hidden_fn(view, block, path) {
                         0.0
                     } else {
                         crate::blockdraw::footnote_def_height(source, font_px, eff_w)
@@ -1202,9 +1221,9 @@ fn estimate_inlines_walk(
 #[cfg(test)]
 mod tests {
     use super::{
-        EstimateStyle, EstimateView, block_height_hint, block_height_hint_in, default_details_folded,
-        estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint_in, places,
-        read_only_code,
+        EstimateStyle, EstimateView, LIST_ITEMS_VISITED, block_height_hint, block_height_hint_in,
+        default_details_folded, estimate_block_heights_by_index, list_child_gap, list_item_gap,
+        list_item_height_hint_in, places, read_only_code,
     };
     use crate::rawdraw::codetoolbar::CodeLook;
     use marklore_core::codeblock::CodeBlock;
@@ -1291,7 +1310,7 @@ mod tests {
             let view = EstimateView {
                 code_look: &look,
                 details_folded: &default_details_folded,
-                hide_footnote_defs: false,
+                hidden_footnotes: None,
             };
             block_height_hint_in(&Block::raw(source.to_string(), RawKind::Code), TextPath::top(0), &est, 680.0, &view)
         };
@@ -1328,7 +1347,7 @@ mod tests {
                     let view = EstimateView {
                         code_look: &look,
                         details_folded: &default_details_folded,
-                        hide_footnote_defs: false,
+                        hidden_footnotes: None,
                     };
                     [0, 1].map(|i| {
                         block_height_hint_in(&refs[i], TextPath::top(i), &est, 680.0, &view)
@@ -1409,18 +1428,18 @@ mod tests {
 
         let blocks = [&short_h, &long_p, &code, &table, &math, &list, &folded, &open];
         let p = places(&blocks, 16.0);
+        let est = EstimateStyle::current(16.0, 1.7);
         let look = read_only_code(16.0);
         let view = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: false,
+            hidden_footnotes: None,
         };
-        let h = estimate_block_heights(
-            &blocks,
+        let h = estimate_block_heights_by_index(
+            |ix| blocks[ix],
             &p,
             0..blocks.len(),
-            16.0,
-            1.7,
+            &est,
             |_, indent| (680.0 - indent).max(120.0),
             0.0,
             |_| 0.0,
@@ -1454,30 +1473,29 @@ mod tests {
         let d = para("Trailing footnote carrier.");
         let blocks = [&a, &b, &c, &d];
         let p = places(&blocks, 16.0);
+        let est = EstimateStyle::current(16.0, 1.7);
         let look = read_only_code(16.0);
         let view = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: false,
+            hidden_footnotes: None,
         };
-        let h_no_pad = estimate_block_heights(
-            &blocks,
+        let h_no_pad = estimate_block_heights_by_index(
+            |ix| blocks[ix],
             &p,
             0..blocks.len(),
-            16.0,
-            1.7,
+            &est,
             |_, indent| (680.0 - indent).max(120.0),
             0.0,
             |_| 0.0,
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
             &view,
         );
-        let h_padded = estimate_block_heights(
-            &blocks,
+        let h_padded = estimate_block_heights_by_index(
+            |ix| blocks[ix],
             &p,
             0..blocks.len(),
-            16.0,
-            1.7,
+            &est,
             |_, indent| (680.0 - indent).max(120.0),
             40.0,
             |ix| if ix == 3 { 80.0 } else { 0.0 },
@@ -1640,7 +1658,7 @@ mod tests {
         let view = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: false,
+            hidden_footnotes: None,
         };
         let hint = |i: usize| list_item_height_hint_in(&items, i, TextPath::top(0), &est, 680.0, &view);
         let line = hint(0);
@@ -1674,15 +1692,17 @@ mod tests {
     fn quote_columns_and_raw_arms_match_drawing_owners() {
         let est = EstimateStyle::current(16.0, 1.7);
         let look = read_only_code(16.0);
+        let doc = marklore_core::Document::open("See [^1].\n\n[^1]: Used footnote.\n\n[^99]: Unused footnote.\n");
+        let fn_index = marklore_core::footnotes::FootnoteIndex::build(&doc);
         let shown_fns = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: false,
+            hidden_footnotes: None,
         };
         let hidden_fns = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: true,
+            hidden_footnotes: Some(&fn_index),
         };
 
         // Quote uses quote_metrics padding and gap (same for Block::Quote and RawKind::Quote).
@@ -1703,16 +1723,38 @@ mod tests {
         let expected_col = 16.0 * 1.7 * 2.0 + 16.0;
         assert!((ch - expected_col).abs() < 0.1, "columns: {ch} vs {expected_col}");
 
-        // IndexRun takes 0; Other footnote def respects hide_footnote_defs; plain Other uses raw_source_height.
+        // IndexRun takes 0; Other footnote def hides only when confirmed by FootnoteIndex; plain Other uses raw_source_height.
         let idx_run = Block::raw("<!-- index -->", RawKind::IndexRun);
         assert_eq!(super::block_height_hint_in(&idx_run, TextPath::top(0), &est, 600.0, &shown_fns), 0.0);
-        let fn_def = Block::raw("[^1]: Footnote body", RawKind::Other);
-        assert_eq!(super::block_height_hint_in(&fn_def, TextPath::top(0), &est, 600.0, &hidden_fns), 0.0);
-        let fn_h = super::block_height_hint_in(&fn_def, TextPath::top(0), &est, 600.0, &shown_fns);
-        assert!((fn_h - crate::blockdraw::footnote_def_height("[^1]: Footnote body", 16.0, 600.0)).abs() < 0.01);
+        let fn_def = &doc.blocks[1].block;
+        assert_eq!(super::block_height_hint_in(fn_def, TextPath::top(1), &est, 600.0, &hidden_fns), 0.0);
+        let fn_h = super::block_height_hint_in(fn_def, TextPath::top(1), &est, 600.0, &shown_fns);
+        assert!((fn_h - crate::blockdraw::footnote_def_height("[^1]: Used footnote.", 16.0, 600.0)).abs() < 0.01);
+        let unused_fn_def = &doc.blocks[2].block;
+        let unused_h = super::block_height_hint_in(unused_fn_def, TextPath::top(2), &est, 600.0, &hidden_fns);
+        assert_eq!(unused_h, 0.0, "reading draws no definition in its place, referred to or not");
         let other = Block::raw("line1\nline2", RawKind::Other);
         let other_h = super::block_height_hint_in(&other, TextPath::top(0), &est, 600.0, &shown_fns);
         assert!((other_h - crate::rawdraw::raw_source_height("line1\nline2", 16.0, 1.7, 600.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn list_item_skips_hidden_footnote_gap_and_keeps_min_height() {
+        let doc = marklore_core::Document::open("See [^1].\n\n- [^1]: Hidden footnote def.\n");
+        let fn_index = marklore_core::footnotes::FootnoteIndex::build(&doc);
+        let est = EstimateStyle::current(16.0, 1.7);
+        let look = read_only_code(16.0);
+        let view = EstimateView {
+            code_look: &look,
+            details_folded: &default_details_folded,
+            hidden_footnotes: Some(&fn_index),
+        };
+        let Block::List { items, .. } = &doc.blocks[1].block else {
+            panic!("expected list block");
+        };
+        let h = list_item_height_hint_in(items, 0, TextPath::top(1), &est, 600.0, &view);
+        let min_h = crate::blockdraw::list_item_min_height(16.0, 1.7);
+        assert!((h - min_h).abs() < 0.01, "hidden-only list item must keep marker min height: {h} vs {min_h}");
     }
 
     #[test]
@@ -1722,16 +1764,17 @@ mod tests {
         let view = EstimateView {
             code_look: &look,
             details_folded: &default_details_folded,
-            hide_footnote_defs: false,
+            hidden_footnotes: None,
         };
         let items: Vec<ListItem> = (0..200)
             .map(|i| ListItem::new(None, vec![Block::raw(format!("```rust\nlet x = {i};\n```"), RawKind::Code)]))
             .collect();
         let list = Block::List { start: None, marker: '-', tight: false, items };
+        LIST_ITEMS_VISITED.with(|n| n.set(0));
         let capped = super::block_height_hint_capped(&list, TextPath::top(0), &est, 600.0, &view, Some(250.0));
-        let full = super::block_height_hint_in(&list, TextPath::top(0), &est, 600.0, &view);
+        let visited = LIST_ITEMS_VISITED.with(|n| n.get());
         assert!(capped >= 250.0, "capped={capped}");
-        assert!(capped < full * 0.1, "expected early stop well below full={full}, got {capped}");
+        assert!(visited < 20, "expected early stop after visiting few items, visited={visited}");
     }
 
     #[cfg(feature = "shot")]
@@ -1764,141 +1807,477 @@ mod tests {
             }
         }
 
-        #[test]
-        fn offscreen_rows_follow_mode_fold_wrap_and_pane_width() {
-            let mut text = String::new();
-            for i in 0..40 {
-                text.push_str(&format!("Spacer paragraph {i}.\n\n"));
+        struct RestoreSettings(crate::settings::Settings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
             }
-            let code_row = 40usize;
-            let wrap_row = 41usize;
-            let cols_row = 42usize;
-            text.push_str(&format!("```rust\n{}```\n\n", "a\n".repeat(40)));
-            text.push_str(&format!("```rust\n{}\n```\n\n", "w".repeat(200)));
-            text.push_str(
-                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n",
-            );
+        }
 
+        fn init_pane(vcx: &mut VisualTestContext, pane: &Entity<Pane>, width: f32) -> Entity<Editor> {
+            let ed = pane.read_with(vcx, |p, _| p.editor.clone());
+            vcx.simulate_resize(gpui::size(px(width), px(600.0)));
+            draw_frames(vcx, 2);
+            ed
+        }
+
+        fn spacers(count: usize) -> String {
+            (0..count).map(|i| format!("Spacer paragraph {i}.\n\n")).collect()
+        }
+
+        #[test]
+        fn heading_fold_and_unfold_buttons_update_offscreen_estimates() {
+            let mut text = String::from("## FoldMe\n\n");
+            text.push_str(&spacers(60));
+            text.push_str("## After\n\nTail paragraph.\n");
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
-            let (pane, vcx) = cx.add_window_view(|_, cx| {
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
                 let editor = test_editor("Heights.md".into(), &text, cx);
                 editor.read(cx).list.pause_idle_measure(true);
                 Pane { editor, width: 1000.0 }
             });
-            let ed = pane.read_with(vcx, |p, _| p.editor.clone());
-            vcx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let btn = vcx.debug_bounds("section-fold:0").expect("heading fold button painted");
+            vcx.simulate_click(btn.center(), gpui::Modifiers::none());
             draw_frames(vcx, 2);
-
-            // 1. Bare test editor opens in Read mode: off-screen 40-line code block is folded.
-            let read_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("folded code hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(f32::from(e.list.item_span(50).expect("folded row hint").1), 0.0);
+            });
+            let btn2 = vcx.debug_bounds("section-fold:0").expect("heading unfold button painted");
+            vcx.simulate_click(btn2.center(), gpui::Modifiers::none());
             draw_frames(vcx, 2);
-            let read_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("code row measured").size.height));
-            assert!((read_est - read_drawn).abs() <= 24.0, "read folded: est={read_est} drawn={read_drawn}");
+            let est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(50).expect("unfolded hint").1));
+            assert!(est > 10.0, "unfolded off-screen row must have positive estimate: {est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 50, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(50).expect("measured row 50").size.height));
+            assert!((est - drawn).abs() <= 24.0, "unfolded row 50: est={est} drawn={drawn}");
+        }
 
-            // 2. Scroll back to top and switch Read -> Edit: off-screen estimate grows immediately.
+        #[test]
+        fn fold_all_action_updates_offscreen_estimates() {
+            let mut text = String::from("## One\n\n");
+            text.push_str(&spacers(60));
+            text.push_str("## Two\n\n");
+            text.push_str(&spacers(5));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
             vcx.update(|w, cx| {
+                w.activate_window();
+                let f = ed.read(cx).focus.clone();
+                w.focus(&f, cx);
+                w.dispatch_action(Box::new(crate::modes::FoldAll), cx);
+            });
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(f32::from(e.list.item_span(50).expect("folded row 50").1), 0.0);
+                assert_eq!(f32::from(e.list.item_span(63).expect("folded row 63").1), 0.0);
+            });
+        }
+
+        #[test]
+        fn search_opens_heading_and_long_code_and_updates_estimate() {
+            let mut text = String::from("## Hidden\n\n");
+            text.push_str(&spacers(60));
+            let code_row = 61usize;
+            text.push_str(&format!("```rust\n{}let needle_xyz = 1;\n```\n", "a\n".repeat(40)));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            vcx.update(|_, cx| {
                 ed.update(cx, |e, cx| {
-                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                    e.set_mode(Mode::Edit, w, cx);
+                    e.toggle_section(0, cx);
                 });
             });
             draw_frames(vcx, 2);
-            let edit_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("edit code hint").1));
-            assert!(edit_est > read_est + 200.0, "mode switch must unfold off-screen code: read={read_est} edit={edit_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
-            draw_frames(vcx, 2);
-            let edit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("edit code measured").size.height));
-            assert!((edit_est - edit_drawn).abs() <= 24.0, "edit unfolded: est={edit_est} drawn={edit_drawn}");
-
-            // 3. Switch back to Read, unfold row 40 via code_open + reestimate_rows.
+            vcx.update(|_, cx| {
+                assert_eq!(f32::from(ed.read(cx).list.item_span(code_row).expect("folded code").1), 0.0);
+            });
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
+                    e.reveal_find_match_at("needle_xyz", Some((code_row, 0)), w, cx);
+                    e.clear_reading_pin();
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                    e.set_mode(Mode::Read, w, cx);
-                    assert!(e.set_code_open(&TextPath::top(code_row), true));
-                    e.reestimate_rows(Some(code_row..code_row + 1), false);
+                });
+            });
+            draw_frames(vcx, 2);
+            let est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("opened code hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("measured code").size.height));
+            assert!((est - drawn).abs() <= 24.0, "search unfolded code: est={est} drawn={drawn}");
+        }
+
+        #[test]
+        fn code_wrap_and_expand_buttons_update_offscreen_estimates() {
+            let mut text = spacers(60);
+            let code_row = 60usize;
+            let wrap_row = 61usize;
+            text.push_str(&format!("```rust\n{}```\n\n", "a\n".repeat(40)));
+            text.push_str(&format!("```rust\n{}\n```\n", "w".repeat(200)));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let eid = ed.entity_id();
+
+            // Expand button on folded long code block (Read mode).
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let folded_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("folded code drawn").size.height));
+            let fold_btn = crate::rawdraw::codetoolbar::shot_toolbar(Some(eid), &TextPath::top(code_row))
+                .expect("code toolbar")
+                .fold_bounds
+                .expect("expand button");
+            vcx.simulate_click(fold_btn.center(), gpui::Modifiers::none());
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    e.clear_reading_pin();
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
             let open_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("open code hint").1));
-            assert!((open_est - edit_est).abs() <= 1.0, "open code in Read must match Edit: open={open_est} edit={edit_est}");
+            assert!(open_est > folded_drawn + 200.0, "expand must grow estimate: folded={folded_drawn} open={open_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let open_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("open code drawn").size.height));
+            assert!((open_est - open_drawn).abs() <= 24.0, "expanded code: est={open_est} drawn={open_drawn}");
 
-            // 4. Toggle wrap off on off-screen row 41.
-            let wrap_on_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap on hint").1));
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
-                    assert!(e.set_code_wrapped(&TextPath::top(wrap_row), false));
-                    e.reestimate_rows(Some(wrap_row..wrap_row + 1), false);
-                });
-            });
-            let wrap_off_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap off hint").1));
-            assert!(wrap_off_est < wrap_on_est, "unwrapping long line must reduce estimate: on={wrap_on_est} off={wrap_off_est}");
+            // Wrap button on long single-line code block.
             vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
             draw_frames(vcx, 2);
-            let wrap_off_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap off measured").size.height));
+            let wrap_on_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap on drawn").size.height));
+            let wrap_btn = crate::rawdraw::codetoolbar::shot_toolbar(Some(eid), &TextPath::top(wrap_row))
+                .expect("wrap toolbar")
+                .wrap_bounds
+                .expect("wrap button");
+            vcx.simulate_click(wrap_btn.center(), gpui::Modifiers::none());
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    e.clear_reading_pin();
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 2);
+            let wrap_off_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap off hint").1));
+            assert!(wrap_off_est < wrap_on_drawn, "wrap off must shrink estimate: on={wrap_on_drawn} off={wrap_off_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let wrap_off_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap off drawn").size.height));
             assert!((wrap_off_est - wrap_off_drawn).abs() <= 24.0, "wrap off: est={wrap_off_est} drawn={wrap_off_drawn}");
+        }
 
-            // 5. Resize pane narrower while columns row is off-screen.
+        #[test]
+        fn diagram_source_and_zoom_buttons_update_offscreen_estimates() {
+            let mut text = spacers(60);
+            let diag_row = 60usize;
+            text.push_str("```mermaid\ngraph TD\nS1-->S2\nS2-->S3\nS3-->S4\nS4-->S5\n```\n");
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let eid = ed.entity_id();
+
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.clear_reading_pin();
+                    e.list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 4);
+            let fit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled diagram").size.height));
+
+            // Zoom in via real button.
+            let zoom_in = crate::rawdraw::codetoolbar::shot_diagram_copy(Some(eid), &TextPath::top(diag_row))
+                .expect("diagram copy snapshot")
+                .zoom_in_bounds
+                .expect("zoom in bounds");
+            vcx.simulate_click(zoom_in.center(), gpui::Modifiers::none());
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    e.clear_reading_pin();
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 2);
+            let zoomed_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("zoomed hint").1));
+            assert!(zoomed_est > fit_drawn, "zoom in must grow estimate: fit={fit_drawn} zoomed={zoomed_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let zoomed_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("zoomed drawn").size.height));
+            assert!((zoomed_est - zoomed_drawn).abs() <= 2.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
+
+            // Open diagram source via real button.
+            let code_btn = vcx.debug_bounds("diagram-code").expect("diagram source button");
+            vcx.simulate_click(code_btn.center(), gpui::Modifiers::none());
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    e.clear_reading_pin();
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 2);
+            let src_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("diagram source hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let src_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("diagram source drawn").size.height));
+            assert!((src_est - src_drawn).abs() <= 24.0, "diagram source: est={src_est} drawn={src_drawn}");
+        }
+
+        #[test]
+        fn diagram_compile_finishing_updates_offscreen_estimate() {
+            let mut text = spacers(60);
+            let diag_row = 60usize;
+            text.push_str("```mermaid\ngraph TD\nU1-->U2\nU2-->U3\nU3-->U4\nU4-->U5\nU5-->U6\n```\n");
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+
+            // Pending placeholder estimate matches first drawn height alone.
+            let pending_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("pending hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            let pending_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("pending drawn").size.height));
+            assert!((pending_est - pending_drawn).abs() <= 1.0, "before compile: est={pending_est} drawn={pending_drawn}");
+
+            // Scroll away BEFORE compile finishes; once it completes, off-screen estimate must update.
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 4);
+            let compiled_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("compiled offscreen hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let compiled_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled drawn").size.height));
+            assert!((compiled_est - compiled_drawn).abs() <= 2.0, "compiled offscreen: est={compiled_est} drawn={compiled_drawn}");
+        }
+
+        #[test]
+        fn wide_column_shrink_narrow_and_height_only_resize() {
+            let prev = crate::settings::current();
+            let _restore = RestoreSettings(prev.clone());
+            let mut s = prev;
+            s.wide = true;
+            crate::settings::set(s.clone());
+            let dir = std::env::temp_dir().join(format!("marklore-wide-resize-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("wide.md");
+            let mut text = spacers(60);
+            let wrap_row = 60usize;
+            text.push_str(&format!("{}\n\n", "word ".repeat(60)));
+            text.push_str(&spacers(40));
+            let cols_row = 101usize;
+            text.push_str(
+                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n\n",
+            );
+            text.push_str(&spacers(40));
+            let diag_row = 142usize;
+            let diag_lines: String = (0..60).map(|i| format!("H{i}-->H{}\n", i + 1)).collect();
+            text.push_str(&format!("```mermaid\ngraph TD\n{diag_lines}```\n"));
+            std::fs::write(&path, text).unwrap();
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let style = crate::initial_text_style(&s);
+            let settings_path = dir.join("settings.cfg");
+            let (shell, vcx) = cx.add_window_view(move |w, cx| {
+                w.set_scroll_layers(false);
+                crate::shell::Shell::new(Some(path), Default::default(), style, "test-wide", s.body_size, settings_path, w, cx)
+            });
+            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+            vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
+
+            let resize_and_settle = |vcx: &mut VisualTestContext, w: f32, h: f32| {
+                vcx.simulate_resize(gpui::size(px(w), px(h)));
+                vcx.update(|win, cx| win.draw(cx).clear(cx));
+                vcx.executor().advance_clock(crate::shell_style::motion::RESIZE_SETTLE);
+                vcx.run_until_parked();
+                // Settling lets the list measure in idle frames again, as many
+                // rows as the machine has time for: the estimates are wanted here.
+                vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
+                draw_frames(vcx, 3);
+            };
+            // Letters of the test font are wider than the estimate takes them
+            // to be, which costs a paragraph one more line of 1.8 x 18 px.
+            let one_line = 33.0;
+
+            // 1. Wide pane shrink 1000 -> 960 updates off-screen layout and wrap_row estimate (bug 2).
+            resize_and_settle(vcx, 1000.0, 600.0);
+            let layout_1000 = vcx.update(|_, cx| ed.read(cx).modes.estimated_layout.expect("layout 1000"));
+            resize_and_settle(vcx, 960.0, 600.0);
+            let layout_960 = vcx.update(|_, cx| ed.read(cx).modes.estimated_layout.expect("layout 960"));
+            assert!(
+                layout_960.eff_col_w < layout_1000.eff_col_w - 20.0,
+                "wide shrink 1000->960 must shrink estimated eff_col_w: {layout_1000:?} -> {layout_960:?}"
+            );
+            let wrap_960_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap 960 hint").1));
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let wrap_960_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap 960 drawn").size.height));
+            assert!((wrap_960_est - wrap_960_drawn).abs() <= one_line, "wide shrink 960 wrap: est={wrap_960_est} drawn={wrap_960_drawn}");
             vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
             draw_frames(vcx, 2);
-            let cols_wide_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("wide cols hint").1));
+
+            // 2. Narrow window 360 stacks columns off-screen.
+            let cols_wide_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("wide cols").1));
+            resize_and_settle(vcx, 360.0, 600.0);
+            let cols_narrow_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("narrow cols").1));
+            assert!(cols_narrow_est > cols_wide_est, "narrow pane must stack columns: wide={cols_wide_est} narrow={cols_narrow_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: cols_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let cols_narrow_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("narrow cols drawn").size.height));
+            assert!((cols_narrow_est - cols_narrow_drawn).abs() <= 2.0 * one_line, "narrow cols: est={cols_narrow_est} drawn={cols_narrow_drawn}");
+
+            // 3. Height-only resize keeps already-measured non-diagram row and updates off-screen diagram row.
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            assert!(vcx.update(|_, cx| ed.read(cx).list.bounds_for_item(wrap_row).is_some()));
+            let (h_before, diag_tall) = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                (
+                    f32::from(list.item_span(wrap_row).expect("measured wrap").1),
+                    f32::from(list.item_span(diag_row).expect("tall diag hint").1),
+                )
+            });
+            resize_and_settle(vcx, 360.0, 400.0);
+            let (h_after, diag_short) = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                (
+                    f32::from(list.item_span(wrap_row).expect("kept wrap").1),
+                    f32::from(list.item_span(diag_row).expect("short diag hint").1),
+                )
+            });
+            assert!((h_before - h_after).abs() < 0.5, "height-only resize must keep non-diagram row: {h_before} vs {h_after}");
+            assert!(diag_short < diag_tall - 40.0, "height-only resize must shrink off-screen diagram: {diag_tall} -> {diag_short}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            let diag_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("short diag drawn").size.height));
+            assert!((diag_short - diag_drawn).abs() <= 1.0, "height-only off-screen diagram: est={diag_short} drawn={diag_drawn}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn split_drag_defers_reestimate_until_finish() {
+            let mut text = spacers(60);
+            let cols_row = 60usize;
+            text.push_str(
+                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n",
+            );
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("SplitDrag.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let (layout_before, cols_before) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (
+                    e.modes.estimated_layout.expect("initial layout"),
+                    f32::from(e.list.item_span(cols_row).expect("initial cols hint").1),
+                )
+            });
+
+            vcx.update(|_, cx| crate::editsplit::set_split_drag_lists_fast(&ed, true, false, cx));
             pane.update(vcx, |p, cx| {
                 p.width = 360.0;
                 cx.notify();
             });
-            draw_frames(vcx, 3);
-            let cols_narrow_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("narrow cols hint").1));
-            assert!(cols_narrow_est > cols_wide_est, "narrow pane must stack/grow columns: wide={cols_wide_est} narrow={cols_narrow_est}");
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert!(e.modes.window_live_resize.get(), "split drag must set window_live_resize");
+                assert_eq!(e.modes.estimated_layout, Some(layout_before), "split drag must defer layout reestimate");
+            });
+
+            vcx.update(|_, cx| {
+                crate::editsplit::set_split_drag_lists_fast(&ed, false, true, cx);
+                ed.read(cx).list.pause_idle_measure(true);
+            });
+            draw_frames(vcx, 2);
+            let cols_after = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert!(!e.modes.window_live_resize.get(), "finishing split drag must clear window_live_resize");
+                f32::from(e.list.item_span(cols_row).expect("settled cols hint").1)
+            });
+            assert!(cols_after > cols_before, "finishing split drag must update off-screen columns: {cols_before} -> {cols_after}");
             vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: cols_row, offset_in_item: px(0.0) }));
             draw_frames(vcx, 2);
-            let cols_narrow_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("narrow cols measured").size.height));
-            assert!((cols_narrow_est - cols_narrow_drawn).abs() <= 48.0, "narrow cols: est={cols_narrow_est} drawn={cols_narrow_drawn}");
+            let cols_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("settled cols drawn").size.height));
+            assert!((cols_after - cols_drawn).abs() <= 48.0, "split drag settled cols: est={cols_after} drawn={cols_drawn}");
         }
 
         #[test]
-        fn diagram_height_before_and_after_compile_and_zoom() {
-            let mut text = String::new();
-            for i in 0..40 {
-                text.push_str(&format!("Spacer paragraph {i}.\n\n"));
-            }
-            let diag_row = 40usize;
-            text.push_str("```mermaid\ngraph TD\nA-->B\nB-->C\nC-->D\n```\n");
+        fn reading_style_change_updates_offscreen_code_height() {
+            let prev = crate::settings::current();
+            let _restore = RestoreSettings(prev.clone());
+            let mut s = prev;
+            s.typeface = crate::settings::Typeface::Serif;
+            s.reading_style = crate::settings::ReadingStyle::Standard;
+            crate::settings::set(s.clone());
+            let dir = std::env::temp_dir().join(format!("marklore-style-height-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("style.md");
+            let mut text = spacers(60);
+            let code_row = 60usize;
+            text.push_str(&format!("```rust\n{}```\n", "x\n".repeat(15)));
+            std::fs::write(&path, text).unwrap();
 
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
-            let (pane, vcx) = cx.add_window_view(|_, cx| {
-                let editor = test_editor("Diagram.md".into(), &text, cx);
-                editor.read(cx).list.pause_idle_measure(true);
-                Pane { editor, width: 1000.0 }
+            let style = crate::initial_text_style(&s);
+            let settings_path = dir.join("settings.cfg");
+            let (shell, vcx) = cx.add_window_view(move |w, cx| {
+                w.set_scroll_layers(false);
+                crate::shell::Shell::new(Some(path), Default::default(), style, "test-style", s.body_size, settings_path, w, cx)
             });
-            let ed = pane.read_with(vcx, |p, _| p.editor.clone());
+            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+            vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
             vcx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
-            vcx.update(|w, cx| w.draw(cx).clear(cx));
-
-            // 1. Before compile finishes: assert pending placeholder estimate == first drawn height alone.
-            let pending_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("pending diagram hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
-            vcx.update(|w, cx| w.draw(cx).clear(cx));
-            let pending_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("pending diagram measured").size.height));
-            assert!((pending_est - pending_drawn).abs() <= 1.0, "before compile: est={pending_est} drawn={pending_drawn}");
-
-            // 2. After compile finishes: record fit height, scroll away, apply 2x inline zoom,
-            //    and verify the off-screen estimate updates and matches the drawn height.
-            draw_frames(vcx, 4);
-            let fit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled diagram measured").size.height));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
             draw_frames(vcx, 2);
-            vcx.update(|_, cx| {
-                assert!(crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(diag_row), Some(2.0), cx));
-            });
-            let zoomed_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("zoomed diagram hint").1));
-            assert!(zoomed_est > fit_drawn, "2x zoom must exceed fit height: fit={fit_drawn} zoomed={zoomed_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+
+            let std_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("standard code").1));
+            let mut next = s;
+            next.reading_style = crate::settings::ReadingStyle::Compact;
+            vcx.update(|w, cx| shell.update(cx, |sh, cx| sh.apply_settings(next, w, cx)));
             draw_frames(vcx, 2);
-            let zoomed_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("zoomed diagram measured").size.height));
-            assert!((zoomed_est - zoomed_drawn).abs() <= 1.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
+            let compact_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("compact code").1));
+            assert!(compact_est < std_est, "compact code line-height must shrink estimate: std={std_est} compact={compact_est}");
+            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            draw_frames(vcx, 2);
+            let compact_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("compact code drawn").size.height));
+            assert!((compact_est - compact_drawn).abs() <= 24.0, "compact code: est={compact_est} drawn={compact_drawn}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

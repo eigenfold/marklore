@@ -352,7 +352,7 @@ impl Editor {
             cancelled |= self.img_edit.moving.take_if(|d| d.doc_rev != cur_rev).is_some();
             if let Some(drag) = self.img_edit.divider_drag.take_if(|d| d.doc_rev != cur_rev) {
                 self.img_edit.hits.preview.take();
-                self.remeasure_doc_block(drag.start.divider.block());
+                self.note_height_row(drag.start.divider.block(), false);
                 cancelled = true;
             }
             if cancelled {
@@ -486,6 +486,7 @@ impl Editor {
     /// Forgets where the bodies of the folds of `block` were drawn: one of them opens or closes.
     pub(crate) fn forget_fold_rows(&mut self, block: usize) {
         self.img_edit.folds.retain(|fold| fold.path.block != block);
+        self.invalidate_drawn_layout();
     }
 
     pub(crate) fn is_moving_image(&self) -> bool {
@@ -1112,7 +1113,7 @@ impl Editor {
             if *self.img_edit.hits.preview.borrow() != preview {
                 self.img_edit.hits.preview.replace(preview);
                 let block = divider.block();
-                self.remeasure_doc_block(block);
+                self.note_height_row(block, false);
                 cx.notify();
             }
         } else if let Some(d) = self.img_edit.drag.as_mut() {
@@ -1160,7 +1161,7 @@ impl Editor {
         }
         if let Some(drag) = self.img_edit.divider_drag.take() {
             let block = drag.start.divider.block();
-            self.remeasure_doc_block(block);
+            self.note_height_row(block, false);
             self.img_edit.hovered_divider = None;
             if let Some((divider, shares)) = self.img_edit.hits.preview.take() {
                 let edit = match divider.layout {
@@ -1188,7 +1189,7 @@ impl Editor {
         if let Some(drag) = &divider {
             self.img_edit.hovered_divider = None;
             let block = drag.start.divider.block();
-            self.remeasure_doc_block(block);
+            self.note_height_row(block, false);
         }
         let cancelled = move_cancelled || resize_cancelled || divider.is_some() || preview_cancelled;
         if cancelled {
@@ -1286,7 +1287,7 @@ impl Editor {
             return gap_marker(gap, at, width);
         }
 
-        let column_width = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let column_width = px(self.column_width_for_list(self.live_list_width(None)));
         let top = self.list.logical_scroll_top().item_ix;
         let mut nearest = None;
         for block in top..self.list.item_count() {
@@ -1400,7 +1401,7 @@ impl Editor {
     }
 
     /// One undo step: the block written again as `make` gives it.
-    fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
         self.apply_image_layout_landing(edit, None, cx)
     }
 

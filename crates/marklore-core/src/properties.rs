@@ -1207,21 +1207,18 @@ impl Document {
     /// opening/closing delimiters (`PropertiesView.write`).
     pub fn set_frontmatter_yaml(&mut self, block_ix: usize, new_yaml: &str) -> bool {
         let p = TextPath::top(block_ix);
-        let Some(Block::Raw {
-            source,
-            kind: RawKind::FrontMatter,
-            ..
-        }) = self.node_mut(&p)
-        else {
-            return false;
+        let next = match self.node(&p) {
+            Some(Block::Raw { source, kind: RawKind::FrontMatter, .. }) => {
+                let parts = split_frontmatter_block(source);
+                let next = join_frontmatter_block(parts.lead, new_yaml, parts.tail);
+                if next == *source {
+                    return false;
+                }
+                next
+            }
+            _ => return false,
         };
-        let parts = split_frontmatter_block(source);
-        let next = join_frontmatter_block(parts.lead, new_yaml, parts.tail);
-        if next == *source {
-            return false;
-        }
-        crate::edit::replace_source(source, None, &next, None);
-        true
+        self.node_mut(&p).and_then(|b| b.replace_raw_source(None, &next)).is_some()
     }
 
     /// Replaces the full raw source of the front-matter block at `p`.
@@ -1229,19 +1226,11 @@ impl Document {
         if p.cell.is_some() || !p.steps.is_empty() {
             return false;
         }
-        let Some(Block::Raw {
-            source,
-            kind: RawKind::FrontMatter,
-            ..
-        }) = self.node_mut(p)
-        else {
-            return false;
-        };
-        if *source == next_source {
-            return false;
+        match self.node(p) {
+            Some(Block::Raw { source, kind: RawKind::FrontMatter, .. }) if *source != next_source => {}
+            _ => return false,
         }
-        crate::edit::replace_source(source, None, &next_source, None);
-        true
+        self.node_mut(p).and_then(|b| b.replace_raw_source(None, &next_source)).is_some()
     }
 
     /// Whether the block immediately following front-matter `block_ix` is a

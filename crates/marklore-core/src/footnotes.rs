@@ -182,27 +182,81 @@ pub(crate) fn indented_def(source: &str) -> Option<String> {
     (out != source).then_some(out)
 }
 
+/// One line of a definition: `len` bytes of text at `from` in what stands
+/// behind the label, and at `at` in the Markdown read from it.
+struct DefLine {
+    from: usize,
+    at: usize,
+    len: usize,
+}
+
 /// The Markdown inside a definition, `rest` being all of it behind its label,
 /// line for line: each line ends as the line of `rest` does.
+fn def_inner_lines(rest: &str) -> (String, Vec<DefLine>) {
+    let mut inner = String::with_capacity(rest.len());
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for (i, whole) in rest.split('\n').enumerate() {
+        let line = whole.trim_end_matches('\r');
+        let text = if i == 0 {
+            line.trim_start_matches([' ', '\t'])
+        } else if line.trim().is_empty() {
+            // Blank lines stay inside a definition of several paragraphs.
+            ""
+        } else {
+            strip_def_continuation(line)
+        };
+        if i > 0 {
+            inner.push('\n');
+        }
+        lines.push(DefLine { from: from + line.len() - text.len(), at: inner.len(), len: text.len() });
+        inner.push_str(text);
+        from += whole.len() + 1;
+    }
+    (inner, lines)
+}
+
 pub(crate) fn def_inner(rest: &str) -> String {
-    let mut lines = rest.split('\n').map(|line| line.trim_end_matches('\r'));
-    let mut inner = lines.next().unwrap_or("").trim_start_matches([' ', '\t']).to_owned();
-    for line in lines {
-        inner.push('\n');
-        // Blank lines stay inside a definition of several paragraphs.
-        if !line.trim().is_empty() {
-            inner.push_str(strip_def_continuation(line));
+    def_inner_lines(rest).0
+}
+
+/// The body of a definition: its Markdown without the empty ends.
+fn def_body(inner: &str) -> &str {
+    inner
+        .trim_end_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['\r', '\n'])
+}
+
+/// The body of the footnote definition `source`, and where the text of the
+/// byte `range` of `source` stands in it; `None` when no text of the body is
+/// in the range.
+pub fn def_source_to_body_range(
+    source: &str,
+    range: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    let (_, rest) = split_def_header(source)?;
+    let label_len = source.len() - rest.len();
+    let (inner, lines) = def_inner_lines(rest);
+    let body = def_body(&inner);
+    let lead = inner.len() - inner.trim_start_matches(['\r', '\n']).len();
+    let mut found: Option<std::ops::Range<usize>> = None;
+    for line in &lines {
+        let start = range.start.max(label_len + line.from) - label_len;
+        let end = range.end.min(label_len + line.from + line.len).saturating_sub(label_len);
+        if start < end {
+            let end = line.at + end - line.from;
+            found = Some(found.map_or(line.at + start - line.from, |f| f.start)..end);
         }
     }
-    inner
+    let found = found?;
+    let (start, end) = (found.start - lead, (found.end - lead).min(body.len()));
+    (start < end).then(|| (body.to_owned(), start..end))
 }
 
 fn parse_footnote_def_with_body(source: &str) -> Option<(String, Vec<Block>, String)> {
     let (label, rest) = split_def_header(source)?;
     let inner = def_inner(rest);
-    let trimmed = inner
-        .trim_end_matches([' ', '\t', '\r', '\n'])
-        .trim_start_matches(['\r', '\n']);
+    let trimmed = def_body(&inner);
     let blocks = if trimmed.trim().is_empty() {
         Vec::new()
     } else {
@@ -348,6 +402,7 @@ fn has_inline_fn_in_block(block: &Block) -> bool {
 fn collect_defs_in_html_blocks(
     blocks: &[crate::rawview::HtmlBlock],
     path: &TextPath,
+    quote_depth: usize,
     top_def_blocks: &mut HashSet<usize>,
     def_paths: &mut HashSet<TextPath>,
     nested_def_blocks: &mut HashSet<usize>,
@@ -360,17 +415,17 @@ fn collect_defs_in_html_blocks(
         hp.steps.push(Step::Quote(i));
         match hb {
             HtmlBlock::Aligned { blocks, .. } => {
-                collect_defs_in_html_blocks(blocks, &hp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                collect_defs_in_html_blocks(blocks, &hp, quote_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
             }
             HtmlBlock::Details { body, .. } => {
                 hp.steps.push(Step::Details(1));
-                collect_defs_in_html_blocks(body, &hp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                collect_defs_in_html_blocks(body, &hp, quote_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
             }
             HtmlBlock::Blocks(inner) => {
                 for (j, child) in inner.iter().enumerate() {
                     let mut cp = hp.clone();
                     cp.steps.push(Step::Quote(j));
-                    collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                    collect_defs_in_block(child, &cp, quote_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                 }
             }
             HtmlBlock::Flow(_) | HtmlBlock::CommentOnly => {}
@@ -381,6 +436,7 @@ fn collect_defs_in_html_blocks(
 fn collect_defs_in_block(
     block: &Block,
     path: &TextPath,
+    quote_depth: usize,
     top_def_blocks: &mut HashSet<usize>,
     def_paths: &mut HashSet<TextPath>,
     nested_def_blocks: &mut HashSet<usize>,
@@ -407,14 +463,14 @@ fn collect_defs_in_block(
             for (i, child) in children.iter().enumerate() {
                 let mut cp = path.clone();
                 cp.steps.push(Step::Quote(i));
-                collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                collect_defs_in_block(child, &cp, quote_depth + 1, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
             }
         }
         Block::Details { children, .. } => {
             for (i, child) in children.iter().enumerate() {
                 let mut cp = path.clone();
                 cp.steps.push(Step::Details(i));
-                collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                collect_defs_in_block(child, &cp, quote_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
             }
         }
         Block::List { items, .. } => {
@@ -422,7 +478,7 @@ fn collect_defs_in_block(
                 for (c, child) in item.blocks.iter().enumerate() {
                     let mut cp = path.clone();
                     cp.steps.push(Step::List(i, c));
-                    collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                    collect_defs_in_block(child, &cp, quote_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                 }
             }
         }
@@ -431,22 +487,28 @@ fn collect_defs_in_block(
                 for (i, child) in col.blocks.iter().enumerate() {
                     let mut cp = path.clone();
                     cp.steps.push(Step::Column(c, i));
-                    collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                    collect_defs_in_block(child, &cp, 0, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                 }
             }
         }
         Block::Raw { kind: RawKind::Quote, source, .. } if source.contains("[^") => {
+            let Some(next_depth) = crate::rawview::raw_depth(RawKind::Quote, quote_depth) else {
+                return;
+            };
             let view = crate::rawview::parse(RawKind::Quote, source);
             if let crate::rawview::RawView::Quote(blocks) = &view {
                 for (i, child) in blocks.iter().enumerate() {
                     let mut cp = path.clone();
                     cp.steps.push(Step::Quote(i));
-                    collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                    collect_defs_in_block(child, &cp, next_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                 }
             }
             parsed_raws.insert(path.clone(), view);
         }
         Block::Raw { kind: RawKind::Html, source, .. } if source.contains("[^") => {
+            let Some(next_depth) = crate::rawview::raw_depth(RawKind::Html, quote_depth) else {
+                return;
+            };
             let view = crate::rawview::parse(RawKind::Html, source);
             match &view {
                 crate::rawview::RawView::Columns(cols) => {
@@ -454,12 +516,12 @@ fn collect_defs_in_block(
                         for (i, child) in blocks.iter().enumerate() {
                             let mut cp = path.clone();
                             cp.steps.push(Step::Column(c, i));
-                            collect_defs_in_block(child, &cp, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                            collect_defs_in_block(child, &cp, 0, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                         }
                     }
                 }
                 crate::rawview::RawView::Html(hblocks) => {
-                    collect_defs_in_html_blocks(hblocks, path, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
+                    collect_defs_in_html_blocks(hblocks, path, next_depth, top_def_blocks, def_paths, nested_def_blocks, defs, parsed_raws);
                 }
                 _ => {}
             }
@@ -527,6 +589,7 @@ impl FootnoteIndex {
                 collect_defs_in_block(
                     &entry.block,
                     &TextPath::top(ix),
+                    0,
                     &mut top_def_blocks,
                     &mut def_paths,
                     &mut nested_def_blocks,
@@ -574,7 +637,7 @@ impl FootnoteIndex {
                 if out.top_def_blocks.contains(&ix) {
                     continue;
                 }
-                out.collect_block(&entry.block, &TextPath::top(ix), &mut ctx);
+                out.collect_block(&entry.block, &TextPath::top(ix), 0, &mut ctx);
             }
             // Also index footnote references (and inline footnotes) nested inside
             // referenced footnote bodies. Loop terminates because `by_label` deduplicates
@@ -595,7 +658,7 @@ impl FootnoteIndex {
                     parsed_raws: &mut inner_raws,
                 };
                 for (b_ix, b) in blocks.iter().enumerate() {
-                    out.collect_block(b, &TextPath::top(b_ix), &mut fn_ctx);
+                    out.collect_block(b, &TextPath::top(b_ix), 0, &mut fn_ctx);
                 }
                 i += 1;
             }
@@ -790,6 +853,7 @@ impl FootnoteIndex {
         &mut self,
         blocks: &[crate::rawview::HtmlBlock],
         path: &TextPath,
+        quote_depth: usize,
         ctx: &mut CollectCtx<'_>,
     ) {
         use crate::rawview::HtmlBlock;
@@ -797,7 +861,7 @@ impl FootnoteIndex {
             let mut hp = path.clone();
             hp.steps.push(Step::Quote(i));
             match hb {
-                HtmlBlock::Aligned { blocks, .. } => self.collect_html_blocks(blocks, &hp, ctx),
+                HtmlBlock::Aligned { blocks, .. } => self.collect_html_blocks(blocks, &hp, quote_depth, ctx),
                 HtmlBlock::Details { summary_inlines, body, .. } => {
                     if let Some(inlines) = summary_inlines {
                         let mut sp = hp.clone();
@@ -806,13 +870,13 @@ impl FootnoteIndex {
                     }
                     let mut bp = hp;
                     bp.steps.push(Step::Details(1));
-                    self.collect_html_blocks(body, &bp, ctx);
+                    self.collect_html_blocks(body, &bp, quote_depth, ctx);
                 }
                 HtmlBlock::Blocks(inner) => {
                     for (j, child) in inner.iter().enumerate() {
                         let mut cp = hp.clone();
                         cp.steps.push(Step::Quote(j));
-                        self.collect_block(child, &cp, ctx);
+                        self.collect_block(child, &cp, quote_depth, ctx);
                     }
                 }
                 HtmlBlock::Flow(_) | HtmlBlock::CommentOnly => {}
@@ -820,7 +884,7 @@ impl FootnoteIndex {
         }
     }
 
-    fn collect_block(&mut self, block: &Block, path: &TextPath, ctx: &mut CollectCtx<'_>) {
+    fn collect_block(&mut self, block: &Block, path: &TextPath, quote_depth: usize, ctx: &mut CollectCtx<'_>) {
         match block {
             Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
                 self.collect_inlines(inlines, path, ctx);
@@ -829,14 +893,14 @@ impl FootnoteIndex {
                 for (i, child) in children.iter().enumerate() {
                     let mut p = path.clone();
                     p.steps.push(Step::Quote(i));
-                    self.collect_block(child, &p, ctx);
+                    self.collect_block(child, &p, quote_depth + 1, ctx);
                 }
             }
             Block::Details { children, .. } => {
                 for (i, child) in children.iter().enumerate() {
                     let mut p = path.clone();
                     p.steps.push(Step::Details(i));
-                    self.collect_block(child, &p, ctx);
+                    self.collect_block(child, &p, quote_depth, ctx);
                 }
             }
             Block::Columns(cols) => {
@@ -844,7 +908,7 @@ impl FootnoteIndex {
                     for (i, child) in col.blocks.iter().enumerate() {
                         let mut p = path.clone();
                         p.steps.push(Step::Column(c, i));
-                        self.collect_block(child, &p, ctx);
+                        self.collect_block(child, &p, 0, ctx);
                     }
                 }
             }
@@ -853,7 +917,7 @@ impl FootnoteIndex {
                     for (c, child) in item.blocks.iter().enumerate() {
                         let mut p = path.clone();
                         p.steps.push(Step::List(i, c));
-                        self.collect_block(child, &p, ctx);
+                        self.collect_block(child, &p, quote_depth, ctx);
                     }
                 }
             }
@@ -889,7 +953,9 @@ impl FootnoteIndex {
                 source,
                 ..
             } => {
-                if source.contains("[^") || source.contains("^[") {
+                if (source.contains("[^") || source.contains("^["))
+                    && let Some(next_depth) = crate::rawview::raw_depth(RawKind::Quote, quote_depth)
+                {
                     if ctx.place_owner.is_none() {
                         self.ref_blocks.insert(path.block);
                     }
@@ -901,7 +967,7 @@ impl FootnoteIndex {
                         for (i, child) in blocks.iter().enumerate() {
                             let mut p = path.clone();
                             p.steps.push(Step::Quote(i));
-                            self.collect_block(child, &p, ctx);
+                            self.collect_block(child, &p, next_depth, ctx);
                         }
                     }
                 }
@@ -911,7 +977,9 @@ impl FootnoteIndex {
                 source,
                 ..
             } => {
-                if source.contains("[^") || source.contains("^[") {
+                if (source.contains("[^") || source.contains("^["))
+                    && let Some(next_depth) = crate::rawview::raw_depth(RawKind::Html, quote_depth)
+                {
                     if ctx.place_owner.is_none() {
                         self.ref_blocks.insert(path.block);
                     }
@@ -925,12 +993,12 @@ impl FootnoteIndex {
                                 for (i, child) in blocks.iter().enumerate() {
                                     let mut p = path.clone();
                                     p.steps.push(Step::Column(c, i));
-                                    self.collect_block(child, &p, ctx);
+                                    self.collect_block(child, &p, 0, ctx);
                                 }
                             }
                         }
                         crate::rawview::RawView::Html(hblocks) => {
-                            self.collect_html_blocks(&hblocks, path, ctx);
+                            self.collect_html_blocks(&hblocks, path, next_depth, ctx);
                         }
                         _ => {}
                     }
@@ -961,7 +1029,13 @@ impl FootnoteIndex {
     }
 
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        self.entry_by_anchor(anchor).is_some() || self.ref_target_by_anchor(anchor).is_some()
+        match parse_footnote_anchor(anchor) {
+            Some(FootnoteAnchor::Note { num }) => self.entry_by_num(num).is_some(),
+            Some(FootnoteAnchor::Ref { num, occ }) => {
+                self.entry_by_num(num).and_then(|e| e.refs.get(occ)).is_some()
+            }
+            None => false,
+        }
     }
 
     pub fn is_inline(&self, num: usize) -> bool {
@@ -1014,20 +1088,18 @@ impl FootnoteIndex {
 
     /// Resolves `"fn1"` or `"fn2"` to its `FootnoteEntry`.
     pub fn entry_by_anchor(&self, anchor: &str) -> Option<&FootnoteEntry> {
-        let num: usize = anchor.strip_prefix("fn")?.parse().ok()?;
-        self.entry_by_num(num)
+        match parse_footnote_anchor(anchor) {
+            Some(FootnoteAnchor::Note { num }) => self.entry_by_num(num),
+            _ => None,
+        }
     }
 
     /// Resolves `"fnref1"` or `"fnref1:1"` back to the referencing `TextPath`.
     pub fn ref_target_by_anchor(&self, anchor: &str) -> Option<&TextPath> {
-        let rest = anchor.strip_prefix("fnref")?;
-        let (num_str, occ) = match rest.split_once(':') {
-            Some((n, k)) => (n, k.parse::<usize>().ok()?),
-            None => (rest, 0),
-        };
-        let num: usize = num_str.parse().ok()?;
-        let entry = self.entry_by_num(num)?;
-        entry.refs.get(occ)
+        match parse_footnote_anchor(anchor) {
+            Some(FootnoteAnchor::Ref { num, occ }) => self.entry_by_num(num)?.refs.get(occ),
+            _ => None,
+        }
     }
 
     /// The HTML element id for footnote `num` (`1`-based).
@@ -1068,29 +1140,46 @@ impl FootnoteIndex {
     }
 }
 
+/// Parsed form of a footnote (`fn{N}`) or back-reference (`fnref{N}` / `fnref{N}:{occ}`) anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FootnoteAnchor {
+    Note { num: usize },
+    Ref { num: usize, occ: usize },
+}
+
+/// Parses `anchor` as a footnote (`fn{N}`) or back-reference (`fnref{N}` /
+/// `fnref{N}:{occ}`) anchor. Shared by `FootnoteIndex` and the link index.
+pub fn parse_footnote_anchor(anchor: &str) -> Option<FootnoteAnchor> {
+    if let Some(rest) = anchor.strip_prefix("fnref") {
+        let (num_str, occ) = match rest.split_once(':') {
+            Some((n, k)) => (n, k.parse::<usize>().ok()?),
+            None => (rest, 0),
+        };
+        let num: usize = num_str.parse().ok()?;
+        return (num >= 1).then_some(FootnoteAnchor::Ref { num, occ });
+    }
+    if let Some(rest) = anchor.strip_prefix("fn") {
+        let num: usize = rest.parse().ok()?;
+        return (num >= 1).then_some(FootnoteAnchor::Note { num });
+    }
+    None
+}
+
 /// Whether `anchor` is a valid footnote (`fn{N}`) or back-reference
 /// (`fnref{N}` / `fnref{N}:{occ}`) anchor given each footnote's reference count.
 pub fn is_footnote_anchor(ref_counts: &[u32], anchor: &str) -> bool {
-    if let Some(rest) = anchor.strip_prefix("fnref") {
-        let (n_s, occ) = match rest.split_once(':') {
-            Some((n, k)) => match k.parse::<u32>() {
-                Ok(k) => (n, k),
-                Err(_) => return false,
-            },
-            None => (rest, 0),
-        };
-        let Ok(n) = n_s.parse::<usize>() else { return false };
-        return n >= 1 && ref_counts.get(n - 1).is_some_and(|&cnt| occ < cnt);
+    match parse_footnote_anchor(anchor) {
+        Some(FootnoteAnchor::Note { num }) => num <= ref_counts.len(),
+        Some(FootnoteAnchor::Ref { num, occ }) => {
+            ref_counts.get(num - 1).is_some_and(|&cnt| (occ as u64) < u64::from(cnt))
+        }
+        None => false,
     }
-    if let Some(rest) = anchor.strip_prefix("fn") {
-        let Ok(n) = rest.parse::<usize>() else { return false };
-        return n >= 1 && n <= ref_counts.len();
-    }
-    false
 }
 
-/// Where the inline footnotes of `flat` are counted (`path`) and how many of
-/// each came before it there, as counted by `tracker`; no path without any.
+/// Where the footnote references (inline or named) of `flat` are counted (`path`)
+/// and how many of each came before it there, as counted by `tracker`; no path
+/// without any.
 pub fn fn_occ_for_flat(
     flat: &crate::edit::Flat,
     path: &TextPath,
@@ -1099,7 +1188,7 @@ pub fn fn_occ_for_flat(
     let mut offsets: Vec<(String, usize)> = Vec::new();
     for atom in &flat.atoms {
         if let Inline::Raw { source } = atom {
-            if parse_inline_footnote(source).is_some() {
+            if is_any_footnote_ref(source) {
                 if !offsets.iter().any(|(s, _)| s == source) {
                     let start = tracker
                         .get(&(path.clone(), source.clone()))
@@ -1642,5 +1731,52 @@ mod tests {
         assert_eq!(d_idx.entries.len(), MAX_INLINE_FOOTNOTE_DEPTH);
         assert!(d_idx.is_inline(16));
         assert_eq!(d_idx.ref_at(&RefPlace::InFootnote { owner: 16, path: TextPath::top(0) }, &format!("{}x & y{}", "^[x ".repeat(19_984), "]".repeat(19_984)), 0), None);
+    }
+
+    #[test]
+    fn def_source_to_body_range_maps_single_multi_and_crlf() {
+        let single = "[^1]: hello needle world";
+        let pos = single.find("needle").unwrap();
+        let (body, r) = def_source_to_body_range(single, pos..pos + 6).unwrap();
+        assert_eq!(body, "hello needle world");
+        assert_eq!(&body[r], "needle");
+        assert!(def_source_to_body_range(single, 0..5).is_none());
+
+        let multi = "[^a]:\n    First para.\n\n    Second tail_hit para.\n";
+        let pos = multi.find("tail_hit").unwrap();
+        let (body, r) = def_source_to_body_range(multi, pos..pos + 8).unwrap();
+        assert_eq!(body, "First para.\n\nSecond tail_hit para.");
+        assert_eq!(&body[r], "tail_hit");
+
+        let crlf = "[^b]: Line one.\r\n\r\n    Line two end_hit.\r\n";
+        let pos = crlf.find("end_hit").unwrap();
+        let (body, r) = def_source_to_body_range(crlf, pos..pos + 7).unwrap();
+        assert_eq!(body, "Line one.\n\nLine two end_hit.");
+        assert_eq!(&body[r], "end_hit");
+    }
+
+    #[test]
+    fn footnote_anchor_parser_agrees_with_index_and_counts() {
+        let doc = Document::open("A[^a] B[^a] C[^b]\n\n[^a]: first\n[^b]: second\n");
+        let idx = FootnoteIndex::build(&doc);
+        let counts: Vec<u32> = idx.entries.iter().map(|e| e.refs.len() as u32).collect();
+        for probe in [
+            "fn1",
+            "fn2",
+            "fn3",
+            "fn0",
+            "fnref1",
+            "fnref1:0",
+            "fnref1:1",
+            "fnref1:2",
+            "fnref2",
+            "fnref2:1",
+            "fnref0",
+            "fnrefx",
+            "fn1:0",
+            "other",
+        ] {
+            assert_eq!(idx.has_anchor(probe), is_footnote_anchor(&counts, probe), "{probe}");
+        }
     }
 }

@@ -403,7 +403,8 @@ struct FrameRecord {
 /// position; each frame moves it by the change of `current`).
 struct State {
     active: bool,
-    pending_reveal: bool,
+    /// The `RevealRequest::id` that started this glide, if any.
+    reveal_id: Option<u64>,
     /// Current glide belongs to an outline jump (must not merge with user scrolls).
     outline: bool,
     /// Direction (`-1.0`, `0.0`, `1.0`) of an active outline glide so live retargets never reverse.
@@ -452,7 +453,7 @@ impl State {
     fn new() -> Self {
         Self {
             active: false,
-            pending_reveal: false,
+            reveal_id: None,
             outline: false,
             outline_dir: 0.0,
             epoch: 0,
@@ -480,7 +481,7 @@ impl State {
 
     fn stop(&mut self) {
         self.active = false;
-        self.pending_reveal = false;
+        self.reveal_id = None;
         self.outline = false;
         self.outline_dir = 0.0;
         self.before = None;
@@ -896,6 +897,28 @@ impl SmoothScroller {
         s.active && s.motion == Motion::Caret
     }
 
+    pub(crate) fn is_animating_request(&self, id: u64) -> bool {
+        let s = self.inner.borrow();
+        s.active && s.reveal_id == Some(id)
+    }
+
+    pub(crate) fn has_reveal_id(&self) -> bool {
+        self.inner.borrow().reveal_id.is_some()
+    }
+
+    pub(crate) fn rebind_caret_reveal(&self, id: u64) {
+        let mut s = self.inner.borrow_mut();
+        if s.active && s.motion == Motion::Caret {
+            s.reveal_id = Some(id);
+        }
+    }
+
+    pub(crate) fn note_editor_manual_scroll(&self, cx: &mut App) {
+        if let Some(ed) = self.editor.as_ref().and_then(WeakEntity::upgrade) {
+            ed.update(cx, |e, cx| e.note_manual_scroll(cx));
+        }
+    }
+
     /// Monotonic glide generation, bumped on every cancel or new scroll start.
     pub fn generation(&self) -> u64 {
         self.inner.borrow().epoch
@@ -968,27 +991,51 @@ impl SmoothScroller {
     ) -> WheelOutcome {
         let now = cx.background_executor().now();
         let (motion, tag) = self.inner.borrow_mut().classify_wheel(raw_motion, now);
-        self.start_inner(delta, motion, false, false, Some(tag), window, cx)
+        self.start_inner(delta, motion, None, false, Some(tag), window, cx)
     }
 
     /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
     /// wheel notches, pages.
     pub fn scroll_by(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
-        self.start(delta, Motion::Wheel, false, window, cx);
+        self.start(delta, Motion::Wheel, None, window, cx);
+    }
+
+    /// Starts a spring glide owned by reveal request `reveal_id`.
+    pub(crate) fn scroll_by_for_request(
+        self: &Rc<Self>,
+        delta: f32,
+        reveal_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.start(delta, Motion::Wheel, reveal_id, window, cx);
     }
 
     /// Starts an isolated glide for an outline jump: short jumps keep the
     /// normal wheel spring; far jumps use the faster `Drag` spring so they
     /// settle quickly before final heading alignment.
-    pub fn scroll_for_outline(self: &Rc<Self>, delta: f32, fast: bool, window: &mut Window, cx: &mut App) {
+    pub fn scroll_for_outline(
+        self: &Rc<Self>,
+        delta: f32,
+        fast: bool,
+        reveal_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let motion = if fast { Motion::Drag } else { Motion::Wheel };
-        let _ = self.start_inner(delta, motion, false, true, None, window, cx);
+        let _ = self.start_inner(delta, motion, reveal_id, true, None, window, cx);
     }
 
-    /// Smoothly reveals a far-off caret jump (`> 0`: down) and asks for a
-    /// final caret-in-view clamp when the glide settles. Callable from paint.
-    pub fn scroll_by_reveal(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
-        self.start(delta, Motion::Wheel, true, window, cx);
+    /// Smoothly reveals a far-off caret jump (`> 0`: down) and wakes
+    /// `reveal_id` when the glide settles. Callable from paint.
+    pub fn scroll_by_reveal(
+        self: &Rc<Self>,
+        delta: f32,
+        reveal_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.start(delta, Motion::Wheel, reveal_id, window, cx);
     }
 
     /// The scrollbar's thumb is taken hold of: `thumb` is the position, 0 (top)
@@ -1032,7 +1079,7 @@ impl SmoothScroller {
         if left == 0.0 || is_instant(Motion::Drag, cx) {
             self.cancel();
         } else {
-            self.start(left, Motion::Drag, false, window, cx);
+            self.start(left, Motion::Drag, None, window, cx);
         }
         if !self.is_animating() {
             drag.go(thumb, &self.list, |step| apply_scroll_step(&self.list, step));
@@ -1043,21 +1090,26 @@ impl SmoothScroller {
     }
 
     /// Follows the caret past the edge of the view by `delta` pixels
-    /// (`> 0`: down), smoothed, then asks for the caret-in-view clamp.
-    /// Callable from paint.
-    pub fn scroll_by_caret(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
-        self.start(delta, Motion::Caret, true, window, cx);
+    /// (`> 0`: down), smoothed, then wakes `reveal_id`. Callable from paint.
+    pub fn scroll_by_caret(
+        self: &Rc<Self>,
+        delta: f32,
+        reveal_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.start(delta, Motion::Caret, reveal_id, window, cx);
     }
 
-    fn start(self: &Rc<Self>, delta: f32, motion: Motion, reveal: bool, window: &mut Window, cx: &mut App) {
-        let _ = self.start_inner(delta, motion, reveal, false, None, window, cx);
+    fn start(self: &Rc<Self>, delta: f32, motion: Motion, reveal_id: Option<u64>, window: &mut Window, cx: &mut App) {
+        let _ = self.start_inner(delta, motion, reveal_id, false, None, window, cx);
     }
 
     fn start_inner(
         self: &Rc<Self>,
         delta: f32,
         motion: Motion,
-        reveal: bool,
+        reveal_id: Option<u64>,
         outline: bool,
         input: Option<InputTag>,
         window: &mut Window,
@@ -1102,15 +1154,12 @@ impl SmoothScroller {
             }
             let epoch = self.inner.borrow().epoch;
             self.defer_prefetch(clamped > 0.0, epoch, window, cx);
-            if reveal
+            if let Some(id) = reveal_id
                 && let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade)
             {
                 // Deferred: this can run while the editor paints.
                 cx.defer(move |cx| editor.update(cx, |e, cx| {
-                    if !e.dragging {
-                        e.reveal = 2;
-                        cx.notify();
-                    }
+                    e.on_reveal_glide_done(id, cx);
                 }));
             }
             self.redraw(window, cx);
@@ -1122,7 +1171,7 @@ impl SmoothScroller {
         }
         s.outline = outline;
         s.outline_dir = if outline { f64::from(delta.signum()) } else { 0.0 };
-        s.pending_reveal |= reveal;
+        s.reveal_id = reveal_id;
         // Bounds are from where the list is now, which `current - carry` stands for.
         s.by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
         if !s.active {
@@ -1311,18 +1360,18 @@ impl SmoothScroller {
             f64::from(step_px),
             if detailed { current_present_count() } else { 0 },
         );
-        let reveal = if animating {
+        let finish_id = if animating {
             s.scheduled = true;
-            false
+            None
         } else {
-            let reveal = s.pending_reveal;
+            let finish_id = s.reveal_id;
             let frames = std::mem::take(&mut s.frames);
             let frame_log = std::mem::take(&mut s.frame_log);
             let steps = s.steps;
             let motion = s.motion;
             s.stop();
             log_glide(&frames, frame_log, steps, motion);
-            reveal
+            finish_id
         };
         drop(s);
         if step_px != 0.0
@@ -1351,13 +1400,10 @@ impl SmoothScroller {
             if self.list.idle_unmeasured() > 0 || self.list.has_idle_lookahead() {
                 cx.notify(view);
             }
-            if reveal {
+            if let Some(id) = finish_id {
                 if let Some(editor) = &editor {
                     editor.update(cx, |e, cx| {
-                        if !e.dragging {
-                            e.reveal = 2;
-                            cx.notify();
-                        }
+                        e.on_reveal_glide_done(id, cx);
                     });
                 }
             } else if editor.as_ref().is_some_and(|e| e.read(cx).sel().is_some() || e.read(cx).has_outline_target()) {

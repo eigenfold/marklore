@@ -130,32 +130,12 @@ pub fn title_block_index(doc: &Document) -> Option<usize> {
     doc_leading_h1(doc).filter(|h| h.only).map(|h| h.block)
 }
 
-fn image_alt(raw: &str) -> Option<&str> {
-    let rest = raw.strip_prefix("![")?;
-    let end = rest.find("](")?;
-    Some(&rest[..end])
-}
-
 /// A heading's inline content as the outline draws it (Electron
 /// `renderHeadingLabel`): links as their text, images as their alt text,
 /// inline HTML left out; `None` when nothing in it is formatted, code or a
 /// formula (the row then shows `label`).
 fn rich_label(inlines: &[Inline]) -> Option<Vec<Inline>> {
-    fn push(inlines: &[Inline], out: &mut Vec<Inline>) {
-        for i in inlines {
-            match i {
-                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
-                Inline::Raw { source } if source.trim_start().starts_with('<') => {}
-                Inline::Raw { source } => out.push(Inline::Text {
-                    text: image_alt(source).unwrap_or(source).to_string(),
-                    marks: Marks::default(),
-                }),
-                other => out.push(other.clone()),
-            }
-        }
-    }
-    let mut out = Vec::new();
-    push(inlines, &mut out);
+    let out = crate::slug::heading_display_inlines(inlines);
     out.iter()
         .any(|i| match i {
             Inline::Text { marks, .. } => *marks != Marks::default(),
@@ -330,28 +310,30 @@ pub fn extract_outline_with_anchors(
     let title_ix = title_block_index(doc);
     let table = HeadingTable::from_doc(doc);
     let mut items = Vec::new();
-    for (idx, h) in table.headings().iter().enumerate() {
-        if h.path.steps.is_empty() && title_ix == Some(h.path.block) {
-            continue;
+    crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+        for (idx, h) in table.headings().iter().enumerate() {
+            if h.path.steps.is_empty() && title_ix == Some(h.path.block) {
+                continue;
+            }
+            let Some(Block::Heading { content, .. }) = doc.node(&h.path) else {
+                continue;
+            };
+            items.push(OutlineItem {
+                path: h.path.clone(),
+                level: h.level,
+                depth: 0,
+                label: h.display.clone(),
+                id: h.id.clone(),
+                heading_index: idx,
+                in_fold: h.in_fold,
+                is_anchor: false,
+                rich: rich_label(content),
+                anchor_math: None,
+                count: 0,
+                is_index_entry: false,
+            });
         }
-        let Some(Block::Heading { content, .. }) = doc.node(&h.path) else {
-            continue;
-        };
-        items.push(OutlineItem {
-            path: h.path.clone(),
-            level: h.level,
-            depth: 0,
-            label: h.display.clone(),
-            id: h.id.clone(),
-            heading_index: idx,
-            in_fold: h.in_fold,
-            is_anchor: false,
-            rich: rich_label(content),
-            anchor_math: None,
-            count: 0,
-            is_index_entry: false,
-        });
-    }
+    });
     if let Some(top) = items.iter().map(|item| item.level).min() {
         for item in &mut items {
             item.depth = (item.level - top) as usize;
@@ -882,5 +864,22 @@ mod tests {
             gen_merged.iter().map(|i| (i.label.as_str(), i.depth, i.is_index_entry)).collect::<Vec<_>>(),
             vec![("a", 0, true), ("b", 0, true)]
         );
+    }
+
+    #[test]
+    fn formatted_heading_keeps_html_image_alt_text() {
+        let doc = Document::open("## **A** <img src=\"p.png\" alt=\"Logo\">\n");
+        let items = extract_outline(&doc);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "A Logo");
+        let rich = items[0].rich.as_ref().expect("rich label");
+        let text: String = rich
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("Logo"), "rich label missing alt text: {rich:?}");
     }
 }

@@ -79,14 +79,6 @@ impl LiveColumn {
     }
 }
 
-fn keep_raw_id(old: &Block, new: &mut Block) {
-    if let (Block::Raw { id: old_id, kind: ok, .. }, Block::Raw { id: new_id, kind: nk, .. }) = (old, new)
-        && ok == nk
-    {
-        *new_id = *old_id;
-    }
-}
-
 fn live_columns_in(doc: &Document, top: usize) -> Option<Vec<LiveColumn>> {
     match &doc.blocks.get(top)?.block {
         Block::Columns(cols) => Some(cols.iter().map(LiveColumn::from_block).collect()),
@@ -328,9 +320,8 @@ fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Op
         let mut images = line.images;
         let index = if right { images.len() } else { 0 };
         images.insert(index, image);
-        let mut next = line_entry(images)?;
-        next.id = entry_ref.id;
-        keep_raw_id(block, &mut next.block);
+        let mut next = Entry::with_id(entry_ref.id, block.clone(), None);
+        next.block.replace_raw_or_set(super::as_block(&line_from(images))?);
         return Some((vec![next], place(top, None, index)));
     }
     let (columns, col, keep_entry) = if let Some(mut columns) = live_columns_in(doc, top) {
@@ -365,9 +356,8 @@ pub fn beside_before(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
         }
         let selected = place(top, Some((col, prev)), images.len());
         images.push(image);
-        let mut merged = super::as_block(&line_from(images))?;
-        keep_raw_id(&column.blocks[prev], &mut merged);
-        column.blocks[prev] = merged;
+        let merged = super::as_block(&line_from(images))?;
+        column.blocks[prev].replace_raw_or_set(merged);
         column.blocks.remove(index);
         let entry_ref = doc.blocks.get(top)?;
         return Some(in_one(
@@ -394,9 +384,8 @@ fn replace_live_line(
     if images.is_empty() {
         column.blocks.remove(index);
     } else {
-        let mut next = super::as_block(&line_from(images))?;
-        keep_raw_id(&column.blocks[index], &mut next);
-        column.blocks[index] = next;
+        let next = super::as_block(&line_from(images))?;
+        column.blocks[index].replace_raw_or_set(next);
     }
     let empty = column.blocks.is_empty() || column.blocks == [Block::empty_paragraph()];
     if empty {
@@ -653,22 +642,24 @@ fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>>
         } else if line.images.is_empty() {
             subtree.remove_text_block(&path);
         } else {
-            let mut next = patch_row(doc, &at.line, [(at.index, String::new())])?;
-            let slot = subtree.node_mut(&path)?;
-            keep_raw_id(slot, &mut next);
-            *slot = next;
+            let next = patch_row(doc, &at.line, [(at.index, String::new())])?;
+            subtree.node_mut(&path)?.replace_raw_or_set(next);
         }
         return Some(subtree.blocks);
     }
     if line.images.is_empty() {
         Some(Vec::new())
     } else {
-        let mut next = line_entry(line.images)?;
-        if let Some(old) = doc.blocks.get(at.line.block) {
-            next.id = old.id;
-            keep_raw_id(&old.block, &mut next.block);
-        }
-        Some(vec![next])
+        let next = super::as_block(&line_from(line.images))?;
+        let kept = match doc.blocks.get(at.line.block) {
+            Some(old) => {
+                let mut kept = Entry::with_id(old.id, old.block.clone(), None);
+                kept.block.replace_raw_or_set(next);
+                kept
+            }
+            None => entry(next),
+        };
+        Some(vec![kept])
     }
 }
 
@@ -680,14 +671,13 @@ pub fn take_out(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
     let mut entries = if let Some((col, index)) = column(&at.line).filter(|_| line.images.len() > 1) {
         let mut columns = live_columns_in(doc, top)?;
         line.images.remove(at.index);
-        let mut rest = super::as_block(&line_from(line.images))?;
+        let rest = super::as_block(&line_from(line.images))?;
         let own = super::as_block(&line_from(vec![image]))?;
         let col_blocks = &mut columns.get_mut(col)?.blocks;
         if index >= col_blocks.len() {
             return None;
         }
-        keep_raw_id(&col_blocks[index], &mut rest);
-        col_blocks[index] = rest;
+        col_blocks[index].replace_raw_or_set(rest);
         col_blocks.insert(index + 1, own);
         let entry_ref = doc.blocks.get(top)?;
         return Some(in_one(
@@ -740,11 +730,10 @@ pub fn set_column_shares(doc: &Document, block: usize, left: usize, shares: [f32
         }
         Block::Raw { kind: RawKind::Html, source, .. } => {
             let mut next = e.block.clone();
-            let Block::Raw { source: dst, inner, kind, .. } = &mut next else { return None };
             for (range, text) in columns::share_edits(source, left, shares)? {
-                crate::edit::replace_source(dst, Some(range), &text, Some((*kind, &mut *inner)));
+                next.replace_raw_source(Some(range), &text)?;
             }
-            if source.as_str() == dst.as_str() {
+            if matches!(&next, Block::Raw { source: dst, .. } if dst.as_str() == source.as_str()) {
                 return None;
             }
             Some(LayoutEdit {
@@ -781,9 +770,9 @@ fn patched_block(doc: &Document, patched: String) -> Option<Block> {
     if blocks.len() != 1 {
         return None;
     }
-    let mut block = blocks.pop()?;
-    if let Block::Raw { kind: RawKind::Html, source, .. } = &mut block {
-        *source = patched;
+    let block = blocks.pop()?;
+    if matches!(block, Block::Raw { kind: RawKind::Html, .. }) {
+        return Some(Block::raw(patched, RawKind::Html));
     }
     Some(block)
 }
@@ -840,10 +829,8 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
         let patched = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             super::patch_line_image_source(&orig, at.index, src_change, alt_change, title_change)
         })?;
-        let mut new_leaf = patched_block(doc, patched)?;
-        let slot = columns.get_mut(col)?.blocks.get_mut(index)?;
-        keep_raw_id(slot, &mut new_leaf);
-        *slot = new_leaf;
+        let new_leaf = patched_block(doc, patched)?;
+        columns.get_mut(col)?.blocks.get_mut(index)?.replace_raw_or_set(new_leaf);
         live_columns_to_block(columns)
     } else {
         let orig = if at.line.steps.is_empty() {
@@ -854,10 +841,7 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
         let patched = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             super::patch_line_image_source(&orig, at.index, src_change, alt_change, title_change)
         })?;
-        let mut new_leaf = patched_block(doc, patched)?;
-        if let Some(old_leaf) = doc.node(&at.line) {
-            keep_raw_id(old_leaf, &mut new_leaf);
-        }
+        let new_leaf = patched_block(doc, patched)?;
         replace_leaf(doc, &at.line, new_leaf)?
     };
     Some(LayoutEdit {
@@ -896,11 +880,8 @@ pub fn remove_image(doc: &Document, at: ImagePlace, open: impl Fn(&str) -> Docum
 }
 
 fn replace_leaf(doc: &Document, at: &ImageLine, leaf: Block) -> Option<Block> {
-    if at.steps.is_empty() {
-        return Some(leaf);
-    }
     let mut root = doc.blocks.get(at.block)?.block.clone();
-    *block_at_mut(&mut root, &at.steps)? = leaf;
+    block_at_mut(&mut root, &at.steps)?.replace_raw_or_set(leaf);
     Some(root)
 }
 
@@ -910,13 +891,11 @@ pub fn replace_document_line(doc: &Document, at: ImageLine, line: Line, index: O
     let entry_ref = doc.blocks.get(top)?;
     let block = if let Some((col, index)) = column(&at) {
         let mut columns = live_columns_in(doc, top)?;
-        let mut next = super::as_block(&line)?;
-        let slot = columns.get_mut(col)?.blocks.get_mut(index)?;
-        keep_raw_id(slot, &mut next);
-        *slot = next;
+        let next = super::as_block(&line)?;
+        columns.get_mut(col)?.blocks.get_mut(index)?.replace_raw_or_set(next);
         live_columns_to_block(columns)
     } else {
-        let mut leaf = if !at.steps.is_empty() && line.images.len() > 1 {
+        let leaf = if !at.steps.is_empty() && line.images.len() > 1 {
             let old = document_line(doc, &at)?;
             let changes = line.images.iter().enumerate().rev()
                 .filter(|(i, image)| old.images.get(*i) != Some(*image))
@@ -925,9 +904,6 @@ pub fn replace_document_line(doc: &Document, at: ImageLine, line: Line, index: O
         } else {
             super::as_block(&line)?
         };
-        if let Some(old_leaf) = doc.node(&at) {
-            keep_raw_id(old_leaf, &mut leaf);
-        }
         replace_leaf(doc, &at, leaf)?
     };
     Some(LayoutEdit {
@@ -1022,7 +998,10 @@ pub fn move_beside(doc: &Document, from: ImagePlace, target: SideTarget, right: 
                 replace_live_line(&mut columns, c, b, line.images)?;
                 (vec![Entry::with_id(entry_ref.id, live_columns_to_block(columns), None)], place(to, Some((c, b)), index))
             } else {
-                (vec![line_entry(line.images)?], place(to, None, index))
+                let entry_ref = doc.blocks.get(to)?;
+                let mut next = Entry::with_id(entry_ref.id, entry_ref.block.clone(), None);
+                next.block.replace_raw_or_set(super::as_block(&line_from(line.images))?);
+                (vec![next], place(to, None, index))
             }
         }
         SideTarget::Column { column, .. } => {

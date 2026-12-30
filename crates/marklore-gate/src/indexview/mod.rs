@@ -8,6 +8,7 @@
 
 
 mod actions;
+pub(crate) use actions::index_slot_top_pad;
 mod create;
 mod hover;
 mod load;
@@ -1548,8 +1549,8 @@ impl Editor {
         let refs_changed = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
-        if refs_changed && !self.is_index_view() && self.list.item_count() > 0 {
-            self.list.remeasure_items(0..self.list.item_count());
+        if refs_changed && !self.is_index_view() {
+            self.note_heights_all();
         }
     }
 
@@ -1713,6 +1714,7 @@ impl Editor {
 
     pub(crate) fn remeasure_doc_block(&mut self, block_ix: usize) {
         if let Some(item_ix) = self.block_to_list_item(block_ix) {
+            self.invalidate_drawn_layout();
             self.list.remeasure_items(item_ix..item_ix + 1);
         }
     }
@@ -1823,6 +1825,7 @@ impl Editor {
                 self.list.remeasure_items(lo - 1..lo);
             }
         }
+        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     pub(crate) fn land_caret_from_index(&mut self, block_ix: usize, from_top: bool) {
@@ -2738,14 +2741,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         actions::scroll_to_index_outline(self, path, window, cx);
-    }
-
-    pub(crate) fn step_index_outline_target(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        actions::step_index_outline_target(self, window, cx);
     }
 
     pub(crate) fn request_create_index_for_generated(

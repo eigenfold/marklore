@@ -2,31 +2,17 @@
 //! corrects it (pure functions, shared by the editor and the index view).
 
 use gpui::{px, Pixels};
-use marklore_core::edit::TextPath;
 
 pub(crate) const OUTLINE_TOP_OFFSET: f32 = 32.0;
 const OUTLINE_TOLERANCE: f32 = 4.0;
-const OUTLINE_MAX_SETTLE_STEPS: u8 = 12;
+pub(crate) const OUTLINE_MAX_SETTLE_STEPS: u8 = 12;
 
 #[derive(Clone, Debug)]
 pub(crate) struct OutlineJump {
-    pub(crate) path: TextPath,
     pub(crate) smooth_gen: u64,
     pub(crate) tries: u8,
     pub(crate) last_adjust_top: Option<gpui::ListOffset>,
     pub(crate) repainted_once: bool,
-}
-
-impl OutlineJump {
-    pub(crate) fn new(path: TextPath, smooth_gen: u64) -> Self {
-        Self {
-            path,
-            smooth_gen,
-            tries: OUTLINE_MAX_SETTLE_STEPS,
-            last_adjust_top: None,
-            repainted_once: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

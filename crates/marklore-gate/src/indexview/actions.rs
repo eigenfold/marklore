@@ -2031,7 +2031,7 @@ pub(super) fn should_publish_relocate(
             .any(|e| e.line == entry_line && e.href == orig_href)
 }
 
-fn index_slot_top_pad(ed: &Editor, slot_ix: usize) -> f32 {
+pub(crate) fn index_slot_top_pad(ed: &Editor, slot_ix: usize) -> f32 {
     let top_inset = if slot_ix == 0 {
         f32::from(ed.note_top_inset)
     } else {
@@ -2054,21 +2054,20 @@ pub(super) fn scroll_to_index_outline(
     cx: &mut Context<Editor>,
 ) {
     let slot_ix = path.block;
-    let (slots_len, split_off) = {
+    let split_off = {
         let Some(ix) = &this_ed.index_view else {
             return;
         };
         if slot_ix >= ix.slots.len() {
             return;
         }
-        let off = this_ed.is_split_shown().then(|| match &ix.slots[slot_ix] {
+        this_ed.is_split_shown().then(|| match &ix.slots[slot_ix] {
             IndexSlot::Prose { block_ix, .. } => {
                 Some(this_ed.source_offset_for_block(*block_ix, ix.scan.source.len()))
             }
             IndexSlot::Entry(r) => r.line_start,
             _ => None,
-        }).flatten();
-        (ix.slots.len(), off)
+        }).flatten()
     };
     if let Some(cb) = this_ed.on_heading_jump.clone() {
         let origin = this_ed.nav_anchor(None);
@@ -2087,148 +2086,12 @@ pub(super) fn scroll_to_index_outline(
             src.update(cx, |s, cx| s.go(off, false, cx));
         });
     }
-    this_ed.reveal = 0;
-    this_ed.zoom_pin = None;
-    this_ed.smooth_scroll.cancel();
-    let view = this_ed.list.viewport_bounds();
-    if view.size.height <= px(0.0) {
-        this_ed.outline_target = Some(crate::editor::OutlineJump::new(
-            path.clone(),
-            this_ed.smooth_scroll.generation(),
-        ));
-        this_ed.smooth_scroll.request_reveal_frame(window);
-        return;
-    }
-    let span = this_ed
-        .list
-        .item_span(slot_ix)
-        .map(|(y, h)| (f32::from(y), f32::from(h)));
-    let sa = index_slot_top_pad(this_ed, slot_ix);
-    let painted_y = this_ed
-        .list
-        .bounds_for_item(slot_ix)
-        .map(|b| f32::from(b.origin.y) + sa);
-    let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&this_ed.list);
-    let (delta, exact_now) = crate::editor::outline_initial_delta(
-        false,
-        true,
-        painted_y,
-        span,
-        sa,
-        f32::from(view.top() + this_ed.block_jump_inset()) - crate::editor::OUTLINE_TOP_OFFSET,
-        f32::from(est_offset),
-        f32::from(est_content),
-        slot_ix,
-        slots_len,
+    this_ed.scroll_to_outline_place(
+        crate::links::OutlinePlace::IndexSlot(slot_ix),
+        None,
+        window,
+        cx,
     );
-    let short_limit = (f32::from(view.size.height) * 2.0).max(1200.0);
-    let is_short = delta.abs() <= short_limit && exact_now;
-    if delta.abs() > 1.0 {
-        this_ed
-            .smooth_scroll
-            .clone()
-            .scroll_for_outline(delta, !is_short, window, cx);
-    }
-    this_ed.outline_target = Some(crate::editor::OutlineJump::new(
-        path.clone(),
-        this_ed.smooth_scroll.generation(),
-    ));
-    if !this_ed.smooth_scroll.is_animating() {
-        cx.notify();
-        this_ed.smooth_scroll.request_reveal_frame(window);
-    }
-}
-
-pub(super) fn step_index_outline_target(
-    this_ed: &mut Editor,
-    window: &mut Window,
-    cx: &mut Context<Editor>,
-) {
-    let Some(mut target) = this_ed.outline_target.clone() else {
-        return;
-    };
-    let smooth_gen = this_ed.smooth_scroll.generation();
-    let slots_len = this_ed.index_view.as_ref().map_or(0, |ix| ix.slots.len());
-    if smooth_gen != target.smooth_gen || target.path.block >= slots_len {
-        this_ed.outline_target = None;
-        return;
-    }
-    if this_ed.smooth_scroll.is_animating() {
-        return;
-    }
-    let view = this_ed.list.viewport_bounds();
-    if view.size.height <= px(0.0) {
-        return;
-    }
-    let slot_ix = target.path.block;
-    let sa = index_slot_top_pad(this_ed, slot_ix);
-    let painted_y = this_ed
-        .list
-        .bounds_for_item(slot_ix)
-        .map(|b| f32::from(b.origin.y) + sa);
-    let block_overlaps_view = this_ed
-        .list
-        .bounds_for_item(slot_ix)
-        .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom());
-    let current_top = this_ed.list.logical_scroll_top();
-    let at_bottom = slots_len.checked_sub(1).is_none_or(|last| {
-        this_ed
-            .list
-            .bounds_for_item(last)
-            .is_some_and(|b| b.bottom() <= view.bottom() + px(1.0))
-    });
-    match crate::editor::decide_outline_step(
-        &target,
-        smooth_gen,
-        false,
-        painted_y,
-        block_overlaps_view,
-        f32::from(view.top() + this_ed.block_jump_inset()) - crate::editor::OUTLINE_TOP_OFFSET,
-        current_top,
-        at_bottom,
-    ) {
-        crate::editor::OutlineStep::Wait => {}
-        crate::editor::OutlineStep::Done => {
-            this_ed.outline_target = None;
-        }
-        crate::editor::OutlineStep::Adjust(delta) => {
-            target.tries -= 1;
-            target.last_adjust_top = Some(current_top);
-            target.repainted_once = false;
-            this_ed.outline_target = Some(target);
-            if delta > 0.0 {
-                this_ed.list.scroll_by(px(delta));
-            } else {
-                let next = crate::editor::walk_back_offset(current_top, px(-delta), |ix| {
-                    this_ed.list.item_span(ix).map(|(_, h)| h)
-                });
-                this_ed.list.scroll_to(next);
-            }
-            cx.notify();
-            this_ed.smooth_scroll.request_reveal_frame(window);
-        }
-        crate::editor::OutlineStep::Repaint => {
-            target.tries -= 1;
-            target.repainted_once = true;
-            target.last_adjust_top = None;
-            this_ed.outline_target = Some(target);
-            cx.notify();
-            this_ed.smooth_scroll.request_reveal_frame(window);
-        }
-        crate::editor::OutlineStep::ScrollToBlock => {
-            target.tries -= 1;
-            target.last_adjust_top = None;
-            target.repainted_once = false;
-            let offset = (px(sa) - this_ed.block_jump_inset()).max(px(0.0));
-            this_ed.outline_target = Some(target);
-            this_ed.list.scroll_to(gpui::ListOffset {
-                item_ix: slot_ix,
-                offset_in_item: offset,
-            });
-            cx.notify();
-            this_ed.smooth_scroll.request_reveal_frame(window);
-        }
-    }
 }
 
 pub(crate) fn build_index_menu_entries(

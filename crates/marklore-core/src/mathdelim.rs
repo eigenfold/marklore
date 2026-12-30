@@ -18,6 +18,7 @@ pub struct MathToken {
     pub end: usize,
     pub kind: MathTokenKind,
     pub tex: String,
+    pub inline_export: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1383,6 +1384,7 @@ fn mask_with_spans(src: &str, spans: Vec<ScannedSpan>) -> Option<MaskedMath> {
                 end: s.end,
                 kind: s.kind,
                 tex: s.tex,
+                inline_export: s.inline_export,
             },
         );
     }

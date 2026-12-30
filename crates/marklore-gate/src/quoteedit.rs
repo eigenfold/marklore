@@ -69,6 +69,7 @@ impl PointerTarget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HitEpoch {
     doc_rev: u64,
+    layout_rev: u64,
     mode: crate::modes::Mode,
     fold_rev: u64,
     body_size: u16,
@@ -149,7 +150,9 @@ impl ReadingPin {
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     drawn_texts: DrawnTexts,
-    pub(crate) pending_reveal: Option<crate::links::RevealRequest>,
+    pub(crate) footnote_drawn: crate::linkpreview::FootnoteDrawn,
+    pub(crate) reveal: crate::links::RevealOwner,
+    pub(crate) layout_rev: u64,
     pub(crate) pressed_mark: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     pub(crate) fresh_fn_host: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) head_writes: u64,
@@ -450,8 +453,15 @@ impl Editor {
             )
     }
 
+    pub(crate) fn is_diagram_open_for(&self, path: &TextPath, is_diagram: bool) -> bool {
+        is_diagram
+            && path.cell.is_none()
+            && self.editable
+            && self.drag_state().diagram_open.as_ref() == Some(path)
+    }
+
     pub(crate) fn is_diagram_open(&self, path: &TextPath) -> bool {
-        self.editable && self.drag_state().diagram_open.as_ref() == Some(path) && self.is_diagram_block(path)
+        self.is_diagram_open_for(path, self.is_diagram_block(path))
     }
 
     pub(crate) fn set_diagram_open(&mut self, path: Option<TextPath>) {
@@ -461,10 +471,10 @@ impl Editor {
         let old = self.drag_state_mut().diagram_open.take();
         self.drag_state_mut().diagram_open = path.clone();
         if let Some(prev) = old {
-            self.remeasure_block_keeping_reading_line(prev.block);
+            self.note_height_row(prev.block, true);
         }
         if let Some(next) = path {
-            self.remeasure_block_keeping_reading_line(next.block);
+            self.note_height_row(next.block, true);
         }
         self.active = None;
     }
@@ -507,7 +517,15 @@ impl Editor {
             && !e.anchor_before
             && !e.anchor_after;
         let path = open.then(|| self.caret.path.clone());
-        self.drag_state_mut().diagram_open = path;
+        let old = std::mem::replace(&mut self.drag_state_mut().diagram_open, path.clone());
+        if old != path {
+            if let Some(prev) = old {
+                self.note_height_row(prev.block, true);
+            }
+            if let Some(next) = path {
+                self.note_height_row(next.block, true);
+            }
+        }
     }
 
     pub(crate) fn close_open_block_editors(&mut self) {
@@ -1123,11 +1141,20 @@ impl Editor {
         taken.or_else(|| self.drag_state().drawn_texts.borrow().get(path).cloned())
     }
 
-    /// Whether drawn geometry matches the live document revision and layout epoch.
+    /// Whether drawn geometry matches the live document revision, layout epoch,
+    /// and horizontal table scroll offsets.
     pub(crate) fn drawn_layout_valid(&self) -> bool {
-        self.paint_shows_doc()
+        !self.paint_is_stale(self.doc_rev())
             && self.drag_state().hit_epoch == Some(self.current_hit_epoch(self.last_list_w))
             && !self.table_hits.any_hscroll_moved()
+    }
+
+    /// Marks drawn coordinates stale after order, fold, wrap, clip, or height
+    /// changes without changing `doc_rev`.
+    pub(crate) fn invalidate_drawn_layout(&mut self) {
+        let next = self.drag_state().layout_rev.wrapping_add(1);
+        self.drag_state_mut().layout_rev = next;
+        self.forget_paint();
     }
 
     pub(crate) fn clear_pressed_mark(&self) {
@@ -1142,7 +1169,7 @@ impl Editor {
     /// The code block whose painted padded body covers `pos` at the current
     /// document revision, if any (for context-menu hits outside the text).
     pub(crate) fn code_body_at(&self, pos: gpui::Point<Pixels>) -> Option<TextPath> {
-        if !self.paint_shows_doc() {
+        if !self.drawn_layout_valid() {
             return None;
         }
         self.drag_state()
@@ -1301,13 +1328,8 @@ impl Editor {
     }
 
     pub(crate) fn clear_pointer_competing_scroll(&mut self) {
-        self.reveal = 0;
-        self.outline_target = None;
         self.zoom_pin = None;
-        if self.smooth_scroll.following_caret() {
-            self.smooth_scroll.cancel();
-        }
-        self.clear_pending_reveal();
+        self.cancel_reveal();
     }
 
     pub(crate) fn resolve_pointer_target(&self, pos: gpui::Point<Pixels>, for_drag: bool) -> Option<PointerTarget> {
@@ -1514,10 +1536,6 @@ impl Editor {
         compute_effective_drag_viewport(self.list.viewport_bounds(), self.toolbar_cover())
     }
 
-    pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
-        self.reestimate_rows(Some(ix..ix + 1), true);
-    }
-
     fn is_atomic_pin_path(&self, path: &TextPath) -> bool {
         let block_is_atomic = self.doc.blocks.get(path.block).is_some_and(|e| {
             matches!(&e.block, Block::Raw { .. })
@@ -1582,7 +1600,13 @@ impl Editor {
         if self.drag_state().pending_pin.is_some() {
             return;
         }
-        if self.list_item_to_block(self.list.logical_scroll_top().item_ix) != Some(remeasured_block) {
+        let top = self.list.logical_scroll_top();
+        if self.list_item_to_block(top.item_ix) != Some(remeasured_block) {
+            return;
+        }
+        let top_pad = self.places.get(remeasured_block).map_or(px(0.0), |p| px(p.space_above))
+            + if top.item_ix == 0 { self.note_top_inset } else { px(0.0) };
+        if top.offset_in_item <= top_pad + px(0.5) {
             return;
         }
         if let Some(pin) = self.pick_reading_pin(Some(remeasured_block)) {
@@ -1627,7 +1651,7 @@ impl Editor {
         };
         if pin.path != *path
             || self.zoom_pin.is_some()
-            || self.outline_target.is_some()
+            || self.has_outline_target()
             || self.smooth_scroll.generation() != pin.scroll_gen
             || pin.attempts_left == 0
         {
@@ -1655,99 +1679,6 @@ impl Editor {
         });
     }
 
-    /// Requests a list autoscroll during `TextBlock::prepaint` so the settled
-    /// frame of an outline jump already lands at the target inset before paint.
-    pub(crate) fn apply_pre_paint_outline(
-        &self,
-        path: &TextPath,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-    ) {
-        let Some(target) = self.outline_target.as_ref() else {
-            return;
-        };
-        if target.path != *path
-            || self.is_index_view()
-            || self.zoom_pin.is_some()
-            || self.smooth_scroll.is_animating()
-            || self.smooth_scroll.generation() != target.smooth_gen
-            || target.tries == 0
-        {
-            return;
-        }
-        let list_bounds = self.drag_state().list_bounds.get();
-        if list_bounds.size.height <= px(0.0) {
-            return;
-        }
-        let dy = bounds.top() - (list_bounds.top() + self.block_jump_inset());
-        if f32::from(dy).abs() <= 0.5 {
-            return;
-        }
-        window.request_autoscroll(Bounds {
-            origin: point(list_bounds.origin.x, list_bounds.origin.y + dy),
-            size: list_bounds.size,
-        });
-    }
-
-    /// Remaining scroll distance `(clamped_px, target_measured, view_h)` for an
-    /// active outline glide using live `ListState` heights.
-    pub(crate) fn outline_live_remaining(&self, smooth_gen: u64) -> Option<(f32, bool, f32)> {
-        if self.is_index_view() {
-            return None;
-        }
-        let target = self.outline_target.as_ref()?;
-        if target.smooth_gen != smooth_gen || target.path.block >= self.doc.blocks.len() {
-            return None;
-        }
-        let view = self.list.viewport_bounds();
-        let view_h = f32::from(view.size.height);
-        if view_h <= 0.0 {
-            return None;
-        }
-        let (top_y, h) = self
-            .list
-            .item_span(target.path.block)
-            .map(|(y, h)| (f32::from(y), f32::from(h)))?;
-        let target_y = f32::from(view.top() + self.block_jump_inset());
-        let painted_y = if self.paint_shows_doc() {
-            self.painted
-                .get(&target.path)
-                .map(|(b, _)| f32::from(b.origin.y))
-                .filter(|&y| y >= top_y - 2.0 && y <= top_y + h + 2.0)
-        } else {
-            None
-        };
-        let raw = if let Some(y) = painted_y {
-            y - target_y
-        } else {
-            let sa = if target.path.steps.is_empty() {
-                self.places.get(target.path.block).map_or(0.0, |p| p.space_above)
-                    + if target.path.block == 0 {
-                        f32::from(self.note_top_inset)
-                    } else {
-                        0.0
-                    }
-            } else {
-                0.0
-            };
-            top_y + sa - target_y
-        };
-        let current_top = self.list.logical_scroll_top();
-        let at_top = current_top.item_ix == 0 && f32::from(current_top.offset_in_item) <= 0.5;
-        if (raw < 0.0 && at_top) || (raw > 0.0 && self.is_at_doc_bottom(view)) {
-            return Some((0.0, true, view_h));
-        }
-        let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
-        let max_scroll = f32::from((est_content - view.size.height).max(px(0.0)));
-        let (_, _, clamped) =
-            crate::smooth_scroll::clamp_delta(f32::from(est_offset), max_scroll, raw);
-        let target_measured = painted_y.is_some()
-            || (raw > 0.0
-                && raw <= view_h
-                && self.list.bounds_for_item(target.path.block).is_some());
-        Some((clamped, target_measured, view_h))
-    }
-
     /// Whether `pin`'s line is still where it was pinned, as last painted.
     pub(crate) fn reading_pin_holds(&self, pin: &ReadingPin) -> bool {
         self.painted
@@ -1763,7 +1694,7 @@ impl Editor {
     ) {
         if let Some(mut pin) = self.drag_state_mut().pending_pin.take()
             && self.zoom_pin.is_none()
-            && self.outline_target.is_none()
+            && !self.has_outline_target()
             && self.smooth_scroll.generation() == pin.scroll_gen
             && pin.attempts_left > 0
         {
@@ -1784,7 +1715,7 @@ impl Editor {
                 }
                 if let Some((bounds, lay)) = self.painted.get(&pin.path).cloned() {
                     if pin.path == self.caret.path {
-                        self.reveal = 0;
+                        self.cancel_reveal_if_caret();
                     }
                     let cur_y = pin.current_y(bounds, &lay);
                     let dy = cur_y - pin.target_y;
@@ -2671,6 +2602,7 @@ impl Editor {
         let d = self.drag_state_mut();
         d.code_clips.borrow_mut().clear();
         d.drawn_texts.borrow_mut().clear();
+        d.footnote_drawn.borrow_mut().clear();
         d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
         d.fresh_blocks.borrow_mut().clear();
@@ -2680,6 +2612,7 @@ impl Editor {
     fn current_hit_epoch(&self, list_w: f32) -> HitEpoch {
         HitEpoch {
             doc_rev: self.doc_rev(),
+            layout_rev: self.drag_state().layout_rev,
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
             body_size: self.body_size,
@@ -2696,6 +2629,7 @@ impl Editor {
         let epoch = self.current_hit_epoch(list_w);
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();
+        d.fresh_fn_host.set(false);
         if d.hit_epoch != Some(epoch) {
             // The same text laid out anew (a resize, a zoom) under a held drag:
             // its end is looked up again once this frame is painted.
@@ -2747,12 +2681,17 @@ impl Editor {
             let s = self.drag_state().last_scale_factor;
             if s > 0.0 { s } else { 1.0 }
         };
+        let fn_host_item = self.footnote_host_list_item();
+        let fn_host_fresh = after_paint && self.drag_state().fresh_fn_host.replace(false);
         let mut deltas: std::collections::HashMap<usize, Pixels> = std::collections::HashMap::new();
         if after_paint {
             let visible = self.list.laid_out_item_range();
             let fresh = std::mem::take(&mut *self.drag_state().fresh_blocks.borrow_mut());
-            let fresh: std::collections::HashSet<usize> =
+            let mut fresh: std::collections::HashSet<usize> =
                 fresh.into_iter().filter_map(|block| self.block_to_list_item(block)).collect();
+            if fn_host_fresh && let Some(item) = fn_host_item {
+                fresh.insert(item);
+            }
             let (next_ys, next_deltas) = compute_after_paint_row_sync(
                 visible,
                 self.list.retained_item_range(),
@@ -2791,8 +2730,6 @@ impl Editor {
         let active_block = self.caret.path.block;
         let active_in_vis = !after_paint || keep.contains(&active_block);
         let prop_in_vis = !after_paint || keep.contains(&0);
-        let fn_host_item = self.footnote_host_list_item();
-        let fn_host_fresh = after_paint && self.drag_state().fresh_fn_host.replace(false);
         let fn_host_kept = fn_host_item.is_some_and(|item| !after_paint || self.drag_state().row_ys.contains_key(&item));
         if after_paint || !item_deltas.is_empty() {
             if after_paint {
@@ -2891,11 +2828,15 @@ impl Editor {
             }
             if !fn_host_kept {
                 self.footnote_bounds.borrow_mut().clear();
+                self.drag_state().footnote_drawn.borrow_mut().clear();
             } else if !fn_host_fresh
                 && let Some(&dy) = fn_host_item.and_then(|item| item_deltas.get(&item))
             {
                 for b in self.footnote_bounds.borrow_mut().values_mut() {
                     b.origin.y += dy;
+                }
+                for text in self.drag_state().footnote_drawn.borrow_mut().values_mut() {
+                    text.bounds.origin.y += dy;
                 }
             }
             if !self.ai_marks.raw_rects.borrow().is_empty() && !self.ai_marks.raw.is_empty() {
@@ -3048,6 +2989,7 @@ mod tests {
         use super::HitEpoch;
         let base = HitEpoch {
             doc_rev: 3,
+            layout_rev: 0,
             mode: crate::modes::Mode::Edit,
             fold_rev: 1,
             body_size: crate::settings::BODY_SIZE_DEFAULT,
@@ -3060,6 +3002,7 @@ mod tests {
         };
         assert_eq!(base, base);
         assert_ne!(base, HitEpoch { index_rows: Some(1), ..base });
+        assert_ne!(base, HitEpoch { layout_rev: 1, ..base });
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });

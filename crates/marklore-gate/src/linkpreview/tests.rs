@@ -1856,7 +1856,7 @@ mod suite {
             w.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
-        vcx.update(|_, cx| {
+        vcx.update(|w, cx| {
             ed.update(cx, |ed, cx| {
                 let live = super::super::LivePreviewDoc::of(ed, false);
                 assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev()));
@@ -1867,8 +1867,14 @@ mod suite {
                 let next_size = ed.body_size + 1;
                 ed.take_body_size(next_size, cx);
                 let resized = super::super::LivePreviewDoc::of(ed, false);
+                assert!(resized.places.is_none(), "places of the old size are not handed on");
+            });
+            w.draw(cx).clear(cx);
+            ed.update(cx, |ed, _| {
+                let next_size = ed.body_size;
+                let resized = super::super::LivePreviewDoc::of(ed, false);
                 let blocks: Vec<&Block> = resized.doc.blocks.iter().map(|e| &e.block).collect();
-                let (px_after, places_after) = resized.places.expect("reestimated note carries new-size places");
+                let (px_after, places_after) = resized.places.expect("the next frame works the places out again");
                 assert_eq!(px_after, f32::from(next_size));
                 let gaps = |places: &[sections::Place]| places.iter().map(|p| p.space_above).collect::<Vec<_>>();
                 assert_eq!(gaps(&places_after), gaps(&sections::places(&blocks, px_after)));
@@ -4222,6 +4228,336 @@ mod suite {
         send(vcx, pane_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
         assert_eq!(vcx.update(|_, cx| shell.read(cx).settings_panel.as_ref().unwrap().info_open), None, "settings: real scroll closes info");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn first_block_diagram_picture_and_formula_stay_at_top_and_diagram_zoom_keeps_top_edge() {
+        use crate::editor::Editor;
+        use crate::modes::Mode;
+        use gpui::{Entity, TestAppContext, VisualTestContext};
+        use std::path::PathBuf;
+
+        fn open_read<'a>(
+            cx: &'a mut TestAppContext,
+            file: PathBuf,
+            text: String,
+        ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                Editor::from_text(
+                    file,
+                    text,
+                    None,
+                    crate::editor::state_tests::test_style(),
+                    "test",
+                    18,
+                    PathBuf::new(),
+                    cx,
+                )
+            });
+            vcx.simulate_resize(size(px(1000.0), px(500.0)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx)));
+            vcx.run_until_parked();
+            (ed, vcx)
+        }
+
+        fn pump(vcx: &mut VisualTestContext, frames: usize) {
+            for _ in 0..frames {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.draw(cx).clear(cx);
+                });
+            }
+            vcx.run_until_parked();
+        }
+
+        let tail = "After.\n\n".repeat(60);
+        // 1. First-block diagram
+        {
+            let note = format!("```mermaid\ngraph TD\nTopA-->TopB\nTopB-->TopC\n```\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, PathBuf::from("Note.md"), note);
+            pump(vcx, 6);
+            vcx.update(|_, cx| {
+                let top = ed.read(cx).list.logical_scroll_top();
+                assert_eq!(top, gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "diagram first block must stay at top");
+            });
+            let before_top_y = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.top())
+            });
+            vcx.update(|_, cx| {
+                crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(0), Some(2.0), cx);
+            });
+            pump(vcx, 4);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                if let (Some(y0), Some(y1)) = (before_top_y, e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.top())) {
+                    assert!((f32::from(y1 - y0)).abs() <= 1.0, "diagram zoom moved top edge: {y0:?} -> {y1:?}");
+                }
+            });
+        }
+        // 2. First-block display formula
+        {
+            let note = format!("$$\n\\sum_{{i=1}}^{{n}} i = \\frac{{n(n+1)}}{{2}}\n$$\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, PathBuf::from("Note.md"), note);
+            pump(vcx, 4);
+            vcx.update(|_, cx| {
+                assert_eq!(ed.read(cx).list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "formula first block must stay at top");
+            });
+        }
+        // 3. First-block picture (real PNG so async decode notes row 0's height)
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "marklore-t642q-pic-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let img = image::RgbaImage::from_fn(600, 480, |x, y| {
+                image::Rgba([(x % 255) as u8, (y % 255) as u8, 128, 255])
+            });
+            let mut png_bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .expect("encode png");
+            std::fs::write(dir.join("pic.png"), png_bytes).expect("write png");
+            let note_path = dir.join("pic.md");
+            let note = format!("![pic](pic.png)\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, note_path, note);
+            pump(vcx, 8);
+            vcx.update(|_, cx| {
+                assert_eq!(ed.read(cx).list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "picture first block must stay at top");
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn for_window_equal_width_updates_cached_diagram_row() {
+        let diag = "```mermaid\ngraph TD\nP1-->P2\nP2-->P3\n```";
+        let prepared = super::super::prep::prepare_preview_payload(
+            std::path::PathBuf::from("diag.md"),
+            None,
+            format!("Lead paragraph.\n\n{diag}\n"),
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let before = f32::from(prepared.hints[1]);
+        let font_px = 16.0 * crate::diagram::FONT_SHARE;
+        let inner_w = super::super::prep::PREVIEW_HINT_COL_W - 2.0 * (crate::diagram_view::CARD_BORDER + crate::diagram_view::HOST_PAD);
+        let key = crate::diagram::CompileKey::new(diag, crate::theme::current(), font_px, inner_w);
+        crate::diagram_view::seed_compiled_for_test(key, diag, 200.0, 320.0);
+        let updated = prepared.for_window(
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            0.0,
+            None,
+            None,
+        );
+        let after = f32::from(updated.hints[1]);
+        assert!(after > before, "equal-width for_window must apply cached diagram height: {before} -> {after}");
+    }
+
+    #[test]
+    fn for_window_reading_style_updates_places_and_code_hint() {
+        struct RestoreSettings(crate::settings::Settings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let prev = crate::settings::current();
+        let _restore = RestoreSettings(prev.clone());
+        let mut s = prev;
+        s.typeface = crate::settings::Typeface::Serif;
+        s.reading_style = crate::settings::ReadingStyle::Standard;
+        crate::settings::set(s.clone());
+
+        let text = format!("# Heading\n\nLead paragraph.\n\n```rust\n{}```\n", "y\n".repeat(12));
+        let prepared = super::super::prep::prepare_preview_payload(
+            std::path::PathBuf::from("style.md"),
+            None,
+            text,
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let std_gap = prepared.bundle.places[1].space_above;
+        let std_code = f32::from(prepared.hints[2]);
+
+        s.reading_style = crate::settings::ReadingStyle::Compact;
+        crate::settings::set(s);
+        let updated = prepared.for_window(
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            0.0,
+            None,
+            None,
+        );
+        let compact_gap = updated.bundle.places[1].space_above;
+        let compact_code = f32::from(updated.hints[2]);
+        assert!(
+            (compact_gap - std_gap).abs() > 0.5,
+            "for_window must recompute places on reading style change: {std_gap} -> {compact_gap}"
+        );
+        assert!(
+            compact_code < std_code,
+            "for_window must shrink code hint for compact serif style: {std_code} -> {compact_code}"
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn preview_card_reading_style_and_clamped_resize_update_estimates() {
+        struct RestoreSettings(crate::settings::Settings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let prev = crate::settings::current();
+        let _restore = RestoreSettings(prev.clone());
+        let mut s = prev;
+        s.typeface = crate::settings::Typeface::Serif;
+        s.reading_style = crate::settings::ReadingStyle::Standard;
+        crate::settings::set(s.clone());
+
+        let dir = std::env::temp_dir().join(format!("marklore-peek-style-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("card.md");
+        let mut text = String::new();
+        for i in 0..30 {
+            text.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        let code_row = 30usize;
+        text.push_str(&format!("```rust\n{}```\n", "y\n".repeat(12)));
+        for i in 0..25 {
+            text.push_str(&format!("\nMid spacer {i}.\n"));
+        }
+        let wrap_row = 56usize;
+        text.push_str(&format!("\n```rust\n{}\n```\n", "z".repeat(160)));
+        for i in 0..25 {
+            text.push_str(&format!("\nTail spacer {i}.\n"));
+        }
+        let diag_row = 82usize;
+        let diag_lines: String = (0..60).map(|i| format!("D{i}-->D{}\n", i + 1)).collect();
+        text.push_str(&format!("\n```mermaid\ngraph TD\n{diag_lines}```\n"));
+        std::fs::write(&path, text).unwrap();
+        let path = path.canonicalize().unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::initial_text_style(&s);
+        let (shell, vcx) = cx.add_window_view(|w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-peek-style", s.body_size, dir.join("settings.cfg"), w, cx)
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        vcx.run_until_parked();
+        let (ed, peek) = vcx.update(|_, cx| {
+            let sh = shell.read(cx);
+            (sh.editor().unwrap().clone(), sh.note_peek().clone())
+        });
+        vcx.update(|w, cx| {
+            peek.update(cx, |pk, cx| {
+                pk.request(row_preview(&path, ed.entity_id(), PeekLocation::Top), cx);
+                assert!(pk.toggle_pin(Some(w), cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let std_code = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(code_row).expect("code hint").1)
+        });
+        let mut next = s;
+        next.reading_style = crate::settings::ReadingStyle::Compact;
+        vcx.update(|w, cx| shell.update(cx, |sh, cx| sh.apply_settings(next, w, cx)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let compact_code = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(code_row).expect("compact code hint").1)
+        });
+        assert!(compact_code < std_code, "preview card compact style must shrink code height: {std_code} -> {compact_code}");
+        vcx.update(|w, cx| {
+            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: code_row, offset_in_item: px(0.0) });
+            w.draw(cx).clear(cx);
+        });
+        let code_drawn = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.bounds_for_item(code_row).expect("code drawn").size.height)
+        });
+        assert!((compact_code - code_drawn).abs() <= 24.0, "compact code: est={compact_code} drawn={code_drawn}");
+
+        // Equal-width height-only card resize: keeps measured non-diagram row and updates off-screen diagram row.
+        let diag_tall = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(diag_row).expect("tall diag hint").1)
+        });
+        vcx.simulate_resize(size(px(1200.0), px(360.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let (code_kept, diag_short) = vcx.update(|_, cx| {
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            (
+                f32::from(list.item_span(code_row).expect("kept code").1),
+                f32::from(list.item_span(diag_row).expect("short diag hint").1),
+            )
+        });
+        assert!((code_kept - code_drawn).abs() < 0.5, "height-only card resize must keep measured row: {code_drawn} vs {code_kept}");
+        assert!(diag_short < diag_tall - 40.0, "height-only card resize must shrink off-screen diagram: {diag_tall} -> {diag_short}");
+
+        // Clamp card in a narrow window, unwrap an off-screen code row, verify estimate uses actual card width.
+        vcx.update(|_, cx| {
+            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+        });
+        vcx.simulate_resize(size(px(420.0), px(500.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let wrapped_h = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(wrap_row).expect("wrapped hint").1)
+        });
+        vcx.update(|_, cx| {
+            peek.update(cx, |pk, cx| pk.set_code_wrapped(&TextPath::top(wrap_row), false, cx));
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let unwrapped_h = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(wrap_row).expect("unwrapped hint").1)
+        });
+        assert!(unwrapped_h < wrapped_h, "unwrapping in clamped card must shrink row: {wrapped_h} -> {unwrapped_h}");
+        vcx.update(|w, cx| {
+            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) });
+            w.draw(cx).clear(cx);
+        });
+        let unwrapped_drawn = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.bounds_for_item(wrap_row).expect("unwrapped drawn").size.height)
+        });
+        assert!((unwrapped_h - unwrapped_drawn).abs() <= 24.0, "unwrapped clamped card: est={unwrapped_h} drawn={unwrapped_drawn}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

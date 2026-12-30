@@ -454,6 +454,7 @@ pub(super) fn open_diagram_viewer_compiled(ed: &mut Editor, compiled: Rc<Compile
 }
 
 fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, window: &mut Window, cx: &mut Context<Editor>) {
+    ed.clear_pressed_mark();
     let prev_focus = window.focused(cx);
     let editor = cx.weak_entity();
     let mut focus_out = None;
@@ -484,7 +485,7 @@ fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, win
 
 pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut Window, cx: &mut Context<Editor>) -> Result<(), String> {
     let Some(Block::Raw { source, .. }) = ed.doc.node(path) else { return Err("not a raw block".into()) };
-    let col = crate::settings::current().column_width_px(f32::from(ed.style.size));
+    let col = ed.column_width_for_list(ed.live_list_width(Some(window)));
     let (font_px, inner_w) = diagram_metrics(
         ed.style.size,
         effective_card_width(
@@ -512,7 +513,7 @@ pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut
     };
     open_diagram_viewer_with_content(ed, ViewerContent::Loading { key, raw: raw.clone() }, window, cx);
     let viewer_id = ed.diagram_viewer.as_ref().map_or_else(|| cx.entity_id(), |v| v.entity.entity_id());
-    request_compile(key, raw, text, theme, fit_inputs, None, Waiter::entity(viewer_id), window, cx);
+    request_compile(key, raw, text, theme, fit_inputs, None, None, ed.style.page_scale, Waiter::entity(viewer_id), window, cx);
     Ok(())
 }
 

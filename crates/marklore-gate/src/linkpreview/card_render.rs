@@ -293,8 +293,12 @@ impl NotePeek {
             let lib_root = self.library_root.clone();
             let pad_x = space::S6;
             let inner_w = px(super::folds::card_inner_width(card_w));
-            if self.drag.is_none() {
-                self.sync_loaded_estimates_for_size(f32::from(inner_w), body_h);
+            let is_resizing_drag = matches!(
+                self.drag.as_ref().map(|d| d.kind),
+                Some(super::float_win::DragKind::Resize(_))
+            );
+            if !is_resizing_drag || self.resize_flush_due.replace(false) {
+                self.flush_loaded_heights(f32::from(inner_w), body_h);
             }
             let is_footnote_preview = loaded.is_footnote_preview;
             let footnote_preview_num = loaded.footnote_preview_num;
@@ -379,6 +383,7 @@ impl NotePeek {
                             images: img_ctx.as_ref(),
                             footnotes: Some(&footnotes),
                             in_footnote: footnote_preview_num,
+                            footnote_drawn: None,
                             details_folds: Some(&details_folds),
                             code_open: Some(&code_open),
                             code_unwrapped: Some(&code_unwrapped),

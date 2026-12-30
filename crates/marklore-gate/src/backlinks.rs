@@ -1308,8 +1308,7 @@ pub(crate) fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[Backl
 
     // An anchor on a line of its own marks the block after it (Electron's
     // `markedBlock`): its count and label go there.
-    let is_anchor = |bix: usize| crate::sections::is_anchor(&doc.blocks[bix].block);
-    let marked = |bix: usize| (bix..doc.blocks.len()).find(|&j| !is_anchor(j)).unwrap_or(bix);
+    let marked = |bix: usize| anchors.marked_block(bix);
     // The block a fragment names, with a text for it when the block's own
     // label does not say what was named.
     let resolve = |frag: &str| match anchors.spot(frag) {
@@ -2437,6 +2436,7 @@ impl Editor {
         let lower_name = opts.name.to_lowercase();
         let note_path = self.file.clone();
         self.dismiss_link_preview(false, cx);
+        self.clear_pressed_mark();
         self.backlinks.repair_dialog = Some(RepairDialogState {
             note_path: note_path.clone(),
             href,

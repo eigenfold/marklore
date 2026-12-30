@@ -3738,6 +3738,31 @@ mod tests {
         vcx.simulate_click(mark_pt, Modifiers::default());
         vcx.run_until_parked();
         assert!(opened(&mut *vcx), "plain click should open mark");
+
+        // 4. Dialog taking over between press and release clears pressed mark.
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(false, w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_mouse_down(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.open_dialog(
+                    crate::dialog::ModalDialog {
+                        title: "t".into(),
+                        message: "m".into(),
+                        buttons: Vec::new(),
+                        default_ix: 0,
+                        cancel_ix: 0,
+                    },
+                    w,
+                    cx,
+                );
+                e.close_dialog(w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!opened(&mut *vcx), "dialog between press and release must end mark press");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
