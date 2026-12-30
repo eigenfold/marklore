@@ -136,7 +136,7 @@ fn split_with_frontmatter(src: &str, allow_frontmatter: bool) -> Vec<Span> {
     let mut spans: Vec<Span> = Vec::new();
     let mut is_para: Vec<bool> = Vec::new();
     let mut depth = 0usize;
-    let masked = mask_math_pipes(src);
+    let masked = crate::table::mask_math_pipes(src);
     let pipe_src = masked.as_ref().map_or(src, |(m, _)| m.as_str());
     let math_masked = crate::mathdelim::mask_for_parse(pipe_src);
     let parse_src = math_masked.as_ref().map_or(pipe_src, |m| m.src.as_str());
@@ -543,51 +543,10 @@ pub(crate) fn unmask_cjk_punct(s: &str, map: &[(char, char)]) -> String {
     out
 }
 
-/// Electron's `folio_math_tables` (`src/markdown.js`): on lines holding a
-/// pipe, outside fenced code, the pipes inside formulas are hidden from the
-/// table rule, so `| $a|b$ | c |` reads as a table row of two cells. They
-/// become a character of the same length that the text lacks (offsets stay)
-/// and are put back in what is read (`cow`).
-fn mask_math_pipes(src: &str) -> Option<(String, char)> {
-    if !src.contains('|') || !(src.contains('$') || src.contains("\\(")) {
-        return None;
-    }
-    let marker = ('\u{1}'..='\u{8}').chain('\u{e}'..='\u{1f}').find(|&c| !src.contains(c))?;
-    let fence_of = |line: &str| {
-        let t = line.trim_start();
-        let c = t.chars().next().filter(|&c| c == '`' || c == '~')?;
-        (t.chars().take_while(|&x| x == c).count() >= 3).then_some(c)
-    };
-    let mut out = String::with_capacity(src.len());
-    let mut fence: Option<char> = None;
-    for (k, line) in src.split('\n').enumerate() {
-        if k > 0 {
-            out.push('\n');
-        }
-        if let Some(f) = fence_of(line) {
-            fence = match fence {
-                None => Some(f),
-                Some(open) if open == f => None,
-                keep => keep,
-            };
-            out.push_str(line);
-            continue;
-        }
-        if fence.is_some() || !line.contains('|') {
-            out.push_str(line);
-            continue;
-        }
-        let chars: Vec<char> = line.chars().collect();
-        let guard = crate::table::math_pipes(&chars);
-        out.extend(chars.iter().zip(guard).map(|(&c, g)| if g { marker } else { c }));
-    }
-    (out != src).then_some((out, marker))
-}
-
 /// `text` as the Markdown parser is given it here: every formula in the form
 /// the parser knows, each byte where it was. `None` when that is `text` itself.
 pub fn mask_formulas(text: &str) -> Option<String> {
-    let piped = mask_math_pipes(text).map(|(masked, _)| masked);
+    let piped = crate::table::mask_math_pipes(text).map(|(masked, _)| masked);
     let masked = crate::mathdelim::mask_for_parse(piped.as_deref().unwrap_or(text)).map(|m| m.src);
     masked.or(piped)
 }
@@ -1061,7 +1020,7 @@ fn with_events<R>(text: &str, read: impl FnOnce(&[(Event, Range<usize>)]) -> R) 
         }
     }
 
-    let pipe_masked = mask_math_pipes(text);
+    let pipe_masked = crate::table::mask_math_pipes(text);
     let pipe_src = pipe_masked.as_ref().map_or(text, |(m, _)| m.as_str());
     let (math_src, math_tokens) = match crate::mathdelim::mask_for_parse(pipe_src) {
         Some(mm) => (Some(mm.src), Some(mm.tokens)),

@@ -1052,44 +1052,6 @@ thread_local! {
     static EXPORT_CJK_MAP: std::cell::RefCell<Vec<(char, char)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn mask_math_pipes(src: &str) -> Option<(String, char)> {
-    if !src.contains('|') || !(src.contains('$') || src.contains("\\(")) {
-        return None;
-    }
-    let marker = ('\u{1}'..='\u{8}')
-        .chain('\u{e}'..='\u{1f}')
-        .find(|&c| !src.contains(c))?;
-    let fence_of = |line: &str| {
-        let t = line.trim_start();
-        let c = t.chars().next().filter(|&c| c == '`' || c == '~')?;
-        (t.chars().take_while(|&x| x == c).count() >= 3).then_some(c)
-    };
-    let mut out = String::with_capacity(src.len());
-    let mut fence: Option<char> = None;
-    for (k, line) in src.split('\n').enumerate() {
-        if k > 0 {
-            out.push('\n');
-        }
-        if let Some(f) = fence_of(line) {
-            fence = match fence {
-                None => Some(f),
-                Some(open) if open == f => None,
-                keep => keep,
-            };
-            out.push_str(line);
-            continue;
-        }
-        if fence.is_some() || !line.contains('|') {
-            out.push_str(line);
-            continue;
-        }
-        let chars: Vec<char> = line.chars().collect();
-        let guard = crate::table::math_pipes(&chars);
-        out.extend(chars.iter().zip(guard).map(|(&c, g)| if g { marker } else { c }));
-    }
-    (out != src).then_some((out, marker))
-}
-
 pub(crate) fn unmask(s: &str, marker: Option<char>) -> String {
     let pipe_fixed = match marker {
         Some(m) if s.contains(m) => std::borrow::Cow::Owned(s.replace(m, "|")),
@@ -1236,7 +1198,7 @@ fn prepare_export_source(src: &str) -> PreparedExport {
     } else {
         src
     };
-    let masked = mask_math_pipes(work);
+    let masked = crate::table::mask_math_pipes(work);
     let base_src = masked.as_ref().map_or(work, |(m, _)| m.as_str());
     let cjk_masked = crate::read::mask_cjk_non_electron_punct(base_src);
     let orig = cjk_masked.as_ref().map_or(base_src, |(m, _)| m.as_str());

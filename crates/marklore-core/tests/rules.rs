@@ -1819,3 +1819,49 @@ fn code_blocks() {
         assert_eq!((slot.lang.as_deref(), slot.flat.text.as_str()), (want_lang, want_text.as_str()), "{what}");
     }
 }
+
+/// A bar inside a formula parts no cells of a table, and stays a bar wherever
+/// it is no table: the note read into blocks, its places in the text, and the
+/// exported page.
+#[test]
+fn table_math_pipes() {
+    let table = include_str!("fixtures/rules/table-math-pipes.tsv");
+    let opts = export::ExportOptions { name: "main.md".into(), ..Default::default() };
+    for row in rows(table) {
+        let [kinds, code, md, what] = row[..] else { panic!("{row:?}") };
+        let md = written(md);
+        let doc = Document::open(&md);
+        let got: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|e| match &e.block {
+                Block::Raw { kind: RawKind::Table, .. } => "table",
+                Block::Raw { kind: RawKind::Code, .. } => "code",
+                Block::Paragraph(_) => "text",
+                Block::List { .. } => "list",
+                Block::Quote(_) => "quote",
+                other => panic!("{what}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(got.join(" "), kinds, "{what}");
+        assert_eq!(doc.save(), md, "{what}");
+        for e in &doc.blocks {
+            if let Block::Raw { kind: RawKind::Table, source, .. } = &e.block {
+                let rawview::RawView::Table(view) = rawview::parse(RawKind::Table, source) else {
+                    panic!("{what}: {source}")
+                };
+                assert_eq!(view.header.len(), 2, "{what}");
+            }
+        }
+
+        let html = export::export_html_document(&md, &opts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter)
+            .unwrap()
+            .html;
+        let body = &html[html.find("<article").unwrap()..];
+        assert_eq!(body.contains("<table"), kinds.contains("table"), "{what}: {body}");
+        assert_eq!(body.matches("<th").count(), if kinds.contains("table") { 3 } else { 0 }, "{what}: {body}");
+        if code != "-" {
+            assert!(body.contains(&format!("<pre><code>{}</code></pre>", written(code))), "{what}: {body}");
+        }
+    }
+}

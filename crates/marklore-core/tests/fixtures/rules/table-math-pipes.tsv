@@ -1,0 +1,12 @@
+kinds	code	markdown	what
+table	-	| $a|b$ | c |␊| --- | --- |␊| x | y |	a bar inside a formula parts no cells
+table	-	| \(a|b\) | c |␊| --- | --- |␊| x | y |	a formula in round brackets
+code table	```␊	````␊```␊````␊␊| $a|b$ | c |␊| --- | --- |␊| x | y |	a shorter fence closes nothing
+code table	```␊	    ```␊␊| $a|b$ | c |␊| --- | --- |␊| x | y |	four spaces of indent make code, not a fence
+code table	a␊``` x␊	```␊a␊``` x␊```␊␊| $a|b$ | c |␊| --- | --- |␊| x | y |	a fence with a word after it closes nothing
+text table	-	``` x`y␊␊| $a|b$ | c |␊| --- | --- |␊| x | y |	a backtick in the info text: no fence
+list table	a␊	1. ```␊   a␊   ```␊␊| $a|b$ | c |␊| --- | --- |␊| x | y |	a fence that opens behind a list marker
+code	$a|b$␊	```␊$a|b$␊```	code keeps its bar
+code	$a|b$␊	    $a|b$␊	indented code keeps its bar
+quote	$a|b$␊	> ```␊> $a|b$␊> ```	code in a quote keeps its bar
+code	| $a|b$ | c |␊| --- | --- |␊	~~~␊| $a|b$ | c |␊| --- | --- |␊~~~	a table in code is code
