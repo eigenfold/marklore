@@ -454,6 +454,7 @@ pub(super) fn open_diagram_viewer_compiled(ed: &mut Editor, compiled: Rc<Compile
 }
 
 fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, window: &mut Window, cx: &mut Context<Editor>) {
+    ed.clear_pressed_mark();
     let prev_focus = window.focused(cx);
     let editor = cx.weak_entity();
     let mut focus_out = None;

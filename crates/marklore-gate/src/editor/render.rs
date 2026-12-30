@@ -327,7 +327,14 @@ impl Editor {
     }
 
     pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
-        if !self.modes.is_read() || self.footnotes.is_empty() {
+        self.footnote_host_list_item_with(&self.footnotes)
+    }
+
+    pub(crate) fn footnote_host_list_item_with(
+        &self,
+        footnotes: &marklore_core::footnotes::FootnoteIndex,
+    ) -> Option<usize> {
+        if !self.modes.is_read() || footnotes.is_empty() {
             return None;
         }
         if let Some(ix) = self.index_view.as_ref().filter(|_| self.is_index_view()) {
@@ -394,7 +401,9 @@ impl Editor {
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
         let footnotes = crate::linkpreview::footnotes_now(self);
         let is_read = self.modes.is_read();
-        let fn_host = (!self.is_index_view()).then(|| self.footnote_host_list_item()).flatten();
+        let fn_host = (!self.is_index_view())
+            .then(|| self.footnote_host_list_item_with(&footnotes))
+            .flatten();
         let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
             self.code_look(path, block, id)
         };
@@ -430,8 +439,12 @@ impl Editor {
     ) {
         if self.is_index_view() {
             match rows {
-                None => self.list.remeasure(),
+                None => {
+                    self.list.remeasure();
+                    self.invalidate_drawn_layout();
+                }
                 Some(range) => {
+                    let mut touched = false;
                     for ix in range {
                         if let Some(item_ix) = self.block_to_list_item(ix)
                             && item_ix < self.list.item_count()
@@ -440,7 +453,11 @@ impl Editor {
                                 self.capture_reading_pin(ix);
                             }
                             self.list.remeasure_items(item_ix..item_ix + 1);
+                            touched = true;
                         }
+                    }
+                    if touched {
+                        self.invalidate_drawn_layout();
                     }
                 }
             }
@@ -455,6 +472,7 @@ impl Editor {
                 self.modes.estimated_list_w = self.live_list_width(None);
                 self.modes.estimated_page_h = self.viewport_height(None);
                 crate::scrollbar::replace_item_height_hints(&self.list, hints);
+                self.invalidate_drawn_layout();
             }
             Some(range) => {
                 let len = self.doc.blocks.len().min(self.list.item_count());
@@ -469,6 +487,7 @@ impl Editor {
                 for (ix, height) in (start..end).zip(self.estimate_note_heights(start..end)) {
                     self.list.remeasure_item_as(ix, height);
                 }
+                self.invalidate_drawn_layout();
             }
         }
     }
@@ -511,9 +530,11 @@ impl Editor {
         let images = self.image_context(host_ix);
         let host = PreviewHost {
             viewport_h: images.viewport_h,
+            footnote_drawn: Some(&self.drag_state().footnote_drawn),
             ..PreviewHost::new(&self.doc, &self.formulas, &self.file, &ed_weak, Some(&images), Some(&self.footnotes))
         };
         let bounds = self.footnote_bounds.clone();
+        let fn_drawn = self.drag_state().footnote_drawn.clone();
         let fresh = self.drag_state().fresh_fn_host.clone();
         let section = crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window);
         div()
@@ -523,6 +544,7 @@ impl Editor {
                 canvas(
                     move |_, _, _| {
                         bounds.borrow_mut().clear();
+                        fn_drawn.borrow_mut().clear();
                         fresh.set(true);
                     },
                     |_, _, _, _| {},
@@ -741,10 +763,7 @@ impl Editor {
         {
             pin(row_of(&m.text_path(&self.doc)));
         }
-        if let Some(target) = &self.outline_target {
-            pin(row_of(&target.path));
-        }
-        if let Some(path) = self.drag.pending_reveal.as_ref().and_then(|req| req.pinned_path()) {
+        if let Some(path) = self.drag.reveal.pinned_path() {
             pin(row_of(path));
         }
         if let Some(locate) = &self.locate {
@@ -796,6 +815,7 @@ impl Editor {
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
+            || self.drag.fresh_fn_host.get()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()
@@ -865,19 +885,13 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
-    /// Ends older outline/reveal navigation before a new manual wheel scroll
-    /// starts, so `note_manual_scroll` afterwards never cancels the new glide.
+    /// Ends older navigation before a new manual wheel scroll starts, so
+    /// `note_manual_scroll` afterwards never cancels the new glide.
     pub(crate) fn end_navigation_before_scroll(&mut self) -> bool {
-        let had_outline = self.outline_target.take().is_some();
-        let had_pending = self.pending_index_scroll.take().is_some()
-            || self.has_pending_reveal();
-        self.clear_pending_reveal();
-        if had_outline || had_pending {
-            self.smooth_scroll.cancel();
-            true
-        } else {
-            false
-        }
+        let had_pending = self.pending_index_scroll.take().is_some();
+        self.zoom_pin = None;
+        self.clear_reading_pin();
+        self.cancel_reveal() || had_pending
     }
 
     /// Closes every transient editor float after the page under them actually
@@ -1127,16 +1141,15 @@ impl Render for Editor {
             crate::trace::end(t_places, "places", "");
         }
         if self.prepare_index_view_render(window, cx)
-            && let Some(anchor) = self.pending_index_scroll.take()
+            && let Some((anchor, expand)) = self.pending_index_scroll.take()
         {
-            self.restore_nav_anchor(&anchor, window, cx);
+            self.restore_nav_anchor_opts(&anchor, expand, window, cx);
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
         if self.has_l3_modal() {
             self.clear_pressed_mark();
         }
-        self.queue_caret_reveal();
         self.sync_cached_hit_positions();
         self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
@@ -1418,7 +1431,7 @@ impl Render for Editor {
                             }
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
-                                    if !e.preview_paint_is_stale() {
+                                    if !e.paint_is_stale(e.doc_rev()) {
                                         e.note_manual_scroll(cx);
                                     }
                                 });
@@ -1639,7 +1652,7 @@ impl Render for Editor {
                                                             e.list.remeasure();
                                                         }
                                                     }
-                                                    if list_w_changed {
+                                                    if list_w_changed || est_w_changed || est_h_changed {
                                                         e.begin_hit_frame(width);
                                                     }
                                                 });
@@ -1784,7 +1797,6 @@ impl Render for Editor {
                                 };
                                 let top = scroll_top(e);
                                 e.sync_bubble_after_paint(window, ecx);
-                                e.step_outline_target(window, ecx);
                                 e.step_outline_spy(ecx);
                                 e.step_pending_reveal(window, ecx);
                                 if e.zoom_pin.is_some() {

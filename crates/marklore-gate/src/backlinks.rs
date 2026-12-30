@@ -2437,6 +2437,7 @@ impl Editor {
         let lower_name = opts.name.to_lowercase();
         let note_path = self.file.clone();
         self.dismiss_link_preview(false, cx);
+        self.clear_pressed_mark();
         self.backlinks.repair_dialog = Some(RepairDialogState {
             note_path: note_path.clone(),
             href,

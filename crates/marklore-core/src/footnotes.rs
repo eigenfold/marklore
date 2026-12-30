@@ -197,6 +197,74 @@ pub(crate) fn def_inner(rest: &str) -> String {
     inner
 }
 
+/// Maps a byte `range` in a footnote definition's raw `source` to its trimmed
+/// body string and the corresponding byte range inside that body.
+/// Returns `None` if `source` is not a footnote definition or `range` does not
+/// overlap the parsed body text.
+pub fn def_source_to_body_range(
+    source: &str,
+    range: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    let (_, rest) = split_def_header(source)?;
+    let rest_off = source.len() - rest.len();
+    if range.end <= rest_off {
+        return None;
+    }
+    let mut inner = String::new();
+    let mut segs: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    let mut src_pos = rest_off;
+    for (i, raw_line) in rest.split('\n').enumerate() {
+        if i > 0 {
+            let nl_in = inner.len();
+            inner.push('\n');
+            if src_pos > rest_off {
+                segs.push((src_pos - 1..src_pos, nl_in..nl_in + 1));
+            }
+        }
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let line_start = src_pos;
+        if i == 0 {
+            let trimmed_start = line_no_cr.trim_start_matches([' ', '\t']);
+            let skip = line_no_cr.len() - trimmed_start.len();
+            let in_start = inner.len();
+            inner.push_str(trimmed_start);
+            if !trimmed_start.is_empty() {
+                segs.push((line_start + skip..line_start + line_no_cr.len(), in_start..inner.len()));
+            }
+        } else if !line_no_cr.trim().is_empty() {
+            let stripped = strip_def_continuation(line_no_cr);
+            let skip = line_no_cr.len() - stripped.len();
+            let in_start = inner.len();
+            inner.push_str(stripped);
+            if !stripped.is_empty() {
+                segs.push((line_start + skip..line_start + line_no_cr.len(), in_start..inner.len()));
+            }
+        }
+        src_pos += raw_line.len() + 1;
+    }
+    let lead_trim = inner.len() - inner.trim_start_matches(['\r', '\n']).len();
+    let trimmed = inner[lead_trim..].trim_end_matches([' ', '\t', '\r', '\n']).to_string();
+    let mut min_in: Option<usize> = None;
+    let mut max_in: Option<usize> = None;
+    for (sr, ir) in segs {
+        let ov_start = sr.start.max(range.start);
+        let ov_end = sr.end.min(range.end);
+        if ov_start < ov_end {
+            let mapped_s = ir.start + (ov_start - sr.start);
+            let mapped_e = ir.start + (ov_end - sr.start);
+            min_in = Some(min_in.map_or(mapped_s, |m| m.min(mapped_s)));
+            max_in = Some(max_in.map_or(mapped_e, |m| m.max(mapped_e)));
+        }
+    }
+    let (s_in, e_in) = (min_in?, max_in?);
+    let s = trimmed.floor_char_boundary(s_in.saturating_sub(lead_trim).min(trimmed.len()));
+    let e = trimmed.ceil_char_boundary(e_in.saturating_sub(lead_trim).min(trimmed.len())).max(s);
+    if s >= trimmed.len() && e >= trimmed.len() && !trimmed.is_empty() {
+        return None;
+    }
+    Some((trimmed, s..e))
+}
+
 fn parse_footnote_def_with_body(source: &str) -> Option<(String, Vec<Block>, String)> {
     let (label, rest) = split_def_header(source)?;
     let inner = def_inner(rest);
@@ -1642,5 +1710,27 @@ mod tests {
         assert_eq!(d_idx.entries.len(), MAX_INLINE_FOOTNOTE_DEPTH);
         assert!(d_idx.is_inline(16));
         assert_eq!(d_idx.ref_at(&RefPlace::InFootnote { owner: 16, path: TextPath::top(0) }, &format!("{}x & y{}", "^[x ".repeat(19_984), "]".repeat(19_984)), 0), None);
+    }
+
+    #[test]
+    fn def_source_to_body_range_maps_single_multi_and_crlf() {
+        let single = "[^1]: hello needle world";
+        let pos = single.find("needle").unwrap();
+        let (body, r) = def_source_to_body_range(single, pos..pos + 6).unwrap();
+        assert_eq!(body, "hello needle world");
+        assert_eq!(&body[r], "needle");
+        assert!(def_source_to_body_range(single, 0..5).is_none());
+
+        let multi = "[^a]:\n    First para.\n\n    Second tail_hit para.\n";
+        let pos = multi.find("tail_hit").unwrap();
+        let (body, r) = def_source_to_body_range(multi, pos..pos + 8).unwrap();
+        assert_eq!(body, "First para.\n\nSecond tail_hit para.");
+        assert_eq!(&body[r], "tail_hit");
+
+        let crlf = "[^b]: Line one.\r\n\r\n    Line two end_hit.\r\n";
+        let pos = crlf.find("end_hit").unwrap();
+        let (body, r) = def_source_to_body_range(crlf, pos..pos + 7).unwrap();
+        assert_eq!(body, "Line one.\n\nLine two end_hit.");
+        assert_eq!(&body[r], "end_hit");
     }
 }

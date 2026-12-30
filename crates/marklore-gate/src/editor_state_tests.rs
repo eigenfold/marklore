@@ -1659,7 +1659,7 @@ mod drag {
             assert_eq!((content, content - shown - offset), (px(4_194_320.0), px(rest)));
             vcx.update(|w, cx| match motion {
                 "a wheel" => smooth.scroll_by(rest, w, cx),
-                "the caret" => smooth.scroll_by_caret(rest, w, cx),
+                "the caret" => smooth.scroll_by_caret(rest, None, w, cx),
                 _ => {
                     smooth.hold_thumb(0.5);
                     smooth.drag_thumb(1.0, w, cx);

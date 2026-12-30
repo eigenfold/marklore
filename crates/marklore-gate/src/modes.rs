@@ -1197,9 +1197,7 @@ impl Editor {
         };
         let path = loc.path().clone();
         self.reveal_path_for_navigation(&path);
-        self.smooth_scroll.cancel();
-        self.outline_target = None;
-        self.reveal = 0;
+        self.cancel_reveal();
         let block = self
             .block_to_list_item(path.block)
             .unwrap_or_else(|| path.block.min(self.list.item_count().saturating_sub(1)));
@@ -1294,7 +1292,7 @@ impl Editor {
         self.clear_focused_link(cx);
         self.stop_scrolling();
         self.stop_source_scrolling(cx);
-        self.reveal = 0;
+        self.cancel_reveal();
         self.zoom_pin = None;
         self.clear_reading_pin();
         if from == Mode::Source {
@@ -1463,7 +1461,7 @@ impl Editor {
                         && pin.path.block > ix
                     {
                         pin.path.block = (pin.path.block + self.doc.blocks.len()).saturating_sub(count);
-                        self.reveal = 0;
+                        self.cancel_reveal_if_caret();
                     } else if had_card
                         && !self.doc.has_frontmatter()
                         && let Some(pin) = &mut mode_pin
@@ -3633,7 +3631,7 @@ mod tests {
                 e.move_to(Caret { path: TextPath::top(20), at }, false, cx);
                 e.apply_inline_math(cx);
                 assert!(e.upgrade_math_pop_to_display(cx));
-                e.reveal = 0;
+                e.clear_pending_reveal();
             });
         });
         settle_mode_pin(vcx, &ed);

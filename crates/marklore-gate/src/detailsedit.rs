@@ -62,6 +62,7 @@ impl Editor {
             return;
         }
         self.forget_fold_rows(fold_path.block);
+        self.invalidate_drawn_layout();
         if next_folded {
             self.clear_folded_image(cx);
         }
@@ -134,6 +135,7 @@ impl Editor {
                     }
                 }
             }
+            self.invalidate_drawn_layout();
             self.remeasure_block_keeping_reading_line(p.block);
         }
     }

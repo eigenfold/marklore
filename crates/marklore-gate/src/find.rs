@@ -2041,6 +2041,7 @@ impl Editor {
             cx.notify();
         }
 
+        let find_nav_gen = self.note_find_navigation();
         let wait_ms = incremental::debounce_ms_for_query(&query);
         let weak = cx.weak_entity();
         let any_win = window.window_handle();
@@ -2060,7 +2061,8 @@ impl Editor {
                     let vis_now = incremental::visible_find_blocks(ed);
                     let (changed, cur_after) = ed.refresh_find_inner(true, &vis_now, cx);
                     let cur_changed = cur_after != prev_cur;
-                    let needs_scroll = cur_changed || !ed.current_match_is_drawn();
+                    let may_scroll = ed.is_nav_gen(find_nav_gen);
+                    let needs_scroll = may_scroll && (cur_changed || !ed.current_match_is_drawn());
                     if needs_scroll {
                         ed.scroll_to_current_match(window);
                     }
@@ -2156,6 +2158,7 @@ impl Editor {
             self.notify_source_view(cx);
         }
 
+        let find_nav_gen = self.note_find_navigation();
         let wait_ms = incremental::debounce_ms_for_query(query);
         let weak = cx.weak_entity();
         let any_win = window.window_handle();
@@ -2196,7 +2199,7 @@ impl Editor {
                         })
                         .unwrap_or_default();
                     let cur_changed = new_cur != prev_cur;
-                    if cur_changed {
+                    if cur_changed && ed.is_nav_gen(find_nav_gen) {
                         ed.scroll_to_current_match(window);
                     }
                     ed.notify_find_bar(cx);
@@ -2722,32 +2725,13 @@ impl Editor {
         let f = self.find.as_ref()?;
         let cur_idx = f.current?;
         let m = f.matches.get(cur_idx)?;
-        let asker = crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx };
-        let doc_rev = self.doc_rev();
-        if self.modes.is_read() && self.footnotes.is_def_path(m.path()) {
-            return self.footnotes.entry_by_def_path(m.path()).map(|entry| crate::links::RevealRequest {
-                asker,
-                doc_rev,
-                target: crate::links::RevealTarget::FootnoteDef { num: entry.num, align_top: false },
-                tries: 0,
-                max_tries: MAX_REVEAL_TRIES,
-            });
-        }
-        let path = m.text_path(&self.doc);
-        let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
-        Some(crate::links::RevealRequest {
-            asker,
-            doc_rev,
-            target: crate::links::RevealTarget::TextRange {
-                path,
-                spans: m.spans().to_vec(),
-                index_slot: m.raw_slot(),
-                block_fallback,
-                align_top: false,
-            },
-            tries: 0,
-            max_tries: MAX_REVEAL_TRIES,
-        })
+        let target = self.resolve_find_match_target(m)?;
+        Some(crate::links::RevealRequest::new(
+            crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx },
+            self.doc_rev(),
+            target,
+            MAX_REVEAL_TRIES,
+        ))
     }
 
     fn current_match_is_drawn(&self) -> bool {

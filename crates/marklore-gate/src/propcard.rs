@@ -1105,8 +1105,7 @@ impl Editor {
             .or_else(|| order.first().cloned())?;
         self.clear_index_focus();
         self.prop_card.focused_target = Some(picked.clone());
-        self.reveal = 0;
-        self.smooth_scroll.cancel();
+        self.cancel_reveal();
         if 0 < self.list.item_count() {
             self.list.scroll_to_reveal_item(0);
         }

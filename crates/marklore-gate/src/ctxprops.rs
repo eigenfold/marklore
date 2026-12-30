@@ -346,7 +346,7 @@ impl Editor {
             }
         }
         if let Some(top) = keep_scroll {
-            self.reveal = 0;
+            self.cancel_reveal();
             self.list.scroll_to(top);
         }
         self.undo.close();

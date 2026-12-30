@@ -248,6 +248,7 @@ impl Editor {
         if self.cells.sel.as_ref().is_some_and(|s| s.table == *table) {
             self.cells.sel = None;
         }
+        self.invalidate_drawn_layout();
         cx.notify();
     }
 }
