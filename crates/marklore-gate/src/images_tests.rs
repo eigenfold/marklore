@@ -2488,6 +2488,12 @@ mod suite {
             s.forget_files(vec![ImageKey::DataHash(2500)], |img| dropped.push(img));
             dropped
         });
+        // The decoding thread reports its turn as done a moment before it lets
+        // go of the stream; the row would hold it for good.
+        let end = std::time::Instant::now() + DECODE_TIMEOUT;
+        while weak.strong_count() > 0 && std::time::Instant::now() < end {
+            std::thread::yield_now();
+        }
         assert_eq!(weak.strong_count(), 0, "kept row must not keep stream alive");
         cx.update(|cx| defer_drop_images(dropped, cx));
         cx.executor().run_until_parked();
