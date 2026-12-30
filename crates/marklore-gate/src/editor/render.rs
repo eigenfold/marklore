@@ -758,18 +758,7 @@ impl Render for Editor {
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
         let touch = self.outline_touch.take();
-        if self.footnotes_rev != self.doc_rev {
-            let shifted = self.footnotes_rev.wrapping_add(1) == self.doc_rev
-                && touch.is_some_and(|t| {
-                    t.rev == self.doc_rev
-                        && std::sync::Arc::make_mut(&mut self.footnotes)
-                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
-                });
-            if !shifted {
-                self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
-            }
-            self.footnotes_rev = self.doc_rev;
-        }
+        self.sync_footnotes_with(touch);
         self.sync_backlinks_if_needed(cx);
         self.sync_prop_card_leading_h1();
         let cur_anchor_mode = crate::settings::current().outline_anchors;

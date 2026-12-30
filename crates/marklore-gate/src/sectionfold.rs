@@ -530,11 +530,8 @@ impl Editor {
             }
         }
         let mut map = build_sections(&self.doc);
-        if self.footnotes_rev != self.doc_rev() {
-            // Asked for between an edit and the next frame, which then has no index to build.
-            self.footnotes = Arc::new(FootnoteIndex::build(&self.doc));
-            self.footnotes_rev = self.doc_rev();
-        }
+        // Asked for between an edit and the next frame, which then has no index to build.
+        self.sync_footnotes();
         map.join_breaks(&self.doc, &self.footnotes, false);
         let map = Rc::new(map);
         self.modes.folds.map = Some((self.doc_rev(), map.clone()));

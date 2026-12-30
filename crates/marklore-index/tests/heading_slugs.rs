@@ -74,6 +74,7 @@ fn index_matches_heading_anchors_rule_table() {
     for amb in ambigs {
         assert!(!parsed.has_anchor(&amb), "index has_anchor accepted ambiguous {amb}");
     }
+    assert!(!parsed.has_anchor("x-y"), "bare `<` must not eat text before HTML tag");
 
     // Lone-CR quote headings preserve line numbers.
     let cr_parsed = parse_note("> Alpha\r> Beta\r> ---\r\r>     ## Fake\r>\r> ## Target\r", "cr.md");

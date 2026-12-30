@@ -308,6 +308,7 @@ struct TableLayoutContext {
     dpr_bits: u32,
     page_scale_bits: u32,
     image_scope: Option<TableImageScope>,
+    fn_owner: Option<usize>,
     fn_occ_hash: u64,
 }
 
@@ -396,6 +397,23 @@ pub(super) fn clear_cache() {
     TABLE_CACHE.with(|c| c.borrow_mut().layouts.clear());
 }
 
+#[cfg(all(test, feature = "shot"))]
+pub(super) fn cached_footnote_numbers(owner: Option<usize>) -> Vec<(usize, Vec<Option<usize>>)> {
+    TABLE_CACHE.with(|c| {
+        let cache = c.borrow();
+        let mut out = Vec::new();
+        for ((_, ctx), lay) in &cache.layouts {
+            if ctx.fn_owner == owner {
+                for (&row, nums) in &lay.numbers {
+                    out.push((row, nums.clone()));
+                }
+            }
+        }
+        out.sort_by_key(|(r, _)| *r);
+        out
+    })
+}
+
 /// The work done for tables, for tests to count.
 #[cfg(test)]
 #[cfg_attr(not(feature = "shot"), allow(dead_code))]
@@ -429,11 +447,15 @@ pub(crate) mod table_work {
     }
 }
 
-fn prepare_cell(inlines: &[Inline], style: &TextStyle) -> PreparedCell {
+fn prepare_cell(
+    inlines: &[Inline],
+    style: &TextStyle,
+    fn_place: Option<&marklore_core::footnotes::RefPlace>,
+) -> PreparedCell {
     if needs_rich_layout(inlines) {
         PreparedCell::Math(Rc::new(Flat::from_inlines(inlines)))
     } else {
-        let (text, runs) = inlines_to_runs(inlines, style);
+        let (text, runs) = inlines_to_runs(inlines, style, fn_place);
         PreparedCell::Runs(text, runs)
     }
 }
@@ -510,6 +532,7 @@ fn render_prepared_cell(
     cell: &PreparedCell,
     raw_inlines: Option<&[Inline]>,
     cell_path: &TextPath,
+    fn_owner: Option<usize>,
     fn_occ: (Option<TextPath>, Vec<(String, usize)>),
     style: &TextStyle,
     formulas: &Formulas,
@@ -531,6 +554,7 @@ fn render_prepared_cell(
     };
     let mut el = MathInlineElement::new(flat, style.clone(), formulas.clone(), align_to_text_align(align))
         .with_fn_occ(fn_occ)
+        .with_fn_owner(fn_owner)
         .with_hits(hits.unwrap_or(&[]).to_vec())
         .with_drawn(drawn)
         .with_images(images.map(|c| (c, cell_path.clone())));
@@ -545,6 +569,7 @@ fn render_prepared_cell(
 fn footnote_numbers(
     table: &PreparedTable,
     path: &TextPath,
+    fn_owner: Option<usize>,
     fn_occ_map: Option<&FnOccMap>,
     index: Option<&FootnoteIndex>,
 ) -> FootnoteNumbers {
@@ -558,11 +583,12 @@ fn footnote_numbers(
             Some((at, before)) => (at.as_ref(), before.as_slice()),
             None => (Some(&cell_path), &[][..]),
         };
+        let place = at.map(|p| marklore_core::footnotes::RefPlace::at(fn_owner, p.clone()));
         let shown = numbers.entry(row).or_default();
         for (i, source) in sources.iter().enumerate() {
             let earlier = before.iter().find(|(s, _)| s == source).map_or(0, |(_, n)| *n)
                 + sources[..i].iter().filter(|s| *s == source).count();
-            shown.push(index.number_for_raw(at, source, earlier));
+            shown.push(place.as_ref().and_then(|pl| index.ref_at(pl, source, earlier).map(|r| r.num)));
         }
     }
     numbers
@@ -626,6 +652,7 @@ struct TableElement {
     record: Option<(TableHits, TextPath)>,
     cells: Option<crate::tablecell::CellBox>,
     cell_images: Option<ImageContext>,
+    fn_owner: Option<usize>,
     fn_occ_map: Option<Rc<FnOccMap>>,
     fn_occ_hash: u64,
     doc_ctx: RawDocCtx,
@@ -687,6 +714,7 @@ impl TableElement {
                 &prepared[row][col],
                 Some(inlines.as_slice()),
                 &cell_path,
+                self.fn_owner,
                 occ,
                 cstyle,
                 &self.formulas,
@@ -748,6 +776,7 @@ impl TableElement {
                 note: images.note_path.clone(),
                 library: images.library_root.clone(),
             }),
+            fn_owner: self.fn_owner,
             fn_occ_hash: self.fn_occ_hash,
         };
         let key = (place, ctx);
@@ -766,7 +795,7 @@ impl TableElement {
         {
             return Rc::clone(last);
         }
-        let numbers = footnote_numbers(table, &self.path, self.fn_occ_map.as_deref(), footnotes.as_deref());
+        let numbers = footnote_numbers(table, &self.path, self.fn_owner, self.fn_occ_map.as_deref(), footnotes.as_deref());
         if let Some(last) = &last
             && stays(last)
             && last.numbers == numbers
@@ -798,6 +827,7 @@ impl TableElement {
             cell_style,
             &look.header_style,
             &self.formulas,
+            self.fn_owner,
             self.fn_occ_map.as_deref(),
             window,
         );
@@ -817,7 +847,20 @@ impl TableElement {
             (0..nrows)
                 .map(|row| match kept(row) {
                     Some((last, was)) => Rc::clone(&last.prepared[was]),
-                    None => Rc::new(table.row(row).iter().map(|cell| prepare_cell(cell, look.style_of(row))).collect()),
+                    None => Rc::new(
+                        table
+                            .row(row)
+                            .iter()
+                            .enumerate()
+                            .map(|(col, cell)| {
+                                let place = marklore_core::footnotes::RefPlace::at(
+                                    self.fn_owner,
+                                    TextPath { cell: Some((row, col)), ..self.path.clone() },
+                                );
+                                prepare_cell(cell, look.style_of(row), Some(&place))
+                            })
+                            .collect(),
+                    ),
                 })
                 .collect()
         };
@@ -1259,6 +1302,7 @@ pub(super) fn render_table(
     order: Option<Rc<RowOrder>>,
     cell_images: Option<&ImageContext>,
     pins: TablePins,
+    fn_owner: Option<usize>,
     wrap: WrapAlign,
 ) -> AnyElement {
     // The body rows in the order shown (`tablesort.rs`).
@@ -1292,6 +1336,7 @@ pub(super) fn render_table(
         record,
         cells,
         cell_images: cell_images.cloned(),
+        fn_owner,
         fn_occ_map,
         fn_occ_hash,
         doc_ctx,
@@ -2231,6 +2276,7 @@ mod tests {
                     None,
                     None,
                     TablePins::default(),
+                    None,
                     WrapAlign::default(),
                 )
             })
@@ -2402,8 +2448,9 @@ mod tests {
         let c_occ = offsets.iter().find(|(s, _)| s == "^[fn-c]").map(|(_, o)| *o).expect("fn-c occ");
         assert_eq!(c_occ, 0, "fn-c first appears in cell (900, 1)");
         assert_eq!(a_occ, 0, "fn-a first appears in cell (900, 1)");
-        assert_eq!(fn_idx.number_for_raw(Some(&row900_path), "^[fn-c]", c_occ), Some(3));
-        assert_eq!(fn_idx.number_for_raw(Some(&row900_path), "^[fn-a]", a_occ), Some(4));
+        let place = marklore_core::footnotes::RefPlace::Body(row900_path);
+        assert_eq!(fn_idx.ref_at(&place, "^[fn-c]", c_occ).map(|r| r.num), Some(3));
+        assert_eq!(fn_idx.ref_at(&place, "^[fn-a]", a_occ).map(|r| r.num), Some(4));
     }
 
     #[test]

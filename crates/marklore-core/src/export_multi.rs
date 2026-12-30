@@ -14,7 +14,6 @@ use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, FragmentResolution, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES,
     assemble_html_document, build_toc_with_title, escape_html, html_too_large,
-    is_footnote_anchor_in_counts,
     render_markdown_body, render_properties_card_with_title_mode, resolve_exported_fragment,
     skip_event, with_export_events,
 };
@@ -952,7 +951,8 @@ pub(crate) struct PrescannedNote {
     pub(crate) min_body_heading: u8,
     pub(crate) heading_table: Arc<HeadingTable>,
     pub(crate) doc: Option<crate::Document>,
-    pub(crate) footnote_ref_counts: Vec<usize>,
+    pub(crate) footnote_index: Option<crate::footnotes::FootnoteIndex>,
+    pub(crate) footnote_ref_counts: Vec<u32>,
     pub(crate) html_targets: ExportedTargets,
 }
 
@@ -978,10 +978,11 @@ pub(crate) fn prescan_note(
         .unwrap_or_else(|| note.title.clone());
     let doc = crate::Document::open(&markdown);
     let heading_table = Arc::new(HeadingTable::from_doc_and_source(&doc, &markdown));
-    let footnote_ref_counts: Vec<usize> = crate::footnotes::FootnoteIndex::build(&doc)
+    let footnote_index = crate::footnotes::FootnoteIndex::build(&doc);
+    let footnote_ref_counts: Vec<u32> = footnote_index
         .entries
         .iter()
-        .map(|e| e.refs.len())
+        .map(|e| e.refs.len() as u32)
         .collect();
     let html_targets = ExportedTargets::of(&doc);
     let title_source =
@@ -1025,6 +1026,7 @@ pub(crate) fn prescan_note(
         min_body_heading,
         heading_table,
         doc: Some(doc),
+        footnote_index: Some(footnote_index),
         footnote_ref_counts,
         html_targets,
     })
@@ -1041,7 +1043,7 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) ->
     }
     match resolve_exported_fragment(
         &target.html_targets,
-        |a| is_footnote_anchor_in_counts(&target.footnote_ref_counts, a),
+        |a| crate::footnotes::is_footnote_anchor(&target.footnote_ref_counts, a),
         &target.heading_table,
         trimmed,
     ) {
@@ -1159,6 +1161,8 @@ pub fn export_multi_html_document_with_assets(
     }
 
     let mut note_docs: Vec<Option<crate::Document>> = notes.iter_mut().map(|n| n.doc.take()).collect();
+    let mut note_footnotes: Vec<Option<crate::footnotes::FootnoteIndex>> =
+        notes.iter_mut().map(|n| n.footnote_index.take()).collect();
     let mut article_html = String::new();
     let mut all_headings: Vec<HeadingEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1286,7 +1290,9 @@ pub fn export_multi_html_document_with_assets(
                     assets,
                     heading_table: Some(Arc::clone(&pre.heading_table)),
                     body_line_base: crate::properties::front_lines(&pre.markdown),
+                    note_src: Some(&pre.markdown),
                     note_doc: Some(doc),
+                    footnote_index: note_footnotes[note_idx].take(),
                     own_html_targets: ExportedTargets::default(),
                     headings: Vec::new(),
                     warnings: std::mem::take(&mut warnings),

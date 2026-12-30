@@ -44,13 +44,20 @@ pub(super) fn collect_note_hrefs(doc: &Document) -> Vec<String> {
 
 /// Status of a link to an anchor in the note itself (`#...`, or `<#...>` as
 /// the link editor writes it), from its document alone; `None` for a link that leaves the note.
-pub(super) fn anchor_status(anchors: &AnchorLookup, href: &str) -> Option<LinkStatus> {
+pub(super) fn anchor_status(
+    anchors: &AnchorLookup,
+    footnotes: Option<&marklore_core::footnotes::FootnoteIndex>,
+    href: &str,
+) -> Option<LinkStatus> {
     let link = LinkTarget::read(href);
     if link.place != Place::Own {
         return None;
     }
     let dec = link.anchor.unwrap_or_default();
-    if dec.is_empty() || dec.starts_with("fn") || parse_line_col_anchor(&dec).is_some() {
+    if dec.is_empty() || parse_line_col_anchor(&dec).is_some() {
+        return Some(LinkStatus::Ok);
+    }
+    if footnotes.is_some_and(|fns| fns.has_anchor(&dec)) {
         return Some(LinkStatus::Ok);
     }
     Some(if anchors.path(&dec).is_some() { LinkStatus::Ok } else { LinkStatus::MissingAnchor })
@@ -73,7 +80,7 @@ pub(super) fn link_probe(store: &Store, from: &Path, href: &str) -> Option<LinkP
         return None;
     }
     let (file, frag) = resolve_note_link(from, href)?;
-    let anchor = if frag.is_empty() || parse_line_col_anchor(&frag).is_some() || frag.starts_with("fn") {
+    let anchor = if frag.is_empty() || parse_line_col_anchor(&frag).is_some() {
         String::new()
     } else {
         frag
@@ -352,10 +359,18 @@ mod tests {
         let (before, after) = (linked("# Note\n\nd\n"), linked("# Note\n\nd\n\n## Draft\n"));
         assert_eq!(collect_note_hrefs(&before), vec!["<#draft>".to_string()]);
         for href in ["<#draft>", " <#draft> ", "#draft"] {
-            assert_eq!(anchor_status(&AnchorLookup::new(&before), href), Some(LinkStatus::MissingAnchor), "{href}");
-            assert_eq!(anchor_status(&AnchorLookup::new(&after), href), Some(LinkStatus::Ok), "{href}");
+            assert_eq!(anchor_status(&AnchorLookup::new(&before), None, href), Some(LinkStatus::MissingAnchor), "{href}");
+            assert_eq!(anchor_status(&AnchorLookup::new(&after), None, href), Some(LinkStatus::Ok), "{href}");
         }
-        assert_eq!(anchor_status(&AnchorLookup::new(&after), "<draft.md#draft>"), None);
+        assert_eq!(anchor_status(&AnchorLookup::new(&after), None, "<draft.md#draft>"), None);
+
+        let with_fn = Document::open("# Note\n\nBody^[one].\n");
+        let fns = marklore_core::footnotes::FootnoteIndex::build(&with_fn);
+        let lookup = AnchorLookup::new(&with_fn);
+        assert_eq!(anchor_status(&lookup, Some(&fns), "#fn1"), Some(LinkStatus::Ok));
+        assert_eq!(anchor_status(&lookup, Some(&fns), "#fnref1"), Some(LinkStatus::Ok));
+        assert_eq!(anchor_status(&lookup, Some(&fns), "#fn2"), Some(LinkStatus::MissingAnchor));
+        assert_eq!(anchor_status(&lookup, Some(&fns), "#fn-missing"), Some(LinkStatus::MissingAnchor));
     }
 
     /// Dropping a real handle while a probe runs stops the worker before the next link.

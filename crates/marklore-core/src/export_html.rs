@@ -856,10 +856,9 @@ fn holds_whole_folds(raw: &str, details_depth: &mut usize, label: Option<Range<u
 pub(super) fn render_html_block(
     raw: &str,
     block: usize,
-    block_line_base: Option<usize>,
     markdown_label: bool,
     state: &mut HtmlBlockState,
-    html_cursor: super::export_footnotes::HtmlCursorResult,
+    loc: super::export_footnotes::HtmlBlockLoc,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let trimmed = raw.trim();
@@ -880,6 +879,10 @@ pub(super) fn render_html_block(
         let base = if is_row { "image-row" } else { "image-line" };
         return crate::export::render_image_group_html(&imgs, is_row, Some(base), None, ctx);
     }
+    let block_line = match &loc {
+        super::export_footnotes::HtmlBlockLoc::ByLine(ln) => *ln,
+        super::export_footnotes::HtmlBlockLoc::Direct(_) => None,
+    };
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
@@ -889,33 +892,29 @@ pub(super) fn render_html_block(
             .into_iter()
             .enumerate()
             .map(|(k, col)| {
-                let base = block_line_base.and_then(|base| {
+                let base = block_line.and_then(|ln| {
                     let above = trimmed[..offsets.get(k)?.start].matches('\n').count();
-                    Some(base + leading_breaks + above)
+                    Some((ln - 1) as usize + leading_breaks + above)
                 });
                 (col, base)
             })
             .collect();
-        let col_blocks = match html_cursor {
-            super::export_footnotes::HtmlCursorResult::RawHtml(p) => {
-                match crate::rawview::parse(RawKind::Html, trimmed) {
-                    crate::rawview::RawView::Columns(parsed) => {
-                        Some((p, parsed.into_iter().map(|(_, blocks)| blocks).collect()))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        return render_columns(&cols, col_blocks, ctx);
+        return render_columns(&cols, ctx);
     }
-    let summary_paths = match &html_cursor {
-        super::export_footnotes::HtmlCursorResult::RawHtml(html_path)
+    let html_path = match loc {
+        super::export_footnotes::HtmlBlockLoc::Direct(p) => Some(p),
+        super::export_footnotes::HtmlBlockLoc::ByLine(ln) if !markdown_label => {
+            ctx.footnotes.path_at(ln, crate::read::BlockRefKind::RawHtml)
+        }
+        super::export_footnotes::HtmlBlockLoc::ByLine(_) => None,
+    };
+    let summary_paths = match &html_path {
+        Some(path)
             if !markdown_label
                 && (ctx.footnotes.active_owner_is_some()
-                    || ctx.footnotes.index.block_has_refs(html_path.block)) =>
+                    || ctx.footnotes.index.block_has_refs(path.block)) =>
         {
-            crate::rawview::html_summary_paths(trimmed, html_path)
+            crate::rawview::html_summary_paths(trimmed, path)
         }
         _ => HashMap::new(),
     };
@@ -971,7 +970,7 @@ pub(super) fn render_html_block(
                 out.push_str(&sanitize_html_tag(&trimmed[heading.start..heading.end], ctx, false));
             }
             let summary_place = if markdown_label {
-                html_cursor.details_summary_path().map(|p| ctx.footnotes.make_place(p))
+                ctx.footnotes.place_at(block_line, crate::read::BlockRefKind::DetailsSummary)
             } else {
                 summary_paths.get(&token.start).map(|p| ctx.footnotes.make_place(p.clone()))
             };
@@ -1633,7 +1632,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         out: String,
         html_state: HtmlBlockState,
         is_quote: bool,
-        pop_cursor: bool,
     },
     List {
         start: Option<u64>,
@@ -1642,8 +1640,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         items_html: Vec<String>,
         has_task: bool,
         is_tight: bool,
-        list_cursor: Option<(crate::edit::TextPath, Vec<Vec<Block>>)>,
-        item_ix: usize,
     },
     ListItem {
         body: &'b [(Event<'e>, Range<usize>)],
@@ -1653,7 +1649,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         empty_para_task: bool,
         item_buf: String,
         loose_run: Vec<(Event<'e>, Range<usize>)>,
-        pop_cursor: bool,
         html_state: HtmlBlockState,
     },
 }
@@ -1732,13 +1727,10 @@ pub(super) fn try_reparsed_quote(
         marker: prep.marker, math_tokens: Some(&prep.math_tokens),
         columns: &columns, markdown_labels: &labels,
         line_starts: &inner_line_starts,
-        line_base: buf.whole_note_line(start_off).map(|l| (l - 1) as usize),
+        line_base: buf.block_line(start_off).map(|l| (l - 1) as usize),
+        in_footnote: buf.in_footnote,
     };
-    let pushed = ctx.footnotes.push_quote(layers);
     let rendered = render_block_sequence(&inner_buf, &inner_events, ctx);
-    if pushed {
-        ctx.footnotes.pop_cursor();
-    }
     ctx.footnotes.quote_depth = prev_qdepth;
     ctx.footnotes.quote_reparse_depth = prev_rdepth;
     let inner_html = rendered?;
@@ -1760,7 +1752,6 @@ pub(super) fn render_block_sequence(
         events, i: 0, out: String::new(),
         html_state: super::html_block_state(buf, events, split_cols, &ctx.footnotes.ref_defs),
         is_quote: false,
-        pop_cursor: false,
     }, ctx)
 }
 
@@ -1768,14 +1759,13 @@ pub(super) fn run_seq_frames<'b, 'e>(
     buf: &super::ParseBuf<'_>, initial: SeqFrame<'b, 'e>, ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let saved_qdepth = ctx.footnotes.quote_depth;
-    let saved_cursor_depth = ctx.footnotes.cursor_depth();
     let res = (|| -> Result<String, ExportError> {
         let mut frames = vec![initial];
         loop {
             let (mut push, mut finish) = (None::<SeqFrame<'b, 'e>>, None::<String>);
             let split_cols = ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH;
             match frames.last_mut().unwrap() {
-                SeqFrame::Blocks { events, i, out, html_state, is_quote, pop_cursor } => {
+                SeqFrame::Blocks { events, i, out, html_state, is_quote } => {
                     let events = *events;
                     while *i < events.len() {
                         let old_i = *i;
@@ -1788,11 +1778,10 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             if let Some(html) = try_reparsed_quote(buf, events, old_i, end, ctx)? {
                                 out.push_str(&html);
                             } else {
-                                let pushed = ctx.footnotes.push_quote(1);
                                 let sub = &events[old_i + 1..end - 1];
                                 ctx.footnotes.quote_depth += 1;
                                 push = Some(SeqFrame::Blocks {
-                                    events: sub, i: 0, out: String::new(), is_quote: true, pop_cursor: pushed,
+                                    events: sub, i: 0, out: String::new(), is_quote: true,
                                     html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
                                 });
                                 break;
@@ -1800,11 +1789,9 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         } else if let Event::Start(Tag::List(start)) = events[old_i].0 {
                             let end = super::skip_event(events, old_i);
                             *i = end;
-                            let list_cursor = ctx.footnotes.take_list();
                             push = Some(SeqFrame::List {
                                 start, events: &events[old_i + 1..end - 1],
                                 i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
-                                list_cursor, item_ix: 0,
                             });
                             break;
                         } else {
@@ -1814,9 +1801,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         }
                     }
                     if push.is_none() {
-                        if *pop_cursor {
-                            ctx.footnotes.pop_cursor();
-                        }
                         let mut html = std::mem::take(out);
                         std::mem::take(html_state).close_all(&mut html);
                         if *is_quote {
@@ -1826,18 +1810,13 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         finish = Some(html);
                     }
                 }
-                SeqFrame::List { start, events, i, items_html, has_task, is_tight, list_cursor, item_ix } => {
+                SeqFrame::List { start, events, i, items_html, has_task, is_tight } => {
                     let events = *events;
                     while *i < events.len() {
                         if let Event::Start(Tag::Item) = events[*i].0 {
                             let end = super::skip_event(events, *i);
                             let inner = &events[*i + 1..end - 1];
                             *i = end;
-                            let cur_ix = *item_ix;
-                            *item_ix += 1;
-                            let item_blocks = list_cursor
-                                .as_ref()
-                                .and_then(|(_, items)| items.get(cur_ix).cloned());
                             let (mut task, mut empty_para_task, mut k) = (None, false, 0);
                             if let Some((Event::TaskListMarker(checked), _)) = inner.first() {
                                 task = Some(*checked); *has_task = true; k = 1;
@@ -1852,24 +1831,14 @@ pub(super) fn run_seq_frames<'b, 'e>(
                                 *is_tight = false;
                             }
                             let body = &inner[k..];
-                            let pushed = if let (Some((lp, _)), Some(blocks)) = (list_cursor.as_ref(), item_blocks) {
-                                ctx.footnotes.push_list_item(lp, cur_ix, blocks);
-                                true
-                            } else {
-                                false
-                            };
                             if *is_tight && !body.iter().any(|(e, _)| super::is_block_start(e)) {
                                 let (mut item_inner, mut dummy) = (String::new(), HtmlBlockState::default());
-                                let res = flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx);
-                                if pushed {
-                                    ctx.footnotes.pop_cursor();
-                                }
-                                res?;
+                                flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx)?;
                                 items_html.push(format_list_item(item_inner, task, empty_para_task));
                             } else {
                                 push = Some(SeqFrame::ListItem {
                                     body, m: 0, is_tight: *is_tight, task, empty_para_task,
-                                    item_buf: String::new(), loose_run: Vec::new(), pop_cursor: pushed,
+                                    item_buf: String::new(), loose_run: Vec::new(),
                                     html_state: super::html_block_state(buf, body, split_cols, &ctx.footnotes.ref_defs),
                                 });
                                 break;
@@ -1882,7 +1851,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         finish = Some(format_list(*start, std::mem::take(items_html), *has_task));
                     }
                 }
-                SeqFrame::ListItem { body, m, is_tight, task, empty_para_task, item_buf, loose_run, pop_cursor, html_state } => {
+                SeqFrame::ListItem { body, m, is_tight, task, empty_para_task, item_buf, loose_run, html_state } => {
                     let body = *body;
                     while *m < body.len() {
                         let old_m = *m;
@@ -1904,11 +1873,10 @@ pub(super) fn run_seq_frames<'b, 'e>(
                                 if let Some(html) = try_reparsed_quote(buf, body, old_m, bend, ctx)? {
                                     item_buf.push_str(&html);
                                 } else {
-                                    let pushed = ctx.footnotes.push_quote(1);
                                     let sub = &body[old_m + 1..bend - 1];
                                     ctx.footnotes.quote_depth += 1;
                                     push = Some(SeqFrame::Blocks {
-                                        events: sub, i: 0, out: String::new(), is_quote: true, pop_cursor: pushed,
+                                        events: sub, i: 0, out: String::new(), is_quote: true,
                                         html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
                                     });
                                     break;
@@ -1916,11 +1884,9 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             } else if let Event::Start(Tag::List(sub_start)) = body[old_m].0 {
                                 let bend = super::skip_event(body, old_m);
                                 *m = bend;
-                                let list_cursor = ctx.footnotes.take_list();
                                 push = Some(SeqFrame::List {
                                     start: sub_start, events: &body[old_m + 1..bend - 1],
                                     i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
-                                    list_cursor, item_ix: 0,
                                 });
                                 break;
                             } else {
@@ -1939,9 +1905,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
                             loose_run.clear();
                         }
-                        if *pop_cursor {
-                            ctx.footnotes.pop_cursor();
-                        }
                         let mut html = std::mem::take(item_buf);
                         std::mem::take(html_state).close_all(&mut html);
                         finish = Some(format_list_item(html, *task, *empty_para_task));
@@ -1958,7 +1921,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
             }
         }
     })();
-    ctx.footnotes.truncate_cursors(saved_cursor_depth);
     ctx.footnotes.quote_depth = saved_qdepth;
     res
 }
@@ -2775,25 +2737,6 @@ pub(crate) enum FragmentResolution {
     Unresolved,
 }
 
-pub(crate) fn is_footnote_anchor_in_counts(ref_counts: &[usize], anchor: &str) -> bool {
-    if let Some(rest) = anchor.strip_prefix("fnref") {
-        let (n_s, occ) = match rest.split_once(':') {
-            Some((n, k)) => match k.parse::<usize>() {
-                Ok(k) => (n, k),
-                Err(_) => return false,
-            },
-            None => (rest, 0),
-        };
-        let Ok(n) = n_s.parse::<usize>() else { return false };
-        return n >= 1 && ref_counts.get(n - 1).is_some_and(|&cnt| occ < cnt);
-    }
-    if let Some(rest) = anchor.strip_prefix("fn") {
-        let Ok(n) = rest.parse::<usize>() else { return false };
-        return n >= 1 && n <= ref_counts.len();
-    }
-    false
-}
-
 pub(crate) fn resolve_exported_fragment(
     html_targets: &ExportedTargets,
     is_footnote: impl Fn(&str) -> bool,
@@ -2817,24 +2760,15 @@ pub(crate) fn resolve_exported_fragment(
 
 pub(super) fn render_columns(
     cols: &[(crate::columns::Column, Option<usize>)],
-    col_blocks: Option<(crate::edit::TextPath, Vec<Vec<crate::model::Block>>)>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut out = String::from("<div class=\"columns\">\n");
-    for (c, (col, col_line_base)) in cols.iter().enumerate() {
+    for (col, col_line_base) in cols {
         if let Some(w) = col.width {
             out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
         } else {
             out.push_str("<div class=\"column\">\n");
         }
-        let pushed = if let Some((base, vecs)) = col_blocks.as_ref()
-            && let Some(blocks) = vecs.get(c)
-        {
-            ctx.footnotes.push_column(base, c, blocks.clone());
-            true
-        } else {
-            false
-        };
         let prev_quote = ctx.footnotes.quote_depth;
         if prev_quote <= crate::quote::MAX_QUOTE_DEPTH {
             ctx.footnotes.quote_depth = 0;
@@ -2843,9 +2777,6 @@ pub(super) fn render_columns(
         let body = render_nested_markdown(&col.body, *col_line_base, ctx);
         ctx.footnotes.column_depth -= 1;
         ctx.footnotes.quote_depth = prev_quote;
-        if pushed {
-            ctx.footnotes.pop_cursor();
-        }
         out.push_str(&body?);
         out.push_str("</div>\n");
     }

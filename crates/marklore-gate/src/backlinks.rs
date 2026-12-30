@@ -1494,7 +1494,7 @@ impl Editor {
         let mut broken: HashMap<String, LinkStatus> = HashMap::new();
         let mut leaving = Vec::new();
         for href in status::collect_note_hrefs(&self.doc) {
-            match status::anchor_status(&anchors, &href) {
+            match status::anchor_status(&anchors, Some(&*self.footnotes), &href) {
                 Some(LinkStatus::Ok) => {}
                 Some(st) => {
                     broken.insert(href, st);

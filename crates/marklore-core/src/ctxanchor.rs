@@ -14,13 +14,13 @@ use crate::htmltarget::{HtmlTarget, for_each_block_target, lone_link_target};
 use crate::i18n::t;
 use crate::linktarget::{LinkTarget, Place};
 use crate::localtime::LocalTime;
-use crate::model::{Block, Inline, RawKind, label_text, plain};
+use crate::model::{Block, Inline, RawKind, label_text};
 use crate::properties::{
     PropKind, WriteKind, field_lines, frontmatter_is_blank, is_yaml_number, read_properties,
     split_frontmatter_block, split_lines,
 };
 use crate::rawview::missing_summary;
-use crate::slug::{HeadingTable, heading_slug, heading_text, walk_blocks};
+use crate::slug::{HeadingTable, heading_slug, walk_blocks};
 
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
 pub const DEFAULT_PROPERTY_TEMPLATE: &str = "title: {title}\ncreated: {datetime}\ntags: []";
@@ -301,7 +301,7 @@ pub fn block_display_math(block: &Block) -> Option<&str> {
 /// trailing punctuation stripped, at most 40 chars (`38 + "…"`).
 pub fn block_display_label(block: &Block) -> String {
     let raw = match block {
-        Block::Heading { content, .. } => return label_text(content),
+        Block::Heading { content, .. } => return crate::slug::heading_display_text(content),
         Block::Paragraph(inlines) => strong_lead(inlines).unwrap_or_else(|| label_text(inlines)),
         Block::Details { children, .. } => {
             let (summary, _) = crate::details::parts(children);
@@ -440,16 +440,7 @@ pub const ANCHOR_ID_MAX_CHARS: usize = 60;
 fn resolve_heading_anchor(doc: &Document, target: &TextPath) -> Option<AnchorTarget> {
     let table = HeadingTable::from_doc(doc);
     let h = table.headings().iter().find(|h| &h.path == target)?;
-    let Block::Heading { content, .. } = doc.node(&h.path)? else {
-        return None;
-    };
-    let raw = heading_text(content);
-    let label = crate::index_list::collapse_whitespace(&raw).replace(['[', ']'], "");
-    let label = if label.is_empty() {
-        crate::index_list::collapse_whitespace(&plain(content)).replace(['[', ']'], "")
-    } else {
-        label
-    };
+    let label = h.display.replace(['[', ']'], "");
     Some(AnchorTarget { id: h.id.clone(), label })
 }
 

@@ -796,8 +796,27 @@ mod suite {
                     "expected Ok for {href}"
                 );
             }
-            for bad_frag in ["κοσμοσ", "missing"] {
+            for bad_frag in ["κοσμοσ", "missing", "fn-missing", "fn2"] {
                 let href = format!("target.md#{bad_frag}");
+                assert_eq!(
+                    store_link_status(st, &from_path, &href),
+                    LinkStatus::MissingAnchor,
+                    "expected MissingAnchor for {href}"
+                );
+            }
+        }
+        // Existing footnote anchors resolve while missing ones are reported missing.
+        let fn_path = dir.join("fn.md");
+        fs::write(&fn_path, "# Fn\n\nBody^[one].\n").unwrap();
+        let mut fn_store = Store::default();
+        fn_store.apply(vec![read_note(&fn_path.to_string_lossy(), true, None)]);
+        for st in [&fn_store, &empty] {
+            for ok_frag in ["fn1", "fnref1"] {
+                let href = format!("fn.md#{ok_frag}");
+                assert_eq!(store_link_status(st, &from_path, &href), LinkStatus::Ok, "expected Ok for {href}");
+            }
+            for bad_frag in ["fn2", "fn-missing", "fnref2"] {
+                let href = format!("fn.md#{bad_frag}");
                 assert_eq!(
                     store_link_status(st, &from_path, &href),
                     LinkStatus::MissingAnchor,

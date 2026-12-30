@@ -2684,6 +2684,35 @@ impl Editor {
         });
     }
 
+    pub(crate) fn sync_footnotes_with(&mut self, touch: Option<crate::sections::EditTouch>) {
+        if self.footnotes_rev == self.doc_rev {
+            return;
+        }
+        let step = self.footnotes_rev.wrapping_add(1) == self.doc_rev;
+        let spared = step
+            && touch.is_some_and(|t| {
+                t.rev == self.doc_rev
+                    && t.old_hi == t.new_hi
+                    && self.footnotes.edit_spares_index(&self.doc, t.lo, t.new_hi)
+            });
+        let shifted = spared
+            || (step
+                && touch.is_some_and(|t| {
+                    t.rev == self.doc_rev
+                        && std::sync::Arc::make_mut(&mut self.footnotes)
+                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
+                }));
+        if !shifted {
+            self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
+        }
+        self.footnotes_rev = self.doc_rev;
+    }
+
+    pub(crate) fn sync_footnotes(&mut self) {
+        let touch = self.outline_touch;
+        self.sync_footnotes_with(touch);
+    }
+
     pub(crate) fn has_outline_target(&self) -> bool {
         self.outline_target.is_some()
     }

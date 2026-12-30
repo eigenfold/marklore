@@ -1106,6 +1106,7 @@ fn heading_anchors() {
         assert_eq!(htable.resolve(amb), None, "ambiguous {amb}");
         assert!(htable.is_ambiguous_legacy(amb), "is_ambiguous_legacy {amb}");
     }
+    assert_eq!(htable.resolve("x-y"), None, "bare `<` must not eat text before HTML tag");
 
     let outline_ids: Vec<String> = outline::extract_outline(&doc).into_iter().map(|i| i.id).collect();
     assert_eq!(outline_ids, want, "outline");

@@ -514,7 +514,8 @@ fn draw_raw_view(
             return render_table(
                 max_width, table, path, style, host.formulas(), parts.hits, parts.marks.as_ref(),
                 numbered, record, cells, order,
-                cell_images(table, parts.images.as_deref()).as_ref(), host.table_pins(path), wrap,
+                cell_images(table, parts.images.as_deref()).as_ref(), host.table_pins(path),
+                host.footnote_owner(), wrap,
             );
         }
         _ => {}
@@ -539,7 +540,8 @@ fn draw_raw_view(
                 drawn: inside.parts.editor.as_ref().map(|editor| editor.drawn.clone()),
             }),
             record, inside.cells(path), None,
-            cell_images(table, inside.parts.images.as_deref()).as_ref(), host.table_pins(path), wrap,
+            cell_images(table, inside.parts.images.as_deref()).as_ref(), host.table_pins(path),
+            inside.footnote_owner(), wrap,
         ),
         (PreparedView::Quote(blocks), None) => draw_quote(inside, blocks, path, ctx, window),
         (PreparedView::Html(blocks), None) => {
@@ -670,13 +672,15 @@ fn push_styled_segment(
 /// for GPUI `StyledText` (pattern adapted from `Ely-GPUI-Components`
 /// `crates/ely-documents/src/render.rs`, MIT).
 #[allow(clippy::too_many_arguments)]
-fn push_inlines_to_runs(
-    inlines: &[Inline],
+fn push_inlines_to_runs<'a>(
+    inlines: &'a [Inline],
     html_stack: &[marklore_core::HtmlMark],
     style: &TextStyle,
     cfg: &crate::settings::Settings,
     dark: bool,
     thick: Pixels,
+    fn_place: Option<&marklore_core::footnotes::RefPlace>,
+    fn_seen: &mut HashMap<&'a str, usize>,
     text: &mut String,
     runs: &mut Vec<TextRun>,
 ) {
@@ -687,7 +691,7 @@ fn push_inlines_to_runs(
                 if !next.contains(mark) {
                     next.push(mark.clone());
                 }
-                push_inlines_to_runs(children, &next, style, cfg, dark, thick, text, runs);
+                push_inlines_to_runs(children, &next, style, cfg, dark, thick, fn_place, fn_seen, text, runs);
             }
             Inline::Text { text: t, marks } => {
                 let hs = if marks.src {
@@ -789,17 +793,21 @@ fn push_inlines_to_runs(
                 push_styled_segment(text, runs, &shown, style.font.clone(), color, None, underline, None);
             }
             Inline::Raw { source } => {
-                let fn_shown = with_active_footnotes(|fns| {
-                    let (idx, is_read) = fns?;
-                    if let Some(label) = marklore_core::footnotes::parse_footnote_ref(source) {
-                        let num = idx.number_for(label)?;
-                        return Some(if is_read { format!("[{num}]") } else { format!("^{label}") });
-                    }
-                    if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
-                        let num = idx.number_for_inline(None, source, 0)?;
-                        return Some(if is_read { format!("[{num}]") } else { format!("^{num}") });
-                    }
-                    None
+                let fn_shown = fn_place.and_then(|place| {
+                    with_active_footnotes(|fns| {
+                        let (idx, is_read) = fns?;
+                        if !marklore_core::footnotes::is_any_footnote_ref(source) {
+                            return None;
+                        }
+                        let slot = fn_seen.entry(source.as_str()).or_insert(0);
+                        let occ = *slot;
+                        *slot += 1;
+                        let num = idx.ref_at(place, source, occ)?.num;
+                        if let Some(label) = marklore_core::footnotes::parse_footnote_ref(source) {
+                            return Some(if is_read { format!("[{num}]") } else { format!("^{label}") });
+                        }
+                        Some(if is_read { format!("[{num}]") } else { format!("^{num}") })
+                    })
                 });
                 if let Some(shown) = fn_shown {
                     push_styled_segment(
@@ -868,15 +876,36 @@ fn push_inlines_to_runs(
     }
 }
 
-pub(crate) fn inlines_to_runs(inlines: &[Inline], style: &TextStyle) -> (SharedString, Vec<TextRun>) {
+pub(crate) fn inlines_to_runs(
+    inlines: &[Inline],
+    style: &TextStyle,
+    fn_place: Option<&marklore_core::footnotes::RefPlace>,
+) -> (SharedString, Vec<TextRun>) {
     let cfg = crate::settings::current();
     let mut text = String::new();
     let mut runs: Vec<TextRun> = Vec::new();
+    let mut fn_seen = HashMap::new();
     let dark = crate::theme::current().is_dark();
-    push_inlines_to_runs(inlines, &[], style, &cfg, dark, stroke_thickness(style), &mut text, &mut runs);
+    push_inlines_to_runs(inlines, &[], style, &cfg, dark, stroke_thickness(style), fn_place, &mut fn_seen, &mut text, &mut runs);
     let text = SharedString::from(text);
     let runs = crate::fonts::apply_serif_cjk_weights(&text, &runs, cfg.serif_weights_active()).unwrap_or(runs);
     (text, runs)
+}
+
+#[cfg(all(test, feature = "shot"))]
+pub(super) fn clear_inline_cache() {
+    INLINE_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(all(test, feature = "shot"))]
+pub(super) fn inline_cache_links_for(needle: &str) -> Vec<String> {
+    INLINE_CACHE.with(|c| {
+        c.borrow()
+            .values()
+            .filter(|entry| entry.flat.text.contains(needle))
+            .flat_map(|entry| entry.lay.links.iter().map(|(_, meta)| meta.dest.clone()))
+            .collect()
+    })
 }
 
 fn styled_text_from_runs(
@@ -1403,7 +1432,7 @@ mod tests {
                 source: "<kbd>k</kbd>".to_string(),
             },
         ];
-        let (text, runs) = inlines_to_runs(&inlines, &style);
+        let (text, runs) = inlines_to_runs(&inlines, &style, None);
         let sum_len: usize = runs.iter().map(|r| r.len).sum();
         assert_eq!(sum_len, text.len());
         assert_eq!(text.as_ref(), "Hello a|b link\n<kbd>k</kbd>");
@@ -1475,31 +1504,32 @@ mod tests {
 
     #[test]
     fn column_footnotes_beside_an_image_number_by_their_own_path() {
-        // What `layout_math_inline` now passes for an image-holding paragraph:
-        // the block's footnote path and occurrence offsets, not the image path.
+        use marklore_core::edit::Step;
+        use marklore_core::footnotes::RefPlace;
+        // Each column's paragraph keeps its own path; a wrong path (like an
+        // image cell path) finds no footnote instead of borrowing column 0's.
         let doc = marklore_core::doc::Document::open(concat!(
             "<div class=\"columns\">\n<div class=\"column\">\n\nOne.^[same]\n\n</div>\n",
             "<div class=\"column\">\n\nTwo ![icon](icon.svg).^[same]\n\n</div>\n</div>\n",
         ));
         let idx = FootnoteIndex::build(&doc);
-        let path = TextPath::top(0);
+        let col0 = TextPath { block: 0, steps: vec![Step::Column(0, 0)], cell: None };
+        let col1 = TextPath { block: 0, steps: vec![Step::Column(1, 0)], cell: None };
         let mut tracker = HashMap::new();
         let flat = |text: &str| Flat::from_inlines(&[
             Inline::Text { text: text.into(), marks: Marks::default() },
             Inline::Raw { source: "^[same]".into() },
         ]);
-        let numbers: Vec<_> = [flat("One."), flat("Two.")]
+        let numbers: Vec<_> = [(col0, flat("One.")), (col1.clone(), flat("Two."))]
             .iter()
-            .map(|f| {
-                let (p, occ) = marklore_core::footnotes::fn_occ_for_flat(f, &path, &mut tracker);
-                idx.number_for_raw(p.as_ref(), "^[same]", occ[0].1)
+            .map(|(path, f)| {
+                let (p, occ) = marklore_core::footnotes::fn_occ_for_flat(f, path, &mut tracker);
+                idx.ref_at(&RefPlace::Body(p.unwrap()), "^[same]", occ[0].1).map(|r| r.num)
             })
             .collect();
         assert_eq!(numbers, [Some(1), Some(2)]);
-        // The image controls' path finds no footnote of its own: the second
-        // reference would repeat the first number.
-        let image_path = TextPath { cell: Some((1, 0)), ..path };
-        assert_eq!(idx.number_for_raw(Some(&image_path), "^[same]", 0), Some(1));
+        let image_path = TextPath { cell: Some((1, 0)), ..col1 };
+        assert_eq!(idx.ref_at(&RefPlace::Body(image_path), "^[same]", 0), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use fancy_regex::Regex;
 use marklore_core::htmltarget::visit_html_targets;
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
-use marklore_core::slug::{HeadingInfo, HeadingTable};
+use marklore_core::slug::{HeadingAnchorSet, HeadingInfo, HeadingTable};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -194,15 +194,17 @@ fn snippet_around(paragraph: &str, start: i64, end: i64, hit: &str) -> Vec<u16> 
 pub struct Parsed {
     pub links: Vec<Link>,
     pub anchors: Vec<Anchor>,
-    pub heading_table: HeadingTable,
+    pub heading_anchors: HeadingAnchorSet,
+    pub footnote_ref_counts: Box<[u32]>,
 }
 
 impl Parsed {
-    /// Whether `anchor` resolves to an explicit anchor or heading (canonical
-    /// or unambiguous legacy) in this note.
+    /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
+    /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
         self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
-            || self.heading_table.resolve(anchor).is_some()
+            || marklore_core::footnotes::is_footnote_anchor(&self.footnote_ref_counts, anchor)
+            || self.heading_anchors.contains(anchor)
     }
 }
 
@@ -233,7 +235,13 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     let n = lines.len();
     let mut links = Vec::new();
     let mut anchors: Vec<Anchor> = Vec::new();
-    let heading_table = HeadingTable::from_markdown(text);
+    let doc = marklore_core::Document::open(text);
+    let heading_table = HeadingTable::from_doc_and_source(&doc, text);
+    let footnote_ref_counts: Box<[u32]> = marklore_core::footnotes::FootnoteIndex::build(&doc)
+        .entries
+        .iter()
+        .map(|e| e.refs.len() as u32)
+        .collect();
     let headings = heading_table.headings();
     let mut heading_lines = vec![false; n];
     // Those of headings that stand in no quote, list, fold or column.
@@ -370,7 +378,8 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     for h in &headings[h_ix..] {
         push_heading(h, &mut anchors, &mut pending);
     }
-    Parsed { links, anchors, heading_table }
+    let heading_anchors = heading_table.into_anchor_set();
+    Parsed { links, anchors, heading_anchors, footnote_ref_counts }
 }
 
 #[cfg(test)]

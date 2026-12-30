@@ -132,15 +132,17 @@ pub struct Note {
     pub links: Vec<Link>,
     pub link_keys: Vec<String>,
     pub anchors: Vec<Anchor>,
-    pub heading_table: marklore_core::slug::HeadingTable,
+    pub heading_anchors: marklore_core::slug::HeadingAnchorSet,
+    pub footnote_ref_counts: Box<[u32]>,
 }
 
 impl Note {
-    /// Whether `anchor` resolves to an explicit anchor or heading (canonical
-    /// or unambiguous legacy) in this note.
+    /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
+    /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
         self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
-            || self.heading_table.resolve(anchor).is_some()
+            || marklore_core::footnotes::is_footnote_anchor(&self.footnote_ref_counts, anchor)
+            || self.heading_anchors.contains(anchor)
     }
 
     /// Builds an in-memory indexed note holding its text (used by synthetic unit tests).
@@ -167,7 +169,8 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
-            heading_table: parsed.heading_table,
+            heading_anchors: parsed.heading_anchors,
+            footnote_ref_counts: parsed.footnote_ref_counts,
         }
     }
 
@@ -195,7 +198,8 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
-            heading_table: parsed.heading_table,
+            heading_anchors: parsed.heading_anchors,
+            footnote_ref_counts: parsed.footnote_ref_counts,
         }
     }
 
@@ -221,7 +225,8 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
-            heading_table: marklore_core::slug::HeadingTable::default(),
+            heading_anchors: marklore_core::slug::HeadingAnchorSet::default(),
+            footnote_ref_counts: Box::new([]),
         }
     }
 
@@ -247,7 +252,8 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
-            heading_table: marklore_core::slug::HeadingTable::default(),
+            heading_anchors: marklore_core::slug::HeadingAnchorSet::default(),
+            footnote_ref_counts: Box::new([]),
         }
     }
 
@@ -391,7 +397,9 @@ impl Store {
                 + note.link_keys.iter().map(String::capacity).sum::<usize>();
             s.anchors_count += note.anchors.len();
             s.anchors_bytes += note.anchors.capacity() * std::mem::size_of::<Anchor>()
-                + note.anchors.iter().map(|a| a.id.capacity() + a.label.capacity() * 2 + a.heading.as_ref().map_or(0, String::capacity)).sum::<usize>();
+                + note.anchors.iter().map(|a| a.id.capacity() + a.label.capacity() * 2 + a.heading.as_ref().map_or(0, String::capacity)).sum::<usize>()
+                + note.heading_anchors.heap_bytes()
+                + note.footnote_ref_counts.len() * std::mem::size_of::<u32>();
         }
         s
     }
@@ -507,6 +515,24 @@ mod tests {
         let (total, ranked) = store.rank(&term, 50);
         assert_eq!(total, 10);
         assert_eq!(ranked.len(), 10);
+    }
+
+    #[test]
+    fn mem_stats_counts_heading_anchor_set_and_footnote_counts() {
+        let mut store = Store::default();
+        let note = Note::new("lib/fn.md", 0.0, "## Alpha ![Pic](p.png)\n\nBody^[one].\n".to_string());
+        assert!(note.has_anchor("alpha"));
+        assert!(note.has_anchor("alpha-pic"));
+        assert!(note.has_anchor("fn1"));
+        assert!(note.has_anchor("fnref1"));
+        assert!(!note.has_anchor("fn2"));
+        assert!(!note.has_anchor("fn-missing"));
+        let extra = note.heading_anchors.heap_bytes() + note.footnote_ref_counts.len() * std::mem::size_of::<u32>();
+        let base_anchors = note.anchors.capacity() * std::mem::size_of::<Anchor>()
+            + note.anchors.iter().map(|a| a.id.capacity() + a.label.capacity() * 2 + a.heading.as_ref().map_or(0, String::capacity)).sum::<usize>();
+        assert!(extra > 0);
+        store.notes.insert(note.key.clone(), Arc::new(note));
+        assert_eq!(store.mem_stats().anchors_bytes, base_anchors + extra);
     }
 
     #[test]

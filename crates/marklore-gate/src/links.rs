@@ -16,7 +16,7 @@ use marklore_core::htmltarget::for_each_block_target;
 use marklore_core::i18n::{t, tf};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
-use marklore_core::slug::{HeadingTable, heading_text, walk_blocks};
+use marklore_core::slug::{HeadingTable, walk_blocks};
 use marklore_core::treeops::is_markdown_path;
 use marklore_core::{Block, Document, Inline, RawKind};
 
@@ -481,10 +481,10 @@ impl DocAnchorTable {
     }
 
     pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
-        let h_exact = self.headings.resolve_exact(anchor).and_then(|h| {
-            let ix = self.headings.headings().iter().position(|x| x.path == h.path)?;
-            Some((self.heading_orders[ix], h))
-        });
+        let h_exact = self
+            .headings
+            .resolve_exact_index(anchor)
+            .map(|ix| (self.heading_orders[ix], &self.headings.headings()[ix]));
         let e_exact = self.explicit.get(anchor);
         match (h_exact, e_exact) {
             (Some((ho, h)), Some((eo, ep))) => {
@@ -605,7 +605,7 @@ fn read_note_title(path: &Path) -> Option<String> {
                 level: 1,
                 content,
             } => {
-                let label = heading_text(content).split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = marklore_core::slug::heading_display_text(content);
                 if !label.is_empty() {
                     return Some(label);
                 }
@@ -1231,6 +1231,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let origin = record_history.then(|| self.nav_anchor(None));
+        if self.modes.is_source() && self.modes.source_pending() {
+            self.commit_pending_source(cx);
+        }
+        self.sync_footnotes();
         if let Some(ref_path) = self.footnotes.ref_target_by_anchor(anchor).cloned() {
             if is_script_mode() {
                 crate::log(&format!("opened footnote-backref #{anchor} block={}", ref_path.block));
@@ -1276,9 +1280,6 @@ impl Editor {
                     }
                 }
                 return;
-            }
-            if self.modes.source_pending() {
-                self.commit_pending_source(cx);
             }
             if let Some((path, _)) = self.anchor_lookup().path(anchor)
                 && self.jump_in_diff_source(path.block, window, cx)

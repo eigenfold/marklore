@@ -87,6 +87,7 @@ pub(crate) struct RowMeasure {
 #[derive(Clone, Copy)]
 struct CellAt<'a> {
     path: &'a TextPath,
+    owner: Option<usize>,
     before: &'a [(String, usize)],
 }
 
@@ -97,13 +98,18 @@ enum Content {
     Empty,
 }
 
-fn content(inlines: &[Inline], style: &TextStyle, caret_cells: bool) -> Content {
+fn content(
+    inlines: &[Inline],
+    style: &TextStyle,
+    caret_cells: bool,
+    fn_place: Option<&marklore_core::footnotes::RefPlace>,
+) -> Content {
     if inlines.is_empty() {
         Content::Empty
     } else if caret_cells || crate::rawdraw::needs_rich_layout(inlines) {
         Content::Rich(Flat::from_inlines(inlines))
     } else {
-        let (text, runs) = crate::rawdraw::inlines_to_runs(inlines, style);
+        let (text, runs) = crate::rawdraw::inlines_to_runs(inlines, style, fn_place);
         if text.is_empty() { Content::Empty } else { Content::Runs(text, runs) }
     }
 }
@@ -158,7 +164,7 @@ fn measure(
         }
         Content::Rich(flat) => {
             let layout = crate::rawdraw::with_active_footnotes(|fns| {
-                layout_unwrapped_with_footnotes_at(flat, style, image_room, formulas, images, fns, Some(at.path), at.before, window)
+                layout_unwrapped_with_footnotes_at(flat, style, image_room, formulas, images, fns, Some(at.path), at.owner, at.before, window)
             });
             let (natural, narrowest, atomic) = layout.intrinsic_widths(flat);
             Measure {
@@ -227,6 +233,7 @@ pub(crate) fn columns(
     cell_style: &TextStyle,
     header_style: &TextStyle,
     formulas: &Formulas,
+    fn_owner: Option<usize>,
     fn_occ_map: Option<&FnOccMap>,
     window: &mut Window,
 ) -> Columns {
@@ -256,7 +263,12 @@ pub(crate) fn columns(
         fn_occ_map.and_then(|m| m.get(&(r, c))).map_or(&[][..], |(_, before)| before.as_slice())
     };
     let contents: Vec<OnceCell<Content>> = (0..nrows * ncols).map(|_| OnceCell::new()).collect();
-    let content_of = |r: usize, c: usize| contents[r * ncols + c].get_or_init(|| content(cell(r, c), style_of(r), caret_cells));
+    let content_of = |r: usize, c: usize| {
+        contents[r * ncols + c].get_or_init(|| {
+            let place = marklore_core::footnotes::RefPlace::at(fn_owner, cell_path(r, c));
+            content(cell(r, c), style_of(r), caret_cells, Some(&place))
+        })
+    };
     let rows_measured: Vec<RowMeasure> = (0..nrows)
         .map(|r| {
             let cells = match kept[r] {
@@ -265,7 +277,7 @@ pub(crate) fn columns(
                     (0..ncols)
                         .map(|c| {
                             let image_room = max_table_w - px(pads(r, c));
-                            let at = CellAt { path: &cell_path(r, c), before: before(r, c) };
+                            let at = CellAt { path: &cell_path(r, c), owner: fn_owner, before: before(r, c) };
                             measure(cell(r, c), content_of(r, c), at, style_of(r), image_room, images, formulas, window)
                         })
                         .collect(),

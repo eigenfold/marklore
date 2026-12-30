@@ -136,37 +136,6 @@ fn image_alt(raw: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// Extracts display label text from heading inlines (matching Electron `outlineParser`:
-/// strips inline HTML tags, keeps image alt text, code, math, and formatted text).
-pub fn heading_display_label(inlines: &[Inline]) -> String {
-    fn push_inlines(inlines: &[Inline], out: &mut String) {
-        for i in inlines {
-            match i {
-                Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
-                Inline::Math { tex, .. } => {
-                    out.push('$');
-                    out.push_str(tex);
-                    out.push('$');
-                }
-                Inline::Link { children, .. } | Inline::Html { children, .. } => {
-                    push_inlines(children, out);
-                }
-                Inline::Raw { source } => {
-                    if let Some(alt) = image_alt(source) {
-                        out.push_str(alt);
-                    } else if !source.trim_start().starts_with('<') {
-                        out.push_str(source);
-                    }
-                }
-                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
-            }
-        }
-    }
-    let mut out = String::new();
-    push_inlines(inlines, &mut out);
-    out
-}
-
 /// A heading's inline content as the outline draws it (Electron
 /// `renderHeadingLabel`): links as their text, images as their alt text,
 /// inline HTML left out; `None` when nothing in it is formatted, code or a
@@ -372,7 +341,7 @@ pub fn extract_outline_with_anchors(
             path: h.path.clone(),
             level: h.level,
             depth: 0,
-            label: heading_display_label(content),
+            label: h.display.clone(),
             id: h.id.clone(),
             heading_index: idx,
             in_fold: h.in_fold,
@@ -568,7 +537,7 @@ pub fn block_outline_sig(block: &Block) -> BlockOutlineSig {
                 *level,
                 in_fold,
                 heading_text(content),
-                heading_display_label(content),
+                crate::slug::heading_display_text(content),
                 rich_label(content),
             ));
         }
