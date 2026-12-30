@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
+use crate::footnotes::is_footnote_def_source;
+use crate::htmltarget::is_only_link_targets;
 use crate::model::{Block, Inline, Marks, RawKind};
 use crate::slug::{HeadingTable, heading_text};
 
@@ -57,54 +59,75 @@ pub struct IndexOutlineEntry {
     pub depth: usize,
 }
 
-/// Returns `true` when `block` holds only `<a id=...></a>` or `<a name=...></a>` anchors
+/// Whether `block` holds nothing but empty `<a>` elements that are jump targets
 /// (Electron `src/markdown.js::isAnchorParagraphTokens`).
 pub fn is_anchor_only(block: &Block) -> bool {
     match block {
-        Block::Raw { source, kind: RawKind::Html, .. } => {
-            let s = source.trim();
-            s.starts_with("<a ") && s.ends_with("</a>") && !s[3..s.len() - 4].contains('<')
-        }
+        Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => is_only_link_targets(source),
         Block::Paragraph(inlines) => {
-            let mut anchors = 0usize;
+            let mut html = String::new();
             for i in inlines {
                 match i {
-                    Inline::Raw { source } if is_anchor_tag(source) => anchors += 1,
+                    Inline::Raw { source } => html.push_str(source),
                     Inline::Text { text, .. } if text.trim().is_empty() => {}
                     Inline::SoftBreak => {}
                     _ => return false,
                 }
             }
-            anchors > 0
+            is_only_link_targets(&html)
         }
         _ => false,
     }
 }
 
-fn is_anchor_tag(s: &str) -> bool {
-    let tag = s.trim();
-    tag.eq_ignore_ascii_case("</a>") || crate::htmlmark::is_anchor_open(tag)
+/// What a top-level block is to the search for the note's title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleRole {
+    /// None of the note's text: front matter, jump targets, link and footnote
+    /// definitions.
+    Aside,
+    Heading(u8),
+    Text,
 }
 
-/// Returns the top-level block index of the note's sole leading `#` title heading,
-/// matching Electron `src/markdown.js::markTitle` and `src/outline.js::outlineItems`.
-///
-/// Leading front matter and anchor-only paragraphs are skipped. Only when the first
-/// remaining top-level block is an H1 AND there is no other top-level H1 in the note
-/// does that heading act as the note's title (omitted from the outline).
-pub fn title_block_index(doc: &Document) -> Option<usize> {
-    let h1_count = doc
-        .blocks
-        .iter()
-        .filter(|e| matches!(e.block, Block::Heading { level: 1, .. }))
-        .count();
-    if h1_count != 1 {
-        return None;
+impl TitleRole {
+    pub fn of(block: &Block) -> Self {
+        match block {
+            Block::Heading { level, .. } => Self::Heading(*level),
+            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::Aside,
+            Block::Raw { source, kind: RawKind::Other, .. } if is_footnote_def_source(source) => Self::Aside,
+            b if is_anchor_only(b) => Self::Aside,
+            _ => Self::Text,
+        }
     }
-    let first = doc.blocks.iter().position(|e| {
-        !matches!(e.block, Block::Raw { kind: RawKind::FrontMatter, .. }) && !is_anchor_only(&e.block)
-    })?;
-    matches!(doc.blocks[first].block, Block::Heading { level: 1, .. }).then_some(first)
+}
+
+/// The `#` heading a note's text begins with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeadingH1 {
+    pub block: usize,
+    /// No other top-level `#` heading stands in the note: it is the note's title.
+    pub only: bool,
+}
+
+/// The `#` heading the text begins with, among a note's top-level blocks
+/// (Electron `src/markdown.js::markTitle`).
+pub fn leading_h1(roles: impl IntoIterator<Item = TitleRole>) -> Option<LeadingH1> {
+    let mut roles = roles.into_iter().enumerate();
+    let (block, first) = roles.find(|(_, role)| *role != TitleRole::Aside)?;
+    (first == TitleRole::Heading(1))
+        .then(|| LeadingH1 { block, only: !roles.any(|(_, role)| role == TitleRole::Heading(1)) })
+}
+
+/// [`leading_h1`] of an open note.
+pub fn doc_leading_h1(doc: &Document) -> Option<LeadingH1> {
+    leading_h1(doc.blocks.iter().map(|e| TitleRole::of(&e.block)))
+}
+
+/// The top-level block that is the note's title: its only `#` heading, when the
+/// text begins with it. The outline leaves it out.
+pub fn title_block_index(doc: &Document) -> Option<usize> {
+    doc_leading_h1(doc).filter(|h| h.only).map(|h| h.block)
 }
 
 fn image_alt(raw: &str) -> Option<&str> {
@@ -610,13 +633,15 @@ mod tests {
 
     #[test]
     fn an_anchor_may_have_spaces_around_the_equals_sign() {
-        for tag in ["<a id=\"x\">", "<a id = \"x\">", "<A Name =\"x\">", "</a>", "</A>"] {
-            assert!(is_anchor_tag(tag), "{tag}");
-        }
-        for tag in ["<a>", "<a href=\"b.md\">", "<abbr id=\"x\">", "<a grid=\"x\">"] {
-            assert!(!is_anchor_tag(tag), "{tag}");
-        }
-        for (line, anchor) in [("<a id = \"x\"></a>", true), ("<a id = \"x\"></a> text", false)] {
+        for (line, anchor) in [
+            ("<a id = \"x\"></a>", true),
+            ("<A Name =\"x\"></A>", true),
+            ("<a id = \"x\"></a> text", false),
+            ("<a></a>", false),
+            ("<a href=\"b.md\"></a>", false),
+            ("<abbr id=\"x\"></abbr>", false),
+            ("<a grid=\"x\"></a>", false),
+        ] {
             let doc = Document::open(&format!("a\n\n{line}\n\nb\n"));
             assert_eq!(is_anchor_only(&doc.blocks[1].block), anchor, "{line}");
         }

@@ -612,7 +612,7 @@ impl Shell {
                         // What a selection takes in raw HTML is a text of the note like any other.
                         let mut raw_hits = positions.raw_rich(&ed.doc, at);
                         raw_hits.retain(|(raw_path, number, range)| {
-                            let selectable = ed.doc.raw_html_slots(raw_path).is_some_and(|texts| *number < texts.slots.len());
+                            let selectable = ed.raw_html_slots_cached(raw_path).is_some_and(|texts| *number < texts.slots.len());
                             if selectable {
                                 rich.push((marklore_core::Document::raw_html_path(raw_path, *number), range.clone()));
                             }

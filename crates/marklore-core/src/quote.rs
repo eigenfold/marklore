@@ -120,16 +120,7 @@ pub fn raw_quote_path(doc: &Document, block: usize) -> TextPath {
 
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
-    parse_quote_children_inner(raw, col_indent, next_depth, false, false).0
-}
-
-pub(crate) fn parse_quote_children_with_folds(
-    raw: &str,
-    col_indent: usize,
-    next_depth: usize,
-) -> (Vec<Block>, Vec<crate::read::FoldNode>) {
-    let (blocks, _, folds) = parse_quote_children_inner(raw, col_indent, next_depth, false, true);
-    (blocks, folds)
+    parse_quote_children_with_spans(raw, col_indent, next_depth, false, None).0
 }
 
 pub(crate) fn parse_quote_children_with_spans(
@@ -137,18 +128,9 @@ pub(crate) fn parse_quote_children_with_spans(
     col_indent: usize,
     next_depth: usize,
     want_headings: bool,
-    want_folds: bool,
+    folds_of: Option<crate::read::FoldReader>,
 ) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<crate::read::FoldNode>) {
-    parse_quote_children_inner(raw, col_indent, next_depth, want_headings, want_folds)
-}
-
-fn parse_quote_children_inner(
-    raw: &str,
-    col_indent: usize,
-    next_depth: usize,
-    want_headings: bool,
-    want_folds: bool,
-) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<crate::read::FoldNode>) {
+    let want_folds = folds_of.is_some();
     let inner = quote_inner(raw, col_indent);
     if inner.trim().is_empty() {
         let b = vec![Block::Paragraph(Vec::new())];
@@ -173,24 +155,16 @@ fn parse_quote_children_inner(
         let text = &inner[s.from..s.to];
         match s.raw {
             Some(kind) => {
-                if want_folds {
-                    let tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(kind, text)
-                        .fold_tags()
-                        .iter()
-                        .map(|r| map_span(s.from + r.start..s.from + r.end))
-                        .collect();
-                    folds.push(if tags.is_empty() {
-                        crate::read::FoldNode::None
-                    } else {
-                        crate::read::FoldNode::Raw(tags)
-                    });
+                if let Some(reader) = folds_of {
+                    let map = |r: Range<usize>| map_span(s.from + r.start..s.from + r.end);
+                    folds.push(crate::read::FoldNode::raw(reader, kind, text, next_depth, map));
                 }
                 out.push(Block::raw(text, kind));
             }
             None => {
                 if want_headings || want_folds {
                     let (b, bh, mut bf) =
-                        crate::read::parse_blocks_depth_with_spans(text, next_depth, want_headings, want_folds);
+                        crate::read::parse_blocks_depth_with_spans(text, next_depth, want_headings, folds_of);
                     if b.is_empty() {
                         out.push(Block::raw(text, RawKind::Other));
                         if want_folds {

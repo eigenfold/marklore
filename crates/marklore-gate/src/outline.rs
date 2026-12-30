@@ -1040,7 +1040,7 @@ pub(crate) fn compute_spy_current_with_headings(
     });
     heading_indices[..passed].iter().rev().copied().find(|&ix| {
         let path = &items[ix].path;
-        !ed.folded_away(path.block) && !ed.doc.is_folded_away(path)
+        !ed.folded_away(path.block) && !ed.is_folded_away_cached(path)
     })
 }
 

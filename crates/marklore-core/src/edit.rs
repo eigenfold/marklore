@@ -11,6 +11,26 @@ use crate::doc::{Document, Entry};
 use crate::model::{Block, HtmlMark, Inline, LinkRef, ListItem, Marks, RawKind, normalise_inlines};
 use crate::refdefs::RefDefs;
 
+/// For tests: how often a raw block's parsed texts or view were looked up by
+/// its whole source text.
+#[cfg(any(test, feature = "test-support"))]
+pub mod raw_source_lookups {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// The lookups on this thread since it was last asked.
+    pub fn take() -> usize {
+        COUNT.take()
+    }
+}
+
 /// Virtual `Step::Details` slot index for a front-matter card's page title
 /// (`propcard.rs`) when no leading H1 names the note.
 pub const FM_TITLE_SLOT: usize = 0;
@@ -851,15 +871,43 @@ impl Document {
         block_at_mut(&mut self.blocks.get_mut(p.block)?.block, &p.steps)
     }
 
+    /// Reads the parsed texts of a raw block from its source text under `ref_defs`.
+    /// Callers with a per-note cache should prefer the `*_with` methods.
+    pub fn read_raw_texts_with_refs(
+        ref_defs: &std::sync::Arc<crate::refdefs::RefDefs>,
+        kind: RawKind,
+        source: &str,
+    ) -> std::rc::Rc<crate::rawview::RawTexts> {
+        #[cfg(any(test, feature = "test-support"))]
+        raw_source_lookups::count();
+        crate::read::with_ref_defs_arc(ref_defs, || crate::rawview::raw_texts_cached(kind, source))
+    }
+
+    pub(crate) fn read_raw_texts(
+        &self,
+        _path: &TextPath,
+        kind: RawKind,
+        source: &str,
+    ) -> std::rc::Rc<crate::rawview::RawTexts> {
+        Self::read_raw_texts_with_refs(self.ref_defs_arc(), kind, source)
+    }
+
+    pub fn is_footnote_def_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        if !p.steps.is_empty() || p.cell.is_some() {
+            return false;
+        }
+        let Some(Block::Raw { kind: crate::model::RawKind::Other, source, .. }) = self.node(p) else {
+            return false;
+        };
+        self.is_raw_block_open_with(p, read) || crate::footnotes::is_footnote_def_source(source)
+    }
+
     pub fn is_footnote_def(&self, p: &TextPath) -> bool {
-        p.steps.is_empty()
-            && p.cell.is_none()
-            && matches!(
-                self.node(p),
-                Some(Block::Raw { kind: crate::model::RawKind::Other, source, .. })
-                    if self.is_raw_block_open(p)
-                        || crate::footnotes::is_footnote_def_source(source)
-            )
+        self.is_footnote_def_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     /// Where a footnote definition `entry` is drawn when jumping to it in Edit mode.
@@ -874,20 +922,53 @@ impl Document {
         }
     }
 
+    pub fn is_raw_html_atom_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        self.raw_html_slots_with(p, read).is_some()
+    }
+
     pub fn is_raw_html_atom(&self, p: &TextPath) -> bool {
-        self.raw_html_slots(p).is_some()
+        self.is_raw_html_atom_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn is_raw_html_block_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        p.steps.is_empty() && self.is_raw_html_atom_with(p, read)
     }
 
     pub fn is_raw_html_block(&self, p: &TextPath) -> bool {
-        p.steps.is_empty() && self.is_raw_html_atom(p)
+        self.is_raw_html_block_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn is_local_raw_block_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        self.is_footnote_def_with(p, &mut read) || self.is_raw_html_block_with(p, &mut read)
     }
 
     pub fn is_local_raw_block(&self, p: &TextPath) -> bool {
-        self.is_footnote_def(p) || self.is_raw_html_block(p)
+        self.is_local_raw_block_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn is_open_raw_block_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        self.is_footnote_def_with(p, &mut read)
+            || (self.is_raw_block_open_with(p, &mut read) && self.is_raw_html_block_with(p, &mut read))
     }
 
     pub fn is_open_raw_block(&self, p: &TextPath) -> bool {
-        self.is_footnote_def(p) || (self.is_raw_block_open(p) && self.is_raw_html_block(p))
+        self.is_open_raw_block_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     /// Reclassifies an open raw block after its local buffer closes (Electron
@@ -966,30 +1047,66 @@ impl Document {
         crate::footnotes::indented_def(source)
     }
 
-    fn raw_block_flat(&self, p: &TextPath) -> Option<Flat> {
-        if !self.is_open_raw_block(p) {
-            return None;
-        }
-        let Some(Block::Raw { source, .. }) = self.node(p) else {
-            return None;
-        };
-        Some(Flat::from_code(source))
-    }
-
     fn set_raw_block_source(&mut self, p: &TextPath, source: String) {
         if !self.is_open_raw_block(p) {
             return;
         }
-        if let Some(Block::Raw { source: dst, .. }) = self.node_mut(p)
-            && *dst != source
-        {
-            *dst = source;
+        let replaced = match self.node_mut(p) {
+            Some(Block::Raw { source: dst, kind, inner, .. }) if *dst != source => {
+                let old_src = std::mem::replace(dst, source);
+                let old_inner = matches!(kind, RawKind::Html | RawKind::Quote)
+                    .then(|| inner.take())
+                    .flatten();
+                Some((*kind, old_src, old_inner))
+            }
+            _ => None,
+        };
+        if replaced.is_none() {
+            return;
         }
         self.refresh_ref_defs();
+        if let Some((kind, old_src, Some(old_inner))) = replaced {
+            let new_refs = std::sync::Arc::clone(self.ref_defs_arc());
+            if let Some(Block::Raw { source: cur_src, inner, .. }) = self.node_mut(p) {
+                *inner = crate::doc::remap_single_raw_inner(kind, &old_src, &old_inner, cur_src.as_str(), &new_refs);
+            }
+        }
+    }
+
+    /// Replaces `from..to` inside a raw block's local source editor in one
+    /// atomic `set_flat` call so `RawInner` IDs remap directly from old to new
+    /// source without passing through an empty intermediate string.
+    pub fn replace_raw_range(&mut self, path: &TextPath, from: usize, to: usize, text: &str) -> Caret {
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        let Some(mut f) = self.flat(path) else {
+            return Caret { path: path.clone(), at: from };
+        };
+        let lo = from.min(f.text.len());
+        let hi = to.min(f.text.len()).max(lo);
+        if lo < hi {
+            f.delete(lo, hi);
+        }
+        f.insert(lo, &clean);
+        self.set_flat(path, &f);
+        let at = (lo + clean.len()).min(self.flat(path).map_or(0, |f| f.text.len()));
+        Caret { path: path.clone(), at }
+    }
+
+    pub fn is_html_image_line_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        match self.node(p) {
+            Some(Block::Raw { kind: RawKind::Html, source, .. }) if p.cell.is_none() => {
+                read(p, RawKind::Html, source).is_image_line()
+            }
+            _ => false,
+        }
     }
 
     pub fn is_html_image_line(&self, p: &TextPath) -> bool {
-        self.raw_reading(p, RawKind::Html).is_some_and(|texts| texts.is_image_line())
+        self.is_html_image_line_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     pub fn frontmatter_card_path(block: usize, slot: usize) -> TextPath {
@@ -1071,21 +1188,28 @@ impl Document {
 
     /// The block and the number `p` names if that block is raw and not open
     /// as its source (`raw_html_path`).
-    fn raw_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
-        Self::split_raw_html_path(p).filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))
+    fn raw_slot_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<(TextPath, usize)> {
+        Self::split_raw_html_path(p).filter(|(raw_path, _)| !self.is_raw_block_open_with(raw_path, read))
     }
 
-    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
-    /// returns `(raw_block_path, slot_index)`.
-    pub fn raw_html_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
-        self.raw_slot(p).filter(|(raw_path, _)| self.is_raw_html_atom(raw_path))
-    }
-
-    /// The kept reading of the raw block of `kind` at `p`.
-    fn raw_reading(&self, p: &TextPath, of: RawKind) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        match self.node(p) {
-            Some(Block::Raw { kind, source, .. }) if *kind == of && p.cell.is_none() => {
-                Some(crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(of, source)))
+    /// The texts of the raw block at `raw_path`, read through `read` (excluding
+    /// front matter, index runs, rules, and HTML image lines).
+    pub fn raw_texts_with(
+        &self,
+        raw_path: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
+        match self.node(raw_path) {
+            Some(Block::Raw { kind, source, .. })
+                if raw_path.cell.is_none()
+                    && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
+            {
+                let texts = read(raw_path, *kind, source);
+                (*kind != RawKind::Html || !texts.is_image_line()).then_some(texts)
             }
             _ => None,
         }
@@ -1094,55 +1218,114 @@ impl Document {
     /// The texts of the raw block at `raw_path`, whatever its kind (excluding
     /// front matter, index runs, rules, and HTML image lines).
     pub fn raw_texts(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        match self.node(raw_path) {
-            Some(Block::Raw { kind, source, .. })
-                if raw_path.cell.is_none()
-                    && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
-            {
-                let texts = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
-                    crate::rawview::raw_texts_cached(*kind, source)
-                });
-                (*kind != RawKind::Html || !texts.is_image_line()).then_some(texts)
-            }
-            _ => None,
-        }
+        self.raw_texts_with(raw_path, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    /// The text of a raw block at `p`, read through `read`, whether a selection
+    /// takes it or not: the block, the text's number, and the block's texts.
+    pub fn raw_text_at_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<(TextPath, usize, std::rc::Rc<crate::rawview::RawTexts>)> {
+        let (raw_path, number) = self.raw_slot_with(p, &mut read)?;
+        let texts = self.raw_texts_with(&raw_path, &mut read)?;
+        texts.get(number)?;
+        Some((raw_path, number, texts))
     }
 
     /// The text of a raw block at `p`, whether a selection takes it or not:
     /// the block, the text's number, and the block's texts.
     pub fn raw_text_at(&self, p: &TextPath) -> Option<(TextPath, usize, std::rc::Rc<crate::rawview::RawTexts>)> {
-        let (raw_path, number) = self.raw_slot(p)?;
-        let texts = self.raw_texts(&raw_path)?;
-        texts.get(number)?;
-        Some((raw_path, number, texts))
+        self.raw_text_at_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    /// The table cell that shows the text at `p`, read through `read`: `p` itself
+    /// for a cell of the note, the cell of an HTML table for a text of a raw block.
+    pub fn cell_path_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<TextPath> {
+        if p.cell.is_some() {
+            return Some(p.clone());
+        }
+        let (raw_path, number, texts) = self.raw_text_at_with(p, read)?;
+        texts.get(number).map(|text| text.drawn_at(&raw_path)).filter(|at| at.cell.is_some())
     }
 
     /// The table cell that shows the text at `p`: `p` itself for a cell of
     /// the note, the cell of an HTML table for a text of a raw block.
     pub fn cell_path(&self, p: &TextPath) -> Option<TextPath> {
-        if p.cell.is_some() {
-            return Some(p.clone());
+        self.cell_path_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    /// The texts of the raw HTML block at `raw_path`, read through `read`; a line of images is none.
+    pub fn raw_html_slots_with(
+        &self,
+        raw_path: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
+        match self.node(raw_path) {
+            Some(Block::Raw { kind: RawKind::Html, .. }) => self.raw_texts_with(raw_path, read),
+            _ => None,
         }
-        let (raw_path, number, texts) = self.raw_text_at(p)?;
-        texts.get(number).map(|text| text.drawn_at(&raw_path)).filter(|at| at.cell.is_some())
     }
 
     /// The texts of the raw HTML block at `raw_path`; a line of images is none.
     pub fn raw_html_slots(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        self.raw_reading(raw_path, RawKind::Html).filter(|texts| !texts.is_image_line())
+        self.raw_html_slots_with(raw_path, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
-    pub fn raw_html_slot_info(&self, p: &TextPath) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
-        let (raw_path, slot) = self.raw_slot(p)?;
-        let texts = self.raw_html_slots(&raw_path)?;
+    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
+    /// returns `(raw_block_path, slot_index)`.
+    pub fn raw_html_slot_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<(TextPath, usize)> {
+        let (raw_path, slot) = self.raw_slot_with(p, &mut read)?;
+        self.raw_html_slots_with(&raw_path, &mut read)?;
+        Some((raw_path, slot))
+    }
+
+    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
+    /// returns `(raw_block_path, slot_index)`.
+    pub fn raw_html_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
+        self.raw_html_slot_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn raw_html_slot_info_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
+        let (raw_path, slot) = self.raw_slot_with(p, &mut read)?;
+        let texts = self.raw_html_slots_with(&raw_path, &mut read)?;
         texts.slots.get(slot).cloned().map(|info| (raw_path, slot, info))
     }
 
-    pub fn raw_html_has_text_slots(&self, raw_path: &TextPath) -> bool {
-        self.raw_html_slots(raw_path).is_some_and(|texts| !texts.slots.is_empty())
+    pub fn raw_html_slot_info(&self, p: &TextPath) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
+        self.raw_html_slot_info_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
-    pub fn flat(&self, p: &TextPath) -> Option<Flat> {
+    pub fn raw_html_has_text_slots_with(
+        &self,
+        raw_path: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        self.raw_html_slots_with(raw_path, read).is_some_and(|texts| !texts.slots.is_empty())
+    }
+
+    pub fn raw_html_has_text_slots(&self, raw_path: &TextPath) -> bool {
+        self.raw_html_has_text_slots_with(raw_path, |rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn flat_with(
+        &self,
+        p: &TextPath,
+        mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<Flat> {
         if p.cell.is_some() {
             return self.cell_flat(p);
         }
@@ -1152,26 +1335,33 @@ impl Document {
         if let Some((block_ix, slot)) = self.frontmatter_card_slot(p) {
             return self.frontmatter_card_slot_text(block_ix, slot).map(|t| Flat::from_code(&t));
         }
-        if let Some((raw_path, slot)) = self.raw_slot(p)
-            && let Some(texts) = self.raw_html_slots(&raw_path)
+        if let Some((raw_path, slot)) = self.raw_slot_with(p, &mut read)
+            && let Some(texts) = self.raw_html_slots_with(&raw_path, &mut read)
         {
             return texts.slots.get(slot).map(|s| Flat::clone(&s.flat));
         }
         if let Some(src) = self.frontmatter_source(p) {
             return Some(Flat::from_code(src));
         }
-        if self.is_open_raw_block(p) {
-            return self.raw_block_flat(p);
+        if self.is_open_raw_block_with(p, &mut read)
+            && let Some(Block::Raw { source, .. }) = self.node(p)
+        {
+            return Some(Flat::from_code(source));
         }
         if self.is_math_display(p) {
             return self.math_display_flat(p);
         }
         if let Some(Block::Raw { kind: RawKind::Html, source, .. }) = self.node(p)
+            && self.is_html_image_line_with(p, &mut read)
             && let Some((inlines, _)) = crate::imglayout::html_image_line_inlines(source)
         {
             return Some(Flat::from_inlines_with_refs(&inlines, self.ref_defs()));
         }
         self.node(p).and_then(inlines_of).map(|i| Flat::from_inlines_with_refs(i, self.ref_defs()))
+    }
+
+    pub fn flat(&self, p: &TextPath) -> Option<Flat> {
+        self.flat_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     pub fn set_flat(&mut self, p: &TextPath, f: &Flat) {

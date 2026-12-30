@@ -10,6 +10,7 @@ use pulldown_cmark::{Event, LinkType, Tag};
 
 use crate::doc::Document;
 use crate::edit::{Caret, Flat, TextPath};
+use crate::htmltarget::lone_link_target;
 use crate::select::ordered;
 
 /// Text inside a pair of inline HTML tags (`<span style="color: …">`,
@@ -136,19 +137,6 @@ pub fn parse_close_tag(raw: &str) -> Option<String> {
     Some(inner.to_ascii_lowercase())
 }
 
-/// True when `raw` is `<a ... id=...>` or `<a ... name=...>`.
-pub fn is_anchor_open(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 4 || bytes[0] != b'<' || !bytes[1].eq_ignore_ascii_case(&b'a') {
-        return false;
-    }
-    if !bytes[2].is_ascii_whitespace() {
-        return false;
-    }
-    let lower = raw.to_ascii_lowercase();
-    has_word_attr(&lower, "id") || has_word_attr(&lower, "name")
-}
-
 /// True when `raw` is `<a ... href=...>`.
 pub fn is_href_anchor(raw: &str) -> bool {
     let bytes = raw.as_bytes();
@@ -229,7 +217,7 @@ pub fn pair_html_events(
                 let raw_s = raw.as_ref();
                 if parse_close_tag(raw_s).as_deref() == Some("a")
                     && i > 0
-                    && matches!(&events[i - 1].0, Event::InlineHtml(prev) if is_anchor_open(prev))
+                    && matches!(&events[i - 1].0, Event::InlineHtml(prev) if lone_link_target(prev).is_some())
                 {
                     // Anchor `<a id="x"></a>` stays a raw anchor pair.
                     if stack.last().is_some_and(|(idx, _)| *idx + 1 == i) {

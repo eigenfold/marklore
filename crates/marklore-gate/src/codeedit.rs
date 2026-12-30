@@ -149,6 +149,9 @@ impl Editor {
             let Some(key) = self.doc.ensure_code_key(path) else {
                 return false;
             };
+            if marklore_core::Document::split_raw_html_path(path).is_some() {
+                self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+            }
             self.modes.folds.code_open.insert(key)
         } else {
             let Some(key) = self.doc.code_key(path) else {
@@ -177,6 +180,9 @@ impl Editor {
             let Some(key) = self.doc.ensure_code_key(path) else {
                 return false;
             };
+            if marklore_core::Document::split_raw_html_path(path).is_some() {
+                self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+            }
             self.modes.folds.code_unwrapped.insert(key)
         };
         if changed {

@@ -389,7 +389,7 @@ impl Editor {
         let isolated = self.caret.path.cell.is_some()
             || self.doc.is_frontmatter(&self.caret.path)
             || self.doc.is_math_display(&self.caret.path)
-            || self.doc.is_local_raw_block(&self.caret.path);
+            || self.is_local_raw_block_cached(&self.caret.path);
         match (select, isolated) {
             (true, true) => None,
             (true, false) => self.selectable_neighbour(forward),
@@ -407,7 +407,7 @@ impl Editor {
     /// comes first where one may stand (`leave_table`).
     pub(crate) fn table_vertical(&self, down: bool, select: bool) -> Option<Caret> {
         let here = self.caret.path.clone();
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if let Some((r, c)) = here.cell {
             if select {
                 return Some(Caret { at: if down { len_of(&here) } else { 0 }, path: here });
@@ -419,9 +419,9 @@ impl Editor {
             let target = if down { shown + 1 } else { shown.wrapping_sub(1) };
             if target < rows {
                 let p = in_cell(&here, crate::tablesort::written_row(&order, target), c);
-                let text = self.doc.flat(&here).map(|f| f.text).unwrap_or_default();
+                let text = self.flat_cached(&here).map(|f| f.text).unwrap_or_default();
                 let chars = char_offset_clamped(&text, self.caret.at);
-                let to = self.doc.flat(&p).map(|f| f.text).unwrap_or_default();
+                let to = self.flat_cached(&p).map(|f| f.text).unwrap_or_default();
                 return Some(Caret { at: byte_of_char(&to, chars), path: p });
             }
             // Out of the table: past its first or last cell.
@@ -474,7 +474,7 @@ impl Editor {
             return;
         }
         let p = in_cell(&here, crate::tablesort::written_row(&order, k / cols), k % cols);
-        let len = self.doc.flat(&p).map_or(0, |f| f.text.len());
+        let len = self.flat_cached(&p).map_or(0, |f| f.text.len());
         self.move_to(Caret { path: p.clone(), at: 0 }, false, cx);
         if len > 0 {
             self.move_to(Caret { path: p, at: len }, true, cx);
@@ -646,7 +646,7 @@ impl Editor {
     /// (`atEndOfCell`): its start or end across, its first or last line up
     /// or down.
     fn at_cell_edge(&self, axis: Axis, forward: bool) -> bool {
-        let len = self.doc.flat(&self.caret.path).map_or(0, |f| f.text.len());
+        let len = self.flat_cached(&self.caret.path).map_or(0, |f| f.text.len());
         match axis {
             Axis::Horiz => self.caret.at == if forward { len } else { 0 },
             Axis::Vert => match self.active_layout() {
@@ -677,7 +677,7 @@ impl Editor {
                 let places: Vec<TextPath> = (0..=head.block).flat_map(|b| self.shown_places_in(b)).collect();
                 let before = places.iter().position(|p| *p == head).and_then(|i| i.checked_sub(1)).map(|i| places[i].clone());
                 let to = match before {
-                    Some(p) => Caret { at: self.doc.flat(&p).map_or(0, |f| f.text.len()), path: p },
+                    Some(p) => Caret { at: self.flat_cached(&p).map_or(0, |f| f.text.len()), path: p },
                     None => Caret { path: head, at: 0 },
                 };
                 self.move_to(to, false, cx);
@@ -793,7 +793,7 @@ impl Editor {
         self.cells.sel = None;
         self.anchor = None;
         let head = sel.cell(sel.head);
-        let at = self.doc.flat(&head).map_or(0, |f| f.text.len());
+        let at = self.flat_cached(&head).map_or(0, |f| f.text.len());
         self.caret = Caret { path: head, at };
         self.active = None;
         self.edited(sel.table.block, cx);

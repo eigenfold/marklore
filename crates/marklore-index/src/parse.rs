@@ -7,6 +7,7 @@ use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
+use marklore_core::htmltarget::visit_html_targets;
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
 use marklore_core::slug::{HeadingInfo, HeadingTable};
@@ -22,14 +23,10 @@ pub static LINK: LazyLock<Regex> = LazyLock::new(|| js::re(&format!(
 pub const ATX_SRC: &str = r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$";
 pub const FENCE_SRC: &str = r"^ {0,3}(`{3,}|~{3,})";
 
-// The JavaScript patterns, with "\b" after a tag name written out: the name
-// is followed by a character that is not a word character.
-// <[a-z][a-z0-9]*\b[^>]*?\sid\s*=\s*["']([^"']+)["'][^>]*>  (i)
-static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
-    js::re_i(r#"<[a-z][a-z0-9]*(?:\sid|[^>\w][^>]*?\sid)\s*=\s*["']([^"']+)["'][^>]*>"#)
-});
 pub static ATX: LazyLock<Regex> = LazyLock::new(|| js::re(ATX_SRC));
 pub static FENCE: LazyLock<Regex> = LazyLock::new(|| js::re(FENCE_SRC));
+// The JavaScript pattern, with "\b" after the tag name written out: the name
+// is followed by a character that is not a word character.
 // <a\b[^>]*>\s*<\/a>  (i)
 static EMPTY_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<a(?:>|[^>\w][^>]*>)\s*<\/a>"));
 static CLOSE_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/a>"));
@@ -220,6 +217,11 @@ fn push_heading(h: &HeadingInfo, anchors: &mut Vec<Anchor>, pending: &mut Vec<us
         section: String::new(),
         heading: None,
     });
+    mark_heading(h, anchors, pending);
+}
+
+/// The anchors waiting in `pending` lead to heading `h`.
+fn mark_heading(h: &HeadingInfo, anchors: &mut [Anchor], pending: &mut Vec<usize>) {
     for a in pending.drain(..) {
         anchors[a].heading = Some(h.id.clone());
     }
@@ -288,28 +290,34 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             section = h.display.clone();
             h_ix += 1;
         }
+        let stripped = blank_code(line);
+        // The line without the tags that are targets, when it has any.
+        let mut rest = String::new();
+        let mut read_to = 0;
+        visit_html_targets(&stripped, |tag, target| {
+            rest.push_str(&stripped[read_to..tag.start]);
+            read_to = tag.end;
+            for id in target.names() {
+                anchors.push(Anchor {
+                    id: id.to_string(),
+                    heading_kind: false,
+                    level: 0,
+                    line: line_no,
+                    label: Vec::new(),
+                    section: section.clone(),
+                    heading: None,
+                });
+                pending.push(anchors.len() - 1);
+            }
+            false
+        });
         if own_lines[i] {
+            mark_heading(&headings[h_ix - 1], &mut anchors, &mut pending);
             i += 1;
             continue;
         }
-        let stripped = blank_code(line);
-        let mut own = 0;
-        for c in ANCHOR.captures_iter(if has_tag(&stripped) { stripped.as_str() } else { "" }) {
-            let c = c.unwrap();
-            own += 1;
-            anchors.push(Anchor {
-                id: c[1].to_string(),
-                heading_kind: false,
-                level: 0,
-                line: i as u32 + 1,
-                label: Vec::new(),
-                section: section.clone(),
-                heading: None,
-            });
-            pending.push(anchors.len() - 1);
-        }
-        let only_anchors = own > 0 && {
-            let rest = js::replace_all(&ANCHOR, &stripped, "");
+        let only_anchors = read_to > 0 && {
+            rest.push_str(&stripped[read_to..]);
             trim(&js::replace_all(&CLOSE_A, &rest, "")).is_empty()
         };
         if !only_anchors && !trim(line).is_empty() {
@@ -376,6 +384,25 @@ mod tests {
         let parsed = parse_note("# Here\r\r[link](Note.md)\r", "Index.md");
         assert_eq!(parsed.anchors.len(), 1);
         assert_eq!(parsed.links[0].line, 3);
+    }
+
+    #[test]
+    fn targets_in_a_heading_lead_to_it() {
+        let parsed = parse_note("a\n\n## <a id='in' name=\"old\"></a>B\n\n<a id=\"own\"></a>\ntext\n", "n.md");
+        let got: Vec<_> = parsed
+            .anchors
+            .iter()
+            .filter(|a| !a.heading_kind)
+            .map(|a| (a.id.as_str(), a.line, String::from_utf16_lossy(&a.label), a.heading.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("in", 3, String::new(), Some("b")),
+                ("old", 3, String::new(), Some("b")),
+                ("own", 5, "text".to_string(), None),
+            ]
+        );
     }
 
     #[test]

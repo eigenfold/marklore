@@ -738,7 +738,7 @@ pub fn set_column_shares(doc: &Document, block: usize, left: usize, shares: [f32
                 selected: None,
             })
         }
-        Block::Raw { id, kind: RawKind::Html, source } => {
+        Block::Raw { id, kind: RawKind::Html, source, .. } => {
             let block_source = columns::with_shares(source, left, shares)?;
             Some(LayoutEdit {
                 range: block..block + 1,
@@ -818,19 +818,18 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
     let block = if let Some((col, index)) = column(&at.line) {
         let mut columns = live_columns_in(doc, top)?;
         let leaf_orig = columns.get(col)?.blocks.get(index)?;
-        let orig = entry_ref
-            .origin
-            .and_then(|k| doc.slots().get(k))
-            .filter(|s| s.node == entry_ref.block)
-            .and_then(|s| s.text.as_deref())
-            .and_then(|src| {
-                let parsed = columns::parse(src)?;
-                let body = &parsed.get(col)?.body;
-                let spans = read::split(body);
-                let sp = spans.get(index)?;
-                Some(body[sp.from..sp.to].to_owned())
-            })
-            .unwrap_or_else(|| write::write_block(leaf_orig));
+        let src = entry_text(doc, entry_ref);
+        let orig = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            let parsed = columns::parse(&src)?;
+            let column = parsed.get(col)?;
+            let leaves = columns::blocks_with_spans(column);
+            let (parsed_leaf, range) = leaves.get(index)?;
+            if parsed_leaf != leaf_orig {
+                return None;
+            }
+            let range = range.as_ref()?;
+            Some(column.body[range.clone()].to_owned())
+        })?;
         let patched = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             super::patch_line_image_source(&orig, at.index, src_change, alt_change, title_change)
         })?;
@@ -1821,5 +1820,42 @@ mod tests {
         beside_before(&doc, place(1, None, 0)).unwrap().apply(&mut doc);
         assert_eq!(ids_of(&doc, &right_paths), before);
         assert_eq!(doc.duplicate_block_id(), None);
+    }
+
+    #[test]
+    fn edit_image_attrs_in_column_uses_leaf_source_range_and_refuses_unmapped_leaf() {
+        // Review example: a link definition before two pictures in a column.
+        let before_def = "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n[r]: /url\n\n![A](a.png)\n\n![B](b.png)\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight\n\n</div>\n</div>\n";
+        check(
+            before_def,
+            &before_def.replace("![B](b.png)", "![B2](b.png)"),
+            |doc| edit_image_attrs(doc, place(0, Some((0, 1)), 0), "b.png", "B2", ""),
+        );
+
+        // Link definition between two pictures in a column.
+        let between_def = "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n![A](a.png)\n\n[r]: /url\n\n![B](b.png)\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight\n\n</div>\n</div>\n";
+        check(
+            between_def,
+            &between_def.replace("![B](b.png)", "![B2](b.png)"),
+            |doc| edit_image_attrs(doc, place(0, Some((0, 1)), 0), "b.png", "B2", ""),
+        );
+        check(
+            between_def,
+            &between_def.replace("![A](a.png)", "![A2](a.png)"),
+            |doc| edit_image_attrs(doc, place(0, Some((0, 0)), 0), "a.png", "A2", ""),
+        );
+
+        // Leaf with no range of its own: a non-breaking space before `$$x$$` keeps `read::split`
+        // to one span while `parse_blocks` splits it into `Paragraph("\u{00a0}")`, `MathDisplay("x")`,
+        // and `Paragraph("![A](a.png)")`.
+        let shared_span = "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n\u{00a0}$$x$$\n![A](a.png)\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight\n\n</div>\n</div>\n";
+        let doc = Document::open(shared_span);
+        let unmapped = place(0, Some((0, 2)), 0);
+        assert_eq!(
+            document_image_raw_attrs(&doc, &unmapped),
+            Some(("a.png".into(), "A".into(), String::new()))
+        );
+        assert!(edit_image_attrs(&doc, unmapped, "a.png", "A2", "").is_none());
+        assert_eq!(doc.save(), shared_span);
     }
 }

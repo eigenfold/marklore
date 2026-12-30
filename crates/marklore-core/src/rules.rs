@@ -50,28 +50,48 @@ pub fn toggle_format_mark(mut m: Marks, kind: FormatMark) -> Marks {
 /// Inserts `s` at `caret`, applying `stored` marks when present (or inheriting
 /// marks at `caret.at`), matching ProseMirror's `storedMarks`.
 pub fn insert_text_with_marks(doc: &mut Document, caret: &Caret, s: &str, stored: Option<Marks>) -> Caret {
-    let clean: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
-    if clean.is_empty() {
+    if s.chars().all(|c| c == '\r' || c == '\n') {
         return caret.clone();
     }
-    let Some(mut f) = doc.flat(&caret.path) else {
-        return caret.clone();
+    replace_range_with_marks(doc, &caret.path, caret.at, caret.at, s, stored)
+}
+
+/// Replaces `from..to` with `s` in a single `set_flat` call (applying `stored`
+/// marks when present, or inheriting marks at `from`), so raw HTML/quote blocks
+/// remap `RawInner` once instead of through an empty intermediate source.
+pub fn replace_range_with_marks(
+    doc: &mut Document,
+    path: &TextPath,
+    from: usize,
+    to: usize,
+    s: &str,
+    stored: Option<Marks>,
+) -> Caret {
+    let clean: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let Some(mut f) = doc.flat(path) else {
+        return Caret { path: path.clone(), at: from };
     };
-    let at = caret.at.min(f.text.len());
-    let at_marks = f.marks_at(at);
-    let marks = if at_marks.src {
-        at_marks
-    } else {
-        stored.unwrap_or(Marks { code: at_marks.code && at > 0, ..at_marks })
-    };
-    let link = f.link_for_insert(at);
-    let html = f.html_marks_at(at).to_vec();
-    let piece = Flat::text_piece(&clean, marks, link, html);
-    f.splice(at, at, &piece);
-    doc.set_flat(&caret.path, &f);
+    let lo = from.min(f.text.len());
+    let hi = to.min(f.text.len()).max(lo);
+    if lo < hi {
+        f.delete(lo, hi);
+    }
+    if !clean.is_empty() {
+        let at_marks = f.marks_at(lo);
+        let marks = if at_marks.src {
+            at_marks
+        } else {
+            stored.unwrap_or(Marks { code: at_marks.code && lo > 0, ..at_marks })
+        };
+        let link = f.link_for_insert(lo);
+        let html = f.html_marks_at(lo).to_vec();
+        let piece = Flat::text_piece(&clean, marks, link, html);
+        f.splice(lo, lo, &piece);
+    }
+    doc.set_flat(path, &f);
     Caret {
-        path: caret.path.clone(),
-        at: at + clean.len(),
+        path: path.clone(),
+        at: lo + clean.len(),
     }
 }
 

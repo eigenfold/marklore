@@ -131,7 +131,7 @@ impl BlockHost for EditorHost<'_> {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
             Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
-                if ed.is_raw_block_open(path) && !ed.doc.is_html_image_line(path) =>
+                if ed.is_raw_block_open(path) && !ed.is_html_image_line_cached(path) =>
             {
                 Some(ed.render_open_raw_block(this, path, source))
             }
@@ -200,6 +200,7 @@ impl BlockHost for EditorHost<'_> {
                 has_dialog: ed.shell_modal_open || ed.modal_dialog.is_some(),
             }),
             table_hits: Some(&ed.table_hits),
+            doc_rev: Some(ed.doc_rev()),
             note: ed.note_table(path),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
@@ -231,7 +232,7 @@ impl BlockHost for EditorHost<'_> {
         };
         let columns = matches!(block, Block::Columns(_));
         let is_text_shell = matches!(block, Block::Paragraph(_) | Block::Heading { .. } | Block::List { .. } | Block::Quote(_) | Block::Details { .. })
-            || ed.doc.is_html_image_line(path);
+            || ed.is_html_image_line_cached(path);
         let core = if ((is_text_shell || columns) && !ed.node_covers(path))
             || ed.is_math_open(path)
             || ed.is_raw_block_open(path)
@@ -258,7 +259,7 @@ impl BlockHost for EditorHost<'_> {
                     let (hits, hit_path) = (ed.math_edit.atom_hits.clone(), path.clone());
                     wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
                 }
-                let overlay = if visual == AtomSelVisual::Covered && ed.doc.raw_html_has_text_slots(path) {
+                let overlay = if visual == AtomSelVisual::Covered && ed.raw_html_has_text_slots_cached(path) {
                     AtomSelVisual::None
                 } else {
                     visual

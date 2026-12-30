@@ -37,7 +37,8 @@ step() {
         # A panic's message is on the lines after it, a compiler error's place on the next line.
         # The panic names the test, so the runner's own "... FAILED" lines would only use up the space.
         # A test that returns an error has no panic: its name is on the line above its output.
-        awk '/^test .* FAILED$|--- FAILED$/ { next } /^---- .* stdout ----/ { name = $0; next } /^Error: / { print name; print; next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
+        # A test program that dies (its stack used up) has neither: the system's words name the test.
+        awk '/^test .* FAILED$|--- FAILED$/ { next } /^---- .* stdout ----/ { name = $0; next } /^Error: / { print name; print; next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):|overflowed its stack|process didn.t exit successfully/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }

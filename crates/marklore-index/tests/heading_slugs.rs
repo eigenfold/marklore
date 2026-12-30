@@ -16,6 +16,26 @@ fn index_anchors_match_the_shared_table() {
 }
 
 #[test]
+fn index_matches_html_anchors_rule_table() {
+    let table = include_str!("../../marklore-core/tests/fixtures/rules/html-anchors.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let line: u32 = cols[2].parse().unwrap();
+        let want: Vec<(&str, u32)> = cols[3]
+            .split(' ')
+            .filter(|t| *t != "-")
+            .map(|t| (t.split('>').next().unwrap(), line))
+            .collect();
+        let parsed = parse_note(&cols[1].replace("␊", "\n"), "n.md");
+        let got: Vec<(&str, u32)> =
+            parsed.anchors.iter().filter(|a| !a.heading_kind).map(|a| (a.id.as_str(), a.line)).collect();
+        assert_eq!(got, want, "{}", cols[0]);
+        assert!(want.iter().all(|(id, _)| parsed.has_anchor(id)), "{}", cols[0]);
+        assert!(!parsed.has_anchor(cols[4]), "{}", cols[0]);
+    }
+}
+
+#[test]
 fn index_matches_heading_anchors_rule_table() {
     let table = include_str!("../../marklore-core/tests/fixtures/rules/heading-anchors.tsv");
     let mut parts = Vec::new();

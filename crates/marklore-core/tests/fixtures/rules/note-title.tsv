@@ -1,0 +1,21 @@
+what	markdown	title_block	begins_with_h1	export_title
+only one	# T␊␊x	0	yes	T
+underlined	T␊=␊␊x	0	yes	T
+marks and code	# **T** `c`	0	yes	T c
+after front matter	---␊title: F␊---␊␊# T	1	yes	T
+after a jump target	<a id="k"></a>␊␊# T	1	yes	T
+after two jump targets	<a id="x"></a>␊<a name="y"></a>␊␊# T	1	yes	T
+after a link	<a href="x">go</a>␊␊# T	-	no	file
+after a link definition	[a]: b.md␊␊# T	1	yes	T
+after a footnote definition	[^1]: n␊␊# T[^1]	1	yes	T
+after a comment	<!-- c -->␊␊# T	-	no	file
+after text	x␊␊# T	-	no	file
+after a smaller heading	## S␊␊# T	-	no	file
+in a wrapper	<div align="center">␊␊# T␊␊</div>	-	no	file
+two of them	# T␊␊# U	-	yes	file
+another in a quote	# T␊␊> # U	0	yes	T
+only in a quote	> # T	-	no	file
+picture	# ![p](p.png)	0	yes	p
+picture tag	# <img src="p.png">	0	yes	file
+none	x	-	no	file
+front matter alone	---␊title: F␊---␊␊x	-	no	F

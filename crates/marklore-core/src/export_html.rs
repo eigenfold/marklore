@@ -11,6 +11,7 @@ use super::{
 };
 use crate::export_css::EXPORT_CSS;
 use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
+use crate::htmltarget::{ExportedTargets, HtmlTarget};
 use crate::i18n::{t, t_plural, tf};
 use crate::images::{ImageSpec, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, RawKind};
@@ -187,6 +188,7 @@ fn sanitize_tag_attrs_with<'r>(
 ) -> (String, bool) {
     let mut out = String::new();
     let mut details_seen_open = false;
+    let mut target = HtmlTarget::of_tag(tag, attr_str);
     let mut i = 0;
     let bytes = attr_str.as_bytes();
     while i < bytes.len() {
@@ -229,12 +231,19 @@ fn sanitize_tag_attrs_with<'r>(
                 val = Some(decode_entities(&attr_str[vs..i]));
             }
         }
+        if name == "id" || name == "name" {
+            if let Some(id) = target.take().map(HtmlTarget::into_id) {
+                let id = id_prefix.map_or_else(|| id.clone(), |prefix| format!("{prefix}-{id}"));
+                out.push_str(&format!(r#" id="{}""#, escape_html(&id)));
+            }
+            continue;
+        }
         if name.is_empty()
             || name.starts_with("on")
             || name.starts_with("data-")
             || matches!(
                 name.as_str(),
-                "srcset" | "autofocus" | "contenteditable" | "formaction" | "form" | "name"
+                "srcset" | "autofocus" | "contenteditable" | "formaction" | "form"
             )
         {
             continue;
@@ -247,7 +256,6 @@ fn sanitize_tag_attrs_with<'r>(
                 | "align"
                 | "color"
                 | "open"
-                | "id"
                 | "colspan"
                 | "rowspan"
                 | "scope"
@@ -287,14 +295,6 @@ fn sanitize_tag_attrs_with<'r>(
                 }
                 if !is_safe_href(v) {
                     continue;
-                }
-            }
-        }
-        if name == "id" {
-            if let (Some(prefix), Some(v)) = (id_prefix, val.as_mut()) {
-                let t = v.trim();
-                if !t.is_empty() {
-                    *v = format!("{prefix}-{t}");
                 }
             }
         }
@@ -773,83 +773,6 @@ fn decorate_inline_style(tag: &str, style: &str) -> String {
         parts_out.push("color: var(--folio-highlight-ink, #000000)".to_string());
     }
     parts_out.join("; ")
-}
-
-fn has_attr_ci(attrs: &str, target: &str) -> bool {
-    let bytes = attrs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &attrs[n_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut has_val = false;
-        if i < bytes.len() && bytes[i] == b'=' {
-            has_val = true;
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        }
-        if has_val && name.eq_ignore_ascii_case(target) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn is_anchor_only_inline(html: &str) -> bool {
-    let mut rest = html.trim();
-    if rest.is_empty() {
-        return false;
-    }
-    let mut count = 0usize;
-    while !rest.is_empty() {
-        let Some(after_open) = rest.strip_prefix("<a") else {
-            return false;
-        };
-        if !after_open.chars().next().is_some_and(char::is_whitespace) {
-            return false;
-        }
-        let Some(token) = HtmlTokens::new(rest).next().filter(|token| token.start == 0) else {
-            return false;
-        };
-        let attrs = &rest[2..token.end - 1];
-        if !has_attr_ci(attrs, "id") && !has_attr_ci(attrs, "name") {
-            return false;
-        }
-        let after_gt = &rest[token.end..];
-        let Some(tail) = after_gt.strip_prefix("</a>") else {
-            return false;
-        };
-        count += 1;
-        rest = tail.trim_start();
-    }
-    count > 0
 }
 
 pub(super) fn ends_with_joinable_details_opener(raw: &str) -> bool {
@@ -2872,12 +2795,15 @@ pub(crate) fn is_footnote_anchor_in_counts(ref_counts: &[usize], anchor: &str) -
 }
 
 pub(crate) fn resolve_exported_fragment(
-    authored_ids: &HashSet<String>,
+    html_targets: &ExportedTargets,
     is_footnote: impl Fn(&str) -> bool,
     table: &crate::slug::HeadingTable,
     anchor: &str,
 ) -> FragmentResolution {
-    if authored_ids.contains(anchor) || is_footnote(anchor) {
+    if let Some(id) = html_targets.id(anchor) {
+        return FragmentResolution::Exact(id.to_string());
+    }
+    if is_footnote(anchor) {
         return FragmentResolution::Exact(anchor.to_string());
     }
     if let Some(h) = table.resolve(anchor) {
@@ -2930,6 +2856,9 @@ pub(super) fn render_columns(
 #[cfg(test)]
 mod tests {
     use super::super::{ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document};
+
+    /// How deep the notes nest that must export on a test thread's stack.
+    const DEEP: usize = 300;
 
     fn article_of(md: &str) -> String {
         let opts = ExportOptions { name: "sample.md".to_string(), ..Default::default() };
@@ -3830,21 +3759,29 @@ mod tests {
     }
 
     #[test]
-    fn deep_nesting_exports_without_stack_overflow() {
-        let n = 300;
+    fn deep_quotes_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_q: String = (1..=n).map(|d| format!("{}a\n", "> ".repeat(d))).collect();
         assert_eq!(
             article_of(&deep_q),
             format!("<article>{}{}", "<blockquote>\n<p>a</p>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn a_tag_in_deep_quotes_exports_without_stack_overflow() {
+        let n = DEEP;
         let prefix = "> ".repeat(n);
         let deep_q_tag = format!("{prefix}Hello <span\n{prefix}title=\"a\">world</span>\n");
         assert_eq!(
             article_of(&deep_q_tag),
             format!("<article>{}<p>Hello <span title=\"a\">world</span></p>\n{}", "<blockquote>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn deep_lists_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_l: String = (0..n).map(|d| format!("{}- a\n", "  ".repeat(d))).collect();
         let expected_l = format!(
             "<article>{}<ul>\n<li>a</li>\n</ul>\n{}",
@@ -3852,7 +3789,11 @@ mod tests {
             "</li>\n</ul>\n".repeat(n - 1),
         );
         assert_eq!(article_of(&deep_l), expected_l);
+    }
 
+    #[test]
+    fn deep_html_exports_without_stack_overflow() {
+        let n = DEEP;
         let deep_div = format!("{}leaf\n", "<div>".repeat(n));
         assert_eq!(article_of(&deep_div), format!("<article>{}leaf\n{}", "<div>".repeat(n), "</div>\n".repeat(n)));
 
