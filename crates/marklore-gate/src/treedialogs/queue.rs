@@ -1237,7 +1237,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             }
             this_shell.follow_disk(cx);
             let total = written + patched;
-            (moved || total > 0).then(|| updated(total))
+            (parts.moved || total > 0).then(|| updated(total))
         }
     }
     .or_else(|| {

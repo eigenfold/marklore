@@ -1813,7 +1813,7 @@ mod suite {
         vcx.update(|w, cx| {
             note_ed.update(cx, |e, cx| {
                 e.set_mode(Mode::Edit, w, cx);
-                e.move_to(marklore_core::edit::Caret { path: marklore_core::model::TextPath::top(1), at: 4 }, false, cx);
+                e.move_to(marklore_core::edit::Caret { path: marklore_core::edit::TextPath::top(1), at: 4 }, false, cx);
                 e.paste_text(" edited", cx);
             });
             let _ = ed;

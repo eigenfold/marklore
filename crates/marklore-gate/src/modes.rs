@@ -855,7 +855,7 @@ impl Editor {
         self.commit_image_box(cx);
         match window {
             Some(w) => self.commit_prop_edit_only(false, w, cx),
-            None => self.commit_prop_edit_quiet(cx),
+            None => _ = self.commit_prop_edit_quiet(cx),
         }
         self.commit_open_footnote();
         self.flush_source_before_save(cx);
