@@ -414,7 +414,9 @@ impl Editor {
             return rules::format_on_places(&self.doc, &self.cell_places(sel), kind);
         }
         match text {
-            Some((a, b)) => rules::format_on_selection(&self.doc, a, b, kind),
+            Some((a, b)) => rules::format_on_selection_with(&self.doc, a, b, kind, |rp, kind, source| {
+                self.raw_texts_any(rp, kind, source)
+            }),
             None => self.editable && self.node_selection().is_none() && kind.get(self.typing_marks(kind)),
         }
     }
