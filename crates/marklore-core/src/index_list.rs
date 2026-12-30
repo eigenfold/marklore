@@ -77,6 +77,7 @@ pub struct IndexScan {
     pub entries: Vec<IndexListEntry>,
     pub runs: Vec<IndexRun>,
     layout: Vec<Layout>,
+    blocks: Vec<Range<usize>>,
     comments: Vec<Range<usize>>,
     pub(crate) headings: Vec<(usize, u8, String)>,
 }
@@ -197,6 +198,7 @@ pub(crate) struct PageParse {
     list_items: Vec<(Range<usize>, Option<usize>)>,
     paragraphs: Vec<usize>,
     html_ends: Vec<usize>,
+    blocks: Vec<Range<usize>>,
     pub(crate) skipped: Vec<Range<usize>>,
     pub(crate) comments: Vec<Range<usize>>,
     pub(crate) items: Vec<ParsedEntryItem>,
@@ -242,7 +244,9 @@ enum OpenNode {
         level: u8,
         text: String,
     },
-    NonListContainer,
+    NonListContainer {
+        start: usize,
+    },
     Other,
 }
 
@@ -612,7 +616,8 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
 
     let opts = crate::read::options_without_frontmatter();
     let parser = Parser::new_ext(body, opts);
-    let has_refdefs = want_destinations && parser.reference_definitions().iter().next().is_some();
+    let has_refdefs = (want_items || want_destinations)
+        && parser.reference_definitions().iter().next().is_some();
 
     let mut stack: Vec<OpenNode> = Vec::new();
     let mut non_list_depth = 0usize;
@@ -622,15 +627,20 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
         let range = (body_start + raw_range.start)..(body_start + raw_range.end);
         // Tight lists omit Paragraph events. Direct inline content of the
         // item is its paragraph, including an ordinary (non-link) item.
-        if want_items && non_list_depth == 0 && (
-            matches!(&event, Event::Start(Tag::Paragraph))
-            || (matches!(stack.last(), Some(OpenNode::Item { .. }))
+        if want_items && non_list_depth == 0 {
+            let direct_inline = matches!(stack.last(), Some(OpenNode::Item { .. }))
                 && matches!(&event, Event::Start(Tag::Link { .. } | Tag::Image { .. } |
                     Tag::Emphasis | Tag::Strong | Tag::Strikethrough) |
                     Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) |
-                    Event::DisplayMath(_) | Event::FootnoteReference(_)))
-        ) {
-            parsed.paragraphs.push(range.end);
+                    Event::DisplayMath(_) | Event::FootnoteReference(_));
+            if matches!(&event, Event::Start(Tag::Paragraph)) || direct_inline {
+                parsed.paragraphs.push(range.end);
+            }
+            if matches!(&event, Event::Start(Tag::Paragraph | Tag::Heading { .. }) | Event::Rule | Event::DisplayMath(_))
+                || direct_inline
+            {
+                parsed.blocks.push(range.clone());
+            }
         }
         match event {
             Event::Start(tag) => {
@@ -769,7 +779,7 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                         mark_fresh_item_done(&mut stack);
                         if is_non_list_container(&other) {
                             non_list_depth += 1;
-                            OpenNode::NonListContainer
+                            OpenNode::NonListContainer { start: range.start }
                         } else {
                             OpenNode::Other
                         }
@@ -855,6 +865,9 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                     OpenNode::CodeBlock { start, fenced } => {
                         non_list_depth = non_list_depth.saturating_sub(1);
                         let end = range.end.max(start);
+                        if want_items && non_list_depth == 0 {
+                            parsed.blocks.push(start..end);
+                        }
                         if fenced && !fenced_code_block_is_closed(&text[start..end]) {
                             mark_open_items_unsafe(&mut stack);
                         }
@@ -864,6 +877,9 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                     OpenNode::HtmlBlock { start, top_level, slices } => {
                         non_list_depth = non_list_depth.saturating_sub(1);
                         let end = range.end.max(start);
+                        if want_items && non_list_depth == 0 {
+                            parsed.blocks.push(start..end);
+                        }
                         if want_items && !is_comment_only_open(&text[start..end]) {
                             parsed.html_ends.push(end);
                         }
@@ -884,9 +900,13 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                     OpenNode::Heading { start, level, text } => {
                         parsed.headings.push((start, level, collapse_whitespace(&text)));
                     }
-                    OpenNode::NonListContainer => {
+                    OpenNode::NonListContainer { start } => {
                         non_list_depth = non_list_depth.saturating_sub(1);
-                        bump_inline_link(&mut stack, range.end);
+                        let end = range.end.max(start);
+                        if want_items && non_list_depth == 0 {
+                            parsed.blocks.push(start..end);
+                        }
+                        bump_inline_link(&mut stack, end);
                     }
                     OpenNode::Item { item_start, entry_idx, unsafe_structure, .. } => {
                         let end = range.end.max(item_start);
@@ -974,7 +994,14 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
     }
 
     if has_refdefs {
-        scan_refdef_destinations(text, body_start, body, opts, &mut seen_dests, &mut parsed.destinations);
+        if want_items {
+            for span in crate::refdefs::definition_spans_with_opts(body, opts) {
+                parsed.blocks.push((body_start + span.start)..(body_start + span.end));
+            }
+        }
+        if want_destinations {
+            scan_refdef_destinations(text, body_start, body, opts, &mut seen_dests, &mut parsed.destinations);
+        }
     }
     parsed.destinations.sort_by_key(|d| d.from);
     parsed
@@ -1176,6 +1203,27 @@ pub(crate) fn from_parse(text: &str, parsed: PageParse) -> IndexScan {
     mark_skipped_lines(text, &lines, &parsed.skipped, &mut skip);
 
     let layout = line_layout(text, &lines, &parsed);
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    let row_of = |at: usize| lines.partition_point(|l| l.start <= at).saturating_sub(1);
+    if !lines.is_empty() {
+        for r in &parsed.blocks {
+            let end = trim_trailing_eol(text, r.start, r.end);
+            if end <= r.start {
+                continue;
+            }
+            let mut a = row_of(r.start);
+            let mut b = row_of(end - 1);
+            while a < b && lines[a].text.trim().is_empty() {
+                a += 1;
+            }
+            while b > a && lines[b].text.trim().is_empty() {
+                b -= 1;
+            }
+            if !lines[a].text.trim().is_empty() {
+                blocks.push(a..(b + 1));
+            }
+        }
+    }
     let mut by_line: Vec<Option<(usize, ParsedEntryItem, usize)>> = vec![None; lines.len()];
     for (ast_idx, item) in parsed.items.into_iter().enumerate() {
         let k = lines.partition_point(|l| l.start + l.text.len() <= item.link_from);
@@ -1188,6 +1236,11 @@ pub(crate) fn from_parse(text: &str, parsed: PageParse) -> IndexScan {
             if by_line[k].is_none() {
                 by_line[k] = Some((ast_idx, item, end_line));
             }
+        }
+    }
+    for (k, (slot, lay)) in by_line.iter().zip(&layout).enumerate() {
+        if slot.is_none() && lay.item.is_some() {
+            blocks.push(k..(k + 1));
         }
     }
 
@@ -1289,24 +1342,26 @@ pub(crate) fn from_parse(text: &str, parsed: PageParse) -> IndexScan {
         entries,
         runs,
         layout,
+        blocks,
         comments: parsed.comments,
         headings: parsed.headings,
     }
 }
 
-/// The three-way result of resolving a name against the entries in a folder.
+/// The four-way result of resolving a name against the entries in a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderMatch<T = usize> {
     One(T),
     None,
     Ambiguous,
+    Unreadable,
 }
 
 impl<T> FolderMatch<T> {
     pub fn one(self) -> Option<T> {
         match self {
             Self::One(v) => Some(v),
-            Self::None | Self::Ambiguous => None,
+            Self::None | Self::Ambiguous | Self::Unreadable => None,
         }
     }
 
@@ -1315,33 +1370,73 @@ impl<T> FolderMatch<T> {
             Self::One(v) => FolderMatch::One(f(v)),
             Self::None => FolderMatch::None,
             Self::Ambiguous => FolderMatch::Ambiguous,
+            Self::Unreadable => FolderMatch::Unreadable,
         }
     }
 }
 
 /// The names in one folder, to find which of them the name in an entry
 /// means: the only place that compares the two.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FolderNames {
+    names: Vec<String>,
     exact: HashMap<String, usize>,
     /// By lowercase; None where several differ in letter case alone.
     other_case: HashMap<String, Option<usize>>,
+    unreadable: bool,
 }
 
 impl FolderNames {
     pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut list = Vec::new();
         let (mut exact, mut other_case) = (HashMap::new(), HashMap::new());
         for (i, name) in names.into_iter().enumerate() {
+            list.push(name.to_string());
+            if exact.contains_key(name) {
+                continue;
+            }
             exact.insert(name.to_string(), i);
             other_case.entry(name.to_lowercase()).and_modify(|one| *one = None).or_insert(Some(i));
         }
-        Self { exact, other_case }
+        Self { names: list, exact, other_case, unreadable: false }
+    }
+
+    /// A folder whose entries could not be listed: every lookup returns
+    /// [`FolderMatch::Unreadable`].
+    pub fn unreadable() -> Self {
+        Self {
+            names: Vec::new(),
+            exact: HashMap::new(),
+            other_case: HashMap::new(),
+            unreadable: true,
+        }
+    }
+
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    pub fn name(&self, idx: usize) -> Option<&str> {
+        self.names.get(idx).map(String::as_str)
+    }
+
+    /// Whether `candidate` uniquely refers to `target` among `target` and
+    /// `others`.
+    pub fn matches_unique<'a>(
+        target: &str,
+        others: impl IntoIterator<Item = &'a str>,
+        candidate: &str,
+    ) -> bool {
+        Self::new(std::iter::once(target).chain(others)).resolve(candidate) == FolderMatch::One(0)
     }
 
     /// Which of the names `name` means: exact match, the unique one differing
-    /// only in letter case, `Ambiguous` when several differ only in case, or
-    /// `None`.
+    /// only in letter case, `Ambiguous` when several differ only in case,
+    /// `Unreadable` when the folder could not be listed, or `None`.
     pub fn resolve(&self, name: &str) -> FolderMatch<usize> {
+        if self.unreadable {
+            return FolderMatch::Unreadable;
+        }
         if let Some(&i) = self.exact.get(name) {
             return FolderMatch::One(i);
         }
@@ -1358,14 +1453,20 @@ impl FolderNames {
         self.resolve(name).one()
     }
 
+    /// The IDs in this folder that `entries` refer to uniquely.
+    pub fn listed_ids(&self, entries: &[IndexListEntry]) -> HashSet<usize> {
+        entries.iter().filter_map(|e| self.find(e.name.as_deref()?)).collect()
+    }
+
     /// The entry that stands for the file or folder `name` in the index of this
     /// folder: the first spelled so, else the first in other letter case, never
-    /// the entry of another of its files.
+    /// the entry of another of its files, and never matching when `name` is
+    /// missing, ambiguous, or unreadable.
     pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
-        let meant = self.find(name);
+        let meant = self.find(name)?;
         let first = |fits: &dyn Fn(&str) -> bool| {
             entries.iter().position(|e| {
-                e.name.as_deref().is_some_and(|n| fits(n) && self.find(n) == meant)
+                e.name.as_deref().is_some_and(|n| fits(n) && self.find(n) == Some(meant))
             })
         };
         let lower = name.to_lowercase();
@@ -2738,6 +2839,25 @@ mod tests {
         assert_eq!(both.resolve("a.md"), FolderMatch::One(1));
         assert_eq!(both.resolve("A.MD"), FolderMatch::Ambiguous);
         assert_eq!(both.find("A.MD"), None);
+        assert!(!FolderNames::matches_unique("A.md", ["a.md"], "A.MD"));
+        assert!(FolderNames::matches_unique("A.md", ["a.md"], "A.md"));
+        assert!(!FolderNames::matches_unique("A.md", ["a.md"], "a.md"));
+        assert!(FolderNames::matches_unique("A.md", [], "a.MD"));
+
+        let dup_exact = FolderNames::new(["A.md", "A.md"]);
+        assert_eq!(dup_exact.resolve("A.md"), FolderMatch::One(0));
+        assert_eq!(dup_exact.resolve("a.md"), FolderMatch::One(0));
+        assert_eq!(dup_exact.name(0), Some("A.md"));
+
+        let unread = FolderNames::unreadable();
+        assert!(unread.is_unreadable());
+        assert_eq!(unread.resolve("A.md"), FolderMatch::Unreadable);
+        assert_eq!(unread.find("A.md"), None);
+        let sample = scan_index("- [A](A.md)\n- [B](b.md)\n");
+        assert_eq!(unread.entry_of(&sample.entries, "A.md"), None);
+        assert_eq!(FolderNames::new([]).entry_of(&sample.entries, "A.md"), None);
+        assert_eq!(both.entry_of(&scan_index("- [X](a.MD)\n").entries, "missing.md"), None);
+        assert_eq!(single.listed_ids(&sample.entries), HashSet::from([0, 1]));
 
         let cr = "- [A](a.md)\r- [B](b.md)\r";
         assert_eq!(crate::properties::line_byte_range(cr, 0).map(|r| &cr[r]), Some("- [A](a.md)"));

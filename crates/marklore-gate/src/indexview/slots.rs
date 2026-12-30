@@ -439,10 +439,12 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let child = matched.child;
             let missing = matched.state == EntryMatchState::Missing;
             let ambiguous = matched.state == EntryMatchState::Ambiguous;
+            let unreadable = matched.state == EntryMatchState::Unreadable;
+            let blocked = missing || ambiguous || unreadable;
             let direct_folder = matched.is_folder;
             // A folder linked deeper than a direct child (`a/b/_目录.md`): its
             // display name, once the status check has loaded it (#T308).
-            let deep_folder = (is_local && child.is_none() && !missing && !ambiguous)
+            let deep_folder = (is_local && child.is_none() && !blocked)
                 .then(|| ctx.info.and_then(|inf| inf.linked(&s_key)))
                 .flatten();
             let is_folder = deep_folder.is_some() || direct_folder;
@@ -460,6 +462,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
 
             let can_follow_sub = is_folder
                 && child.is_some()
+                && !ambiguous
+                && !unreadable
                 && !(explicit_idx.is_some() && missing)
                 && !ancestors_paths.contains(&path_lower(&child.unwrap().path));
             let raw_sub = if can_follow_sub {
@@ -610,6 +614,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 is_folder,
                 missing,
                 ambiguous,
+                unreadable,
                 can_create_missing,
                 can_unify,
                 expandable,
@@ -618,10 +623,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 fold_key: f_key,
                 total_count,
                 own_folder,
-                child_path: child
-                    .map(|c| c.path.clone())
-                    .or_else(|| resolved_target.filter(|_| !missing && !ambiguous && !is_folder).map(Path::to_path_buf)),
-                child_name: child.map(|c| c.name.clone()),
+                child_path: (!ambiguous && !unreadable)
+                    .then(|| {
+                        child
+                            .map(|c| c.path.clone())
+                            .or_else(|| resolved_target.filter(|_| !missing && !is_folder).map(Path::to_path_buf))
+                    })
+                    .flatten(),
+                child_name: (!ambiguous && !unreadable).then(|| child.map(|c| c.name.clone())).flatten(),
                 owner_folder: owner_folder.to_path_buf(),
                 first_top_in_run,
                 ancestor_rails: Vec::new(),
@@ -793,6 +802,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 is_folder,
                 missing: false,
                 ambiguous: false,
+                unreadable: false,
                 can_create_missing: false,
                 can_unify: false,
                 expandable,
@@ -1916,7 +1926,7 @@ pub(super) fn handle_index_activate(
         } else {
             match slot {
                 IndexSlot::Entry(row) => {
-                    if row.missing || row.ambiguous || alt_enter {
+                    if row.missing || row.ambiguous || row.unreadable || alt_enter {
                         return;
                     }
                     Activate::OpenEntry {

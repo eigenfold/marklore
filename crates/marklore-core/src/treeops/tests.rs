@@ -181,17 +181,18 @@ mod suite {
     #[test]
     fn folder_index_ops_match_electron() {
         let idx = "# Folder\n\n- [Alpha](Alpha.md)\n  - [Child](Child.md)\n- [Beta](Beta.md)\n";
-        let sub = subtree_of(idx, "Alpha.md");
+        let names = crate::index_list::FolderNames::new(["Alpha.md", "Child.md", "Beta.md", "Sub2.md"]);
+        let sub = subtree_in(&index_list::scan_index(idx), &names, "Alpha.md");
         assert_eq!(sub.len(), 2);
         assert_eq!(sub[0].name, "Alpha.md");
         assert_eq!(sub[0].parent, None);
         assert_eq!(sub[1].name, "Child.md");
         assert_eq!(sub[1].parent.as_deref(), Some("Alpha.md"));
 
-        let ins = insert_entry(idx, "Sub2.md", false, None, Some("Alpha.md")).unwrap();
+        let ins = insert_entry_in(idx, &names, "Sub2.md", false, None, Some("Alpha.md")).unwrap();
         assert!(ins.contains("  - [Sub2](Sub2.md)"));
 
-        let rem = remove_entry(idx, "Alpha.md").unwrap();
+        let rem = remove_entry_in(idx, &names, "Alpha.md").unwrap();
         assert!(!rem.contains("Alpha.md"));
         assert!(rem.contains("- [Child](Child.md)"));
 
@@ -204,10 +205,13 @@ mod suite {
     fn tree_index_moves_match_electron() {
         use DropPlace::{After, Before, Into};
         let index = "# Section\n\n<!-- Order -->\n\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n    - [Deeper](深入.md)\n- [Topics](Topics/_目录.md)\n- [Last](Last.md)\n";
+        let names = crate::index_list::FolderNames::new([
+            "Intro.md", "Detail one.md", "深入.md", "Topics", "Last.md", "New page (2).md", "a.md", "b.md",
+        ]);
         let drop = |text, name, target: &str, place| {
             edit_index_text(
                 text,
-                &crate::index_list::FolderNames::default(),
+                &names,
                 name,
                 &IndexEdit::Drop { target: target.into(), place },
                 |n| n == "Topics",
@@ -234,7 +238,8 @@ mod suite {
     #[test]
     fn tree_keyboard_edits_match_electron() {
         let index = "- [a](a.md)\n  - [a1](a1.md)\n- [b](b.md)\n  - [b1](b1.md)\n- [c](c.md)\n";
-        let edit = |name, op| edit_index_text(index, &crate::index_list::FolderNames::default(), name, &op, |_| false);
+        let names = crate::index_list::FolderNames::new(["a.md", "a1.md", "b.md", "b1.md", "c.md", "Sub", "n.md", "Box", "m.md"]);
+        let edit = |name, op| edit_index_text(index, &names, name, &op, |_| false);
         assert_eq!(edit("b.md", IndexEdit::Indent).unwrap(),
             "- [a](a.md)\n  - [a1](a1.md)\n  - [b](b.md)\n    - [b1](b1.md)\n- [c](c.md)\n");
         assert_eq!(edit("a1.md", IndexEdit::Outdent).unwrap(),
@@ -247,7 +252,7 @@ mod suite {
         assert_eq!(edit("c.md", IndexEdit::Shift { up: false }), None);
         let folders = "- [Sub](Sub/)\n- [n](n.md)\n- [Box](Box)\n- [m](m.md)\n";
         for name in ["n.md", "Box", "m.md"] {
-            assert_eq!(edit_index_text(folders, &crate::index_list::FolderNames::default(), name, &IndexEdit::Indent, |n| n == "Box"), None);
+            assert_eq!(edit_index_text(folders, &names, name, &IndexEdit::Indent, |n| n == "Box"), None);
         }
     }
 
@@ -6165,9 +6170,10 @@ mod suite {
         assert_eq!(title_for("notes.md", true), "notes.md");
         assert_eq!(title_for("notes.md", false), "notes");
 
-        let inserted_folder = insert_entry("# Index\n", "notes.md", true, None, None).unwrap();
+        let names = crate::index_list::FolderNames::new(["notes.md"]);
+        let inserted_folder = insert_entry_in("# Index\n", &names, "notes.md", true, None, None).unwrap();
         assert!(inserted_folder.contains("- [notes.md](notes.md/)"), "{inserted_folder}");
-        let inserted_file = insert_entry("# Index\n", "notes.md", false, None, None).unwrap();
+        let inserted_file = insert_entry_in("# Index\n", &names, "notes.md", false, None, None).unwrap();
         assert!(inserted_file.contains("- [notes](notes.md)"), "{inserted_file}");
 
         let generated = new_index_text(
@@ -6562,8 +6568,27 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn snapshot_dir(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                if path.is_dir() {
+                    out.insert(rel, Vec::new());
+                    stack.push(path);
+                } else {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn move_io_error_on_second_index_rolls_back_and_names_the_error() {
+    fn move_io_error_on_second_index_rolls_back_and_names_both_pages() {
         let dir = crate::paths::canonical_temp_dir()
             .join(format!("marklore-move-second-index-io-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -6572,18 +6597,21 @@ mod suite {
         let from_text = "- [A](A.md)\n- [B](B.md)\n";
         let to_text = "- [D](D.md)\n";
         write_tree(&root, &[
-            ("A.md", "# A\n"),
-            ("B.md", "# B\n"),
-            ("SUMMARY.md", from_text),
-            ("Sub/SUMMARY.md", to_text),
+            ("From/A.md", "# A\n"),
+            ("From/B.md", "# B\n"),
+            ("From/SUMMARY.md", from_text),
+            ("To/D.md", "# D\n"),
+            ("To/SUMMARY.md", to_text),
         ]);
         let lmp = dir.join("last-move.txt");
         fs::write(&lmp, "previous-undo").unwrap();
+        let before_disk = snapshot_dir(&root);
         let drafts = HashMap::new();
         let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
-        let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
-        let mut second_path: Option<PathBuf> = None;
-        let err = execute_library_move_inner(
+        let plan = plan_library_move(&root, &root.join("From/A.md"), &root.join("To"), &drafts, scope).unwrap();
+        let mut calls = 0usize;
+        let err = execute_library_move_with_io(
+            Listings::default(),
             scope,
             &plan,
             false,
@@ -6591,50 +6619,144 @@ mod suite {
             &drafts,
             &backups,
             Some(&lmp),
-            |idx, path| {
-                if idx == 1 {
-                    second_path = Some(path.to_path_buf());
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o000));
-                    }
-                    #[cfg(windows)]
-                    {
-                        let mut perms = fs::metadata(path).unwrap().permissions();
-                        perms.set_readonly(true);
-                        let _ = fs::set_permissions(path, perms);
-                    }
+            |_, _| {},
+            |p, before, exp, held, after| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(ReplaceCheckedError::Io("disk full".to_string()));
                 }
+                replace_file_atomic_checked_detailed(p, before, exp, held, after)
             },
-        );
-        if let Some(p) = &second_path {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
-            }
-            #[cfg(windows)]
-            {
-                let mut perms = fs::metadata(p).unwrap().permissions();
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(p, perms);
-            }
-        }
-        let Ok(err) = err.map_or_else(Ok, |_| Err(())) else {
-            // Running with privileges that bypass the permission restriction (e.g. root).
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        };
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(matches!(err, BatchError::Failed(_)), "expected Failed, got: {msg}");
-        assert!(msg.contains("SUMMARY.md"), "expected index name in error, got: {msg}");
+        assert!(msg.contains("From/SUMMARY.md"), "expected relative index name in error, got: {msg}");
+        assert!(msg.contains("disk full"), "expected I/O reason in error, got: {msg}");
         assert!(!msg.contains("刚被修改") && !msg.contains("文件在写入前变化"), "unexpected drift message: {msg}");
-        assert!(root.join("A.md").exists());
-        assert!(!root.join("Sub/A.md").exists());
-        assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), from_text);
-        assert_eq!(fs::read_to_string(root.join("Sub/SUMMARY.md")).unwrap(), to_text);
+        assert_eq!(snapshot_dir(&root), before_disk);
         assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+
+        // Relative labels distinguish two SUMMARY.md pages inside the same batch.
+        let p_a = root.join("From/SUMMARY.md");
+        let p_b = root.join("To/SUMMARY.md");
+        let labels = BatchLabels::new(Some(&root), [p_a.as_path(), p_b.as_path()]);
+        assert_eq!(labels.label(&p_a), "From/SUMMARY.md");
+        assert_eq!(labels.label(&p_b), "To/SUMMARY.md");
+
+        // Unreadable folder stops before first write and names the folder.
+        let mut unreadable = Listings::default();
+        unreadable.inject_error(
+            &plan.from_dir,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        let read_err = execute_library_move_with_io(
+            unreadable,
+            scope,
+            &plan,
+            false,
+            false,
+            &drafts,
+            &backups,
+            Some(&lmp),
+            |_, _| panic!("must not write when folder listing fails"),
+            replace_file_atomic_checked_detailed,
+        )
+        .unwrap_err();
+        let read_msg = read_err.to_string();
+        assert!(read_msg.contains("无法读取文件夹") && read_msg.contains("From"), "got: {read_msg}");
+        assert_eq!(snapshot_dir(&root), before_disk);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_parent_alone_keeps_inner_blank_lines_of_own_blocks() {
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-move-inner-blanks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        let drafts = HashMap::new();
+        for (tag, eol, last) in [
+            ("lf-eol", "\n", "\n"),
+            ("crlf-eol", "\r\n", "\r\n"),
+            ("lf-noeol", "\n", ""),
+        ] {
+            for (kind, body) in [
+                ("fence", format!("  ```{eol}  x{eol}{eol}  y{eol}  ```")),
+                ("paras", format!("  p1{eol}{eol}  p2")),
+                ("comment", format!("  <!--{eol}  c1{eol}{eol}  c2{eol}  -->")),
+            ] {
+                let root = dir.join(format!("{kind}-{tag}"));
+                let before = format!("- [A](A.md){eol}  - [B](B.md){eol}{eol}{body}{eol}{eol}  - [C](C.md){last}");
+                let target = format!("- [E](E.md){eol}- [D](D.md){last}");
+                write_tree(&root, &[
+                    ("A.md", "# A"),
+                    ("B.md", "# B"),
+                    ("C.md", "# C"),
+                    ("SUMMARY.md", &before),
+                    ("Sub/SUMMARY.md", &target),
+                ]);
+                let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+                let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+                let moved = execute_library_move_with_undo(scope, &plan, false, false, &drafts, &backups, None).unwrap();
+                let want_left = format!("- [B](B.md){eol}{eol}- [C](C.md){last}");
+                let want_right = format!("- [E](E.md){eol}- [D](D.md){eol}- [A](A.md){eol}{eol}{body}{last}");
+                assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), want_left, "{kind}-{tag} left");
+                assert_eq!(fs::read_to_string(root.join("Sub/SUMMARY.md")).unwrap(), want_right, "{kind}-{tag} right");
+                let (_, skipped) = test_undo(&moved.undo.unwrap(), &drafts, &backups).unwrap();
+                assert!(skipped.is_empty(), "{kind}-{tag} undo");
+                assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), before, "{kind}-{tag} restored left");
+                assert_eq!(fs::read_to_string(root.join("Sub/SUMMARY.md")).unwrap(), target, "{kind}-{tag} restored right");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_and_rename_never_rewrite_ambiguous_case_entry() {
+        let src_text = "- [甲](A.md)\n- [待定](a.MD)\n";
+        let lib = Path::new("/lib");
+        let twins = CaseTwins::read::<&Path>([]).with(lib, "a.md");
+        // Rename `A.md` -> `B.md`: only `[甲](A.md)` updates; `[待定](a.MD)` stays untouched.
+        assert_eq!(
+            rename_in_index(src_text, lib, "A.md", "B.md", &twins, Some("乙")).as_deref(),
+            Some("- [乙](B.md)\n- [待定](a.MD)\n")
+        );
+
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-move-ambig-rewrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probeA.md"), "1").unwrap();
+        let case_sensitive = File::create_new(dir.join("probea.md")).is_ok();
+        if case_sensitive {
+            let backups = dir.join("backups");
+            let drafts = HashMap::new();
+            for update_links in [false, true] {
+                let root = dir.join(format!("ul-{update_links}"));
+                write_tree(&root, &[
+                    ("A.md", "# Upper"),
+                    ("a.md", "# Lower"),
+                    ("SUMMARY.md", "- [甲](A.md)\n- [待定](a.MD)\n"),
+                    ("Sub/SUMMARY.md", "- [D](D.md)\n"),
+                ]);
+                let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+                let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+                execute_library_move_with_undo(scope, &plan, false, update_links, &drafts, &backups, None).unwrap();
+                assert_eq!(
+                    fs::read_to_string(root.join("SUMMARY.md")).unwrap(),
+                    "- [待定](a.MD)\n",
+                    "update_links={update_links}"
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("Sub/SUMMARY.md")).unwrap(),
+                    "- [D](D.md)\n- [甲](A.md)\n",
+                    "update_links={update_links}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6683,6 +6805,7 @@ mod suite {
             after_id: None,
         };
         let drift = apply_prepared_disk_writes(
+            None,
             &writes,
             vec![Ok((bk, rec)), Err("disk full".to_string())],
             false,

@@ -39,3 +39,6 @@ text	entry	how	other	after	outline
 - [A](a.md)␊    - [B](b.md)␊- [C](c.md)	c.md	into	a.md	- [A](a.md)␊    - [B](b.md)␊  - [C](c.md)	A:- B:A C:A
 - [C](c.md)␊- [A](a.md)␊  ~~~␊  ␉cmd␊  ~~~␊	a.md	in		- [C](c.md)␊  - [A](a.md)␊    ~~~␊    ␉cmd␊    ~~~␊	C:- A:C
 - [A](a.md)␊  - [B](b.md)␊␊  note␊␊    - [C](c.md)␊- [D](d.md)␊	d.md	after	b.md	- [A](a.md)␊  - [B](b.md)␊  - [D](d.md)␊␊  note␊␊    - [C](c.md)␊	A:- B:A D:A C:A
+- [C](c.md)␊- [A](a.md)␊  - [B](b.md)␊␊  ```␊  x␊␊  y␊  ```␊␊  - [D](d.md)␊	a.md	in		- [C](c.md)␊  - [A](a.md)␊    - [B](b.md)␊␊    ```␊    x␊␊    y␊    ```␊␊    - [D](d.md)␊	C:- A:C B:A D:A
+- [C](c.md)␊  - [A](a.md)␊    - [B](b.md)␊␊    p1␊␊    p2␊␊    - [D](d.md)␊	a.md	out		- [C](c.md)␊- [A](a.md)␊  - [B](b.md)␊␊  p1␊␊  p2␊␊  - [D](d.md)␊	C:- A:- B:A D:A
+- [A](a.md)␊  - [B](b.md)␊␊  <!--␊  c1␊␊  c2␊  -->␊␊  - [C](c.md)␊- [D](d.md)␊	a.md	after	d.md	- [D](d.md)␊- [A](a.md)␊  - [B](b.md)␊␊  <!--␊  c1␊␊  c2␊  -->␊␊  - [C](c.md)␊	D:- A:- B:A C:A

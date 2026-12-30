@@ -135,9 +135,10 @@ pub fn plan_unify(
             .ok()
     };
     for dir in folders {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let rd = fs::read_dir(&dir).map_err(|e| folder_read_error(&dir, Some(&root_folder), &e))?;
         let mut items: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
-        for entry in rd.flatten() {
+        for entry in rd {
+            let entry = entry.map_err(|e| folder_read_error(&dir, Some(&root_folder), &e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else { continue };
@@ -367,15 +368,11 @@ pub(super) fn execute_unify_with_undo_hook(
         )?;
     }
 
+    let mut listings = Listings::default();
     for dir in &folder_order {
-        let Some(idx_path) = find_index_file(dir) else { continue };
+        let Some(idx_path) = find_index_in(&mut listings, dir) else { continue };
         let changes = &by_folder[dir];
-        let on_disk: Vec<String> = fs::read_dir(dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        let in_folder = FolderNames::new(on_disk.iter().map(String::as_str));
+        let in_folder = listings.folder_names(dir, Some(root))?;
         let apply_ops = |text: &str| -> Option<String> {
             let mut cur = text.to_string();
             for change in changes {
@@ -421,7 +418,7 @@ pub(super) fn execute_unify_with_undo_hook(
     validate_rewrites(&disk_writes, &draft_patches)?;
     prepare_backups(backups)?;
 
-    let mut draft_undos = build_draft_undos(&draft_patches, &planned_moves, backups)?;
+    let mut draft_undos = build_draft_undos(Some(root), &draft_patches, &planned_moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
     let pre_move_ids: Vec<Option<FileIdentity>> = planned_moves.iter().map(|(s, _)| path_identity(s)).collect();
     let pre_undo = (!planned_moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())
@@ -451,7 +448,7 @@ pub(super) fn execute_unify_with_undo_hook(
     )?;
     let moves = planned_moves;
 
-    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, true, 0, before_write) {
+    let applied = match apply_prepared_disk_writes(Some(root), &disk_writes, planned_backups, true, 0, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
@@ -600,6 +597,9 @@ pub(crate) fn checked_targets_in(
             }
             crate::index_list::FolderMatch::Ambiguous => {
                 out.push((item, crate::index_list::FolderMatch::Ambiguous, spelled));
+            }
+            crate::index_list::FolderMatch::Unreadable => {
+                out.push((item, crate::index_list::FolderMatch::Unreadable, spelled));
             }
             crate::index_list::FolderMatch::None => {
                 let sp = split_path(&spelled.to_string_lossy());

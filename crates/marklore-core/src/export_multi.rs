@@ -245,15 +245,17 @@ pub fn note_has_subpages(
     note_name: &str,
     open_drafts: &HashMap<String, String>,
 ) -> bool {
-    let Some(idx_path) = find_index_file(folder) else {
+    let mut folders = crate::treeops::Listings::default();
+    let Ok(names) = folders.folder_names(folder, None) else {
+        return false;
+    };
+    let Some(idx_path) = crate::treeops::find_index_in(&mut folders, folder) else {
         return false;
     };
     let Some(text) = read_text_with_draft(&idx_path, open_drafts) else {
         return false;
     };
     let scan = scan_index(&text);
-    let children = read_folder_children(folder, true, &[]);
-    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
     names.entry_of(&scan.entries, note_name).is_some_and(|i| !scan.entries[i].children.is_empty())
 }
 

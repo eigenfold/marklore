@@ -2944,7 +2944,8 @@ mod suite {
                     let page = |s: &str| s.replace('␊', eol).replace('␉', "\t") + last;
                     let text = page(before);
                     let scan = index_list::scan_index(&text);
-                    let at = |n| index_list::FolderNames::default().entry_of(&scan.entries, n).unwrap();
+                    let edit_names = index_list::FolderNames::new(["a.md", "b.md", "c.md", "d.md", "new.md"]);
+                    let at = |n| edit_names.entry_of(&scan.entries, n).unwrap();
                     let i = at(name);
                     let edit = match action {
                         "title" => index_list::retitle_entry(&text, i, "New"),
@@ -3268,5 +3269,77 @@ mod suite {
             vcx.run_until_parked();
             assert_eq!(opened.borrow().len(), want_opens, "row {id}");
         }
+    }
+
+    #[test]
+    fn explicit_ambiguous_index_entry_never_follows_or_opens_folder() {
+        let mut cx = TestAppContext::single();
+        let folder = PathBuf::from("ExplicitAmbigFolder");
+        let text = "- [SubIdx](Sub/SuMmArY.md)\n".to_string();
+        let sub_dir = FolderChild {
+            name: "Sub".into(),
+            directory: true,
+            title: Some("Sub".into()),
+            excerpt: None,
+            path: folder.join("Sub"),
+            page_count: Some(1),
+        };
+        let deep_key = super::super::load::status_check_key(&folder, "Sub/SuMmArY.md");
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view_of(&folder, vec![sub_dir]), Mode::Read);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let opened_sub = opened.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&ed, move |_, _, ev, _| {
+                if let crate::editor::EditorEvent::Open { target, .. } = ev {
+                    opened_sub.borrow_mut().push(target.clone());
+                }
+            })
+            .detach();
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().unwrap();
+                let info = ix.folder.as_mut().unwrap();
+                info.version += 1;
+                super::super::load::apply_status_check_outcomes(
+                    info,
+                    vec![super::super::load::StatusCheckOutcome {
+                        key: deep_key,
+                        probe: super::super::TargetProbe::Ambiguous,
+                        via_link: false,
+                        linked: None,
+                    }],
+                    None,
+                );
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let id = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let row = entry(e, "SubIdx");
+            assert!(row.ambiguous && !row.missing);
+            assert!(row.child_path.is_none());
+            assert!(row.child_name.is_none());
+            assert!(!row.expandable);
+            assert!(e.index_view.as_ref().unwrap().subfolders.is_empty());
+            row.ix_id.clone()
+        });
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().unwrap();
+                ix.focused_ix_id = Some(id);
+                ix.focused_action = None;
+                super::super::slots::handle_index_activate(
+                    e,
+                    false,
+                    crate::editor::OpenDisposition::Default,
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(opened.borrow().is_empty());
     }
 }

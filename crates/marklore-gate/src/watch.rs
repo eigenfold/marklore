@@ -630,48 +630,27 @@ pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
     sample_target_in(&mut marklore_core::treeops::Listings::default(), path, rule, false)
 }
 
-fn exact_sample(path: &Path, rule: &TargetRule) -> Option<TargetSample> {
-    match rule {
-        TargetRule::Badge => {
-            let meta = std::fs::symlink_metadata(path).ok()?;
-            (!marklore_core::library::link(&meta)).then_some((Some(true), false))
-        }
-        TargetRule::IndexLink { library_root, file_only } => {
-            let resolved = match library_root.as_deref() {
-                Some(root) => {
-                    let rel = marklore_core::library::relative_to_root(root, path).ok()?;
-                    marklore_core::library::resolve(root, &rel).ok()?
-                }
-                None => path.to_path_buf(),
-            };
-            let meta = std::fs::symlink_metadata(&resolved).ok()?;
-            (!marklore_core::library::link(&meta) && (!file_only || meta.is_file()))
-                .then_some((Some(true), meta.is_dir()))
-        }
-    }
-}
-
 fn sample_target_in(
     folders: &mut marklore_core::treeops::Listings,
     path: &Path,
     rule: &TargetRule,
     seen_ambiguous: bool,
 ) -> TargetSample {
-    if !seen_ambiguous && let Some(hit) = exact_sample(path, rule) {
-        return hit;
-    }
-    sample_in(folders, path, rule)
-}
-
-fn sample_in(folders: &mut marklore_core::treeops::Listings, path: &Path, rule: &TargetRule) -> TargetSample {
     use crate::indexview::TargetProbe;
+    let allow_fast = !seen_ambiguous;
     match rule {
-        TargetRule::Badge => (marklore_core::library::badge_presence_in(folders, path), false),
+        TargetRule::Badge => (marklore_core::library::badge_presence_with(folders, path, allow_fast), false),
         TargetRule::IndexLink { library_root, file_only } => {
-            match crate::indexview::probe_index_link_target_in(folders, library_root.as_deref(), path, *file_only) {
+            match crate::indexview::probe_index_link_target_with(
+                folders,
+                library_root.as_deref(),
+                path,
+                *file_only,
+                allow_fast,
+            ) {
                 TargetProbe::Found { is_dir, .. } => (Some(true), is_dir),
                 TargetProbe::Missing => (Some(false), false),
-                TargetProbe::Ambiguous => (None, false),
+                TargetProbe::Ambiguous | TargetProbe::Unreadable => (None, false),
             }
         }
     }
@@ -2115,6 +2094,37 @@ mod tests {
         });
         assert_eq!(marklore_core::treeops::take_folder_reads(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poller_matches_owner_check_on_hidden_folder_case_variant() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-watch-hidden-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let hidden_dir = lib.join("node_modules");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::write(hidden_dir.join("x.md"), "# X\n").unwrap();
+
+        let spelled = lib.join("NODE_MODULES").join("x.md");
+        let rule = TargetRule::IndexLink { library_root: Some(lib.clone()), file_only: false };
+        let probed = crate::indexview::probe_index_link_target_in(
+            &mut marklore_core::treeops::Listings::default(),
+            Some(&lib),
+            &spelled,
+            false,
+        );
+        let sampled = sample_target(&spelled, &rule);
+        let expected = match probed {
+            crate::indexview::TargetProbe::Found { is_dir, .. } => (Some(true), is_dir),
+            crate::indexview::TargetProbe::Missing => (Some(false), false),
+            crate::indexview::TargetProbe::Ambiguous | crate::indexview::TargetProbe::Unreadable => {
+                (None, false)
+            }
+        };
+        assert_eq!(sampled, expected);
+        assert_eq!(sampled.0, Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
