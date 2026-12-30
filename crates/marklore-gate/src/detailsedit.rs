@@ -10,6 +10,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, MouseButton, Window, div, px};
 #[cfg(feature = "shot")]
 use gpui::{Pixels, Point};
+#[cfg(feature = "shot")]
 use marklore_core::Block;
 use marklore_core::edit::{Caret, Flat, Step, TextPath};
 
