@@ -132,6 +132,7 @@ pub struct Note {
     pub links: Vec<Link>,
     pub link_keys: Vec<String>,
     pub anchors: Vec<Anchor>,
+    pub html_anchors: marklore_core::htmltarget::HtmlAnchorSet,
     pub heading_anchors: marklore_core::slug::HeadingAnchorSet,
     pub footnote_ref_counts: Box<[u32]>,
 }
@@ -140,7 +141,7 @@ impl Note {
     /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
     /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        crate::parse::has_anchor(&self.anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
+        crate::parse::has_anchor(&self.html_anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
     }
 
     /// Builds an in-memory indexed note holding its text (used by synthetic unit tests).
@@ -167,6 +168,7 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
+            html_anchors: parsed.html_anchors,
             heading_anchors: parsed.heading_anchors,
             footnote_ref_counts: parsed.footnote_ref_counts,
         }
@@ -196,6 +198,7 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
+            html_anchors: parsed.html_anchors,
             heading_anchors: parsed.heading_anchors,
             footnote_ref_counts: parsed.footnote_ref_counts,
         }
@@ -223,6 +226,7 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
+            html_anchors: marklore_core::htmltarget::HtmlAnchorSet::default(),
             heading_anchors: marklore_core::slug::HeadingAnchorSet::default(),
             footnote_ref_counts: Box::new([]),
         }
@@ -250,6 +254,7 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
+            html_anchors: marklore_core::htmltarget::HtmlAnchorSet::default(),
             heading_anchors: marklore_core::slug::HeadingAnchorSet::default(),
             footnote_ref_counts: Box::new([]),
         }
@@ -396,6 +401,7 @@ impl Store {
             s.anchors_count += note.anchors.len();
             s.anchors_bytes += note.anchors.capacity() * std::mem::size_of::<Anchor>()
                 + note.anchors.iter().map(|a| a.id.capacity() + a.label.capacity() * 2 + a.heading.as_ref().map_or(0, String::capacity)).sum::<usize>()
+                + note.html_anchors.heap_bytes()
                 + note.heading_anchors.heap_bytes()
                 + note.footnote_ref_counts.len() * std::mem::size_of::<u32>();
         }

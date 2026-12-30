@@ -1161,7 +1161,7 @@ struct ParseBuf<'a> {
     /// `markdown_labels` of the source.
     markdown_labels: &'a HashSet<usize>,
     /// Line starts of `orig_src`: masking a formula of several lines in `parse_src` takes its line breaks.
-    line_starts: &'a [usize],
+    line_starts: &'a crate::places::LineStarts,
     /// 0-based line offset preceding `parse_src` (whole note when `!in_footnote`,
     /// or footnote body when `in_footnote`).
     line_base: Option<usize>,
@@ -1171,17 +1171,13 @@ struct ParseBuf<'a> {
 impl ParseBuf<'_> {
     pub(crate) fn block_line(&self, byte_off: usize) -> Option<u32> {
         let base = self.line_base?;
-        let rel = self.line_starts.partition_point(|&s| s <= byte_off).max(1);
+        let rel = self.line_starts.line_of(byte_off) as usize;
         Some((base + rel) as u32)
     }
 
     pub(crate) fn whole_note_line(&self, byte_off: usize) -> Option<u32> {
         (!self.in_footnote).then(|| self.block_line(byte_off)).flatten()
     }
-}
-
-pub(crate) fn source_line_starts(src: &str) -> Vec<usize> {
-    crate::properties::line_ranges(src).map(|(r, _)| r.start).collect()
 }
 
 pub(crate) struct PreparedExport {
@@ -1376,6 +1372,7 @@ fn render_inline_markdown(
     let _cjk_guard = CjkMapGuard(prev_cjk);
     let events = part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
+    let empty_lines = crate::places::LineStarts::default();
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,
@@ -1384,7 +1381,7 @@ fn render_inline_markdown(
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
         markdown_labels: &HashSet::new(),
-        line_starts: &[],
+        line_starts: &empty_lines,
         line_base: None,
         in_footnote: ctx.footnotes.active_owner_is_some(),
     };
@@ -1454,9 +1451,9 @@ pub(super) fn render_nested_markdown(
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
     let line_starts = if line_base.is_some() {
-        source_line_starts(&prep.orig_src)
+        crate::places::LineStarts::of(&prep.orig_src)
     } else {
-        Vec::new()
+        crate::places::LineStarts::default()
     };
     let buf = ParseBuf {
         in_table_cell: false,
@@ -1499,11 +1496,12 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
             (&owned_doc, src)
         }
     };
+    let fn_index = ctx.footnote_index.take().unwrap_or_else(|| FootnoteIndex::build(body_doc));
     if ctx.heading_table.is_none() {
         ctx.heading_table = Some(Arc::new(crate::slug::HeadingTable::from_doc_and_source(body_doc, src)));
     }
     if ctx.link_resolver.is_none() {
-        ctx.own_html_targets = HtmlTargets::of(body_doc);
+        ctx.own_html_targets = HtmlTargets::of_with_footnotes(body_doc, &fn_index);
     }
     let leading_h1 = crate::outline::doc_leading_h1(body_doc);
     ctx.starts_with_h1 = leading_h1.is_some();
@@ -1511,9 +1509,8 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         let headings = ctx.heading_table.as_deref()?.headings();
         headings.iter().find(|h| h.path.steps.is_empty() && h.path.block == h1.block).map(|h| h.line)
     });
-    let fn_index = ctx.footnote_index.take().unwrap_or_else(|| FootnoteIndex::build(body_doc));
     ctx.footnotes.init(fn_index, body_doc, full_src);
-    let line_starts = source_line_starts(&prep.orig_src);
+    let line_starts = crate::places::LineStarts::of(&prep.orig_src);
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,
@@ -1764,28 +1761,21 @@ fn html_block_state(
     state.into_start()
 }
 
-fn on_own_lines_export(text: &str, r: &std::ops::Range<usize>, opens: bool) -> bool {
-    let (from, to) = (r.start.min(text.len()), r.end.min(text.len()));
-    let line_start = text[..from].rfind('\n').map_or(0, |k| k + 1);
-    let line_end = text[to..].find('\n').map_or(text.len(), |k| to + k);
-    let before_ok = opens || text[line_start..from].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'));
-    before_ok && text[to..line_end].trim().is_empty()
-}
-
 fn display_math_block_tex(
     buf: &ParseBuf<'_>,
     ev: &Event<'_>,
     r: &std::ops::Range<usize>,
+    tight_item: bool,
     opens: bool,
 ) -> Option<String> {
     let Event::DisplayMath(tex) = ev else { return None };
-    match buf.math_tokens.and_then(|m| m.get(&r.start)) {
-        Some(tok) if tok.kind == crate::mathdelim::MathTokenKind::Display => {
-            on_own_lines_export(buf.parse_src, r, opens).then(|| unmask(&tok.tex, buf.marker))
-        }
-        Some(_) => None,
-        None => on_own_lines_export(buf.parse_src, r, opens)
-            .then(|| unmask(tex, buf.marker).trim().to_string()),
+    let tok = buf.math_tokens.and_then(|m| m.get(&r.start));
+    if !crate::read::math_splits_paragraph(buf.parse_src, r, tok, tight_item, opens) {
+        return None;
+    }
+    match tok {
+        Some(tok) => Some(unmask(&tok.tex, buf.marker)),
+        None => Some(unmask(tex, buf.marker).trim().to_string()),
     }
 }
 
@@ -1793,13 +1783,16 @@ fn render_split_inlines(
     buf: &ParseBuf<'_>,
     inner_ev: &[(Event<'_>, std::ops::Range<usize>)],
     wrap_p: bool,
+    tight_item: bool,
     mut outer_html: Option<&mut HtmlBlockState>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let splits: Vec<(usize, String)> = inner_ev
         .iter()
         .enumerate()
-        .filter_map(|(k, (ev, r))| display_math_block_tex(buf, ev, r, k == 0).map(|tex| (k, tex)))
+        .filter_map(|(k, (ev, r))| {
+            display_math_block_tex(buf, ev, r, tight_item, k == 0).map(|tex| (k, tex))
+        })
         .collect();
     if splits.is_empty() {
         if let Some(img_para) = try_render_image_paragraph(buf, inner_ev, ctx, wrap_p)? {
@@ -1967,7 +1960,7 @@ fn render_single_block(
     match &events[0].0 {
         Event::Start(Tag::Paragraph) => {
             let inner_ev = &events[1..events.len() - 1];
-            render_split_inlines(buf, inner_ev, true, Some(html_state), ctx)
+            render_split_inlines(buf, inner_ev, true, false, Some(html_state), ctx)
         }
         Event::Start(Tag::Heading { level, .. }) => {
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
@@ -4901,5 +4894,81 @@ mod tests {
         .unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(build_count(), 3, "folder export must build each note and index footnotes once");
+    }
+
+    #[test]
+    fn folder_export_rebuilds_footnotes_when_file_changes_between_passes() {
+        use crate::export_multi::{
+            MultiExportOptions, MultiExportPlan, PlanItem, PlannedNote,
+            export_multi_html_folder_with_assets,
+        };
+
+        let dir = std::env::temp_dir().join(format!("marklore-folder-race-{}", std::process::id()));
+        let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&src_dir).unwrap();
+        let one_path = src_dir.join("one.md");
+        let two_path = src_dir.join("two.md");
+        fs::write(&one_path, "# One\n\nBody.\n").unwrap();
+        fs::write(&two_path, "# Two\n\nText[^a].\n\n[^a]: old-note\n").unwrap();
+
+        let plan = MultiExportPlan {
+            note_count: 2,
+            items: vec![
+                PlanItem::Note(PlannedNote {
+                    path: Some(one_path),
+                    title: "One".into(),
+                    index_label: None,
+                    depth: 0,
+                    listed: true,
+                    inline_markdown: None,
+                    folded_headings: Default::default(),
+                    est_bytes: 0,
+                }),
+                PlanItem::Note(PlannedNote {
+                    path: Some(two_path.clone()),
+                    title: "Two".into(),
+                    index_label: None,
+                    depth: 0,
+                    listed: true,
+                    inline_markdown: None,
+                    folded_headings: Default::default(),
+                    est_bytes: 0,
+                }),
+            ],
+            ..Default::default()
+        };
+        let opts = MultiExportOptions {
+            title: "Book".into(),
+            page_breaks: false,
+            paged: false,
+            library_roots: vec![src_dir.clone()],
+            image_grants: Default::default(),
+            export: Default::default(),
+        };
+        export_multi_html_folder_with_assets(
+            &plan,
+            &HashMap::new(),
+            &out_dir,
+            &opts,
+            Some(&src_dir),
+            &[],
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |done, _| {
+                if done == 1 {
+                    fs::write(&two_path, "# Two\n\nText[^a].\n\n[^a]: new-note\n").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let two_html = fs::read_to_string(out_dir.join("two.html")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(two_html.contains("new-note"), "{two_html}");
+        assert!(!two_html.contains("old-note"), "{two_html}");
+        assert!(!two_html.contains("[^a]"), "{two_html}");
+        assert_all_fnrefs_exist_and_no_raw_inline(&two_html);
     }
 }

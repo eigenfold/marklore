@@ -53,6 +53,12 @@ fn is_heading_tag(tag: &str) -> bool {
     matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
 }
 
+/// Whether the attributes tail of an open tag ends with a self-closing `/`
+/// (a trailing slash on an unquoted attribute value belongs to that value).
+pub(super) fn is_self_closing_attrs(rest: &str) -> bool {
+    rest.ends_with('/') && visit_attrs(rest, |_, _| false) == Some(true)
+}
+
 pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bool)> {
     if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
         return None;
@@ -68,8 +74,7 @@ pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bo
         return None;
     }
     let rest = after_slash[tag_end..].trim();
-    // A slash at the end of an unquoted value belongs to the value.
-    let self_close = !closing && rest.ends_with('/') && visit_attrs(rest, |_, _| false) == Some(true);
+    let self_close = !closing && is_self_closing_attrs(rest);
     Some((closing, tag, rest, self_close))
 }
 
@@ -1576,11 +1581,11 @@ fn push_child_html(parent: Option<&mut SeqFrame<'_, '_>>, html: String) -> Optio
 }
 
 fn flush_item_inlines(
-    buf: &super::ParseBuf<'_>, slice: &[(Event<'_>, Range<usize>)], wrap_p: bool,
+    buf: &super::ParseBuf<'_>, slice: &[(Event<'_>, Range<usize>)], wrap_p: bool, tight_item: bool,
     html_state: &mut HtmlBlockState, out: &mut String, ctx: &mut ExportContext<'_>,
 ) -> Result<(), ExportError> {
     let outer = std::mem::take(&mut ctx.left_out_closers);
-    let res = super::render_split_inlines(buf, slice, wrap_p, Some(html_state), ctx);
+    let res = super::render_split_inlines(buf, slice, wrap_p, tight_item, Some(html_state), ctx);
     let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
     let mut html = res?;
     super::close_after_text(closers, html_state, &mut html);
@@ -1631,9 +1636,9 @@ pub(super) fn try_reparsed_quote(
         HashSet::new()
     };
     let inner_line_starts = if buf.line_base.is_some() {
-        super::source_line_starts(&prep.orig_src)
+        crate::places::LineStarts::of(&prep.orig_src)
     } else {
-        Vec::new()
+        crate::places::LineStarts::default()
     };
     let inner_buf = super::ParseBuf {
         in_table_cell: false, parse_src: &prep.parse_src, orig_src: &prep.orig_src,
@@ -1746,7 +1751,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             let body = &inner[k..];
                             if *is_tight && !body.iter().any(|(e, _)| super::is_block_start(e)) {
                                 let (mut item_inner, mut dummy) = (String::new(), HtmlBlockState::default());
-                                flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx)?;
+                                flush_item_inlines(buf, body, false, true, &mut dummy, &mut item_inner, ctx)?;
                                 items_html.push(format_list_item(item_inner, task, empty_para_task));
                             } else {
                                 push = Some(SeqFrame::ListItem {
@@ -1770,7 +1775,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         let old_m = *m;
                         if super::is_block_start(&body[old_m].0) {
                             if !loose_run.is_empty() {
-                                flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
+                                flush_item_inlines(buf, loose_run, !*is_tight, true, html_state, item_buf, ctx)?;
                                 loose_run.clear();
                             }
                             if let Some((cols_html, next_m)) = super::try_columns_block(buf, body, old_m, ctx)? {
@@ -1778,7 +1783,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                                 *m = next_m;
                             } else if matches!(body[old_m].0, Event::Start(Tag::Paragraph)) && *is_tight {
                                 let bend = super::skip_event(body, old_m);
-                                flush_item_inlines(buf, &body[old_m + 1..bend - 1], false, html_state, item_buf, ctx)?;
+                                flush_item_inlines(buf, &body[old_m + 1..bend - 1], false, false, html_state, item_buf, ctx)?;
                                 *m = bend;
                             } else if matches!(body[old_m].0, Event::Start(Tag::BlockQuote(_))) {
                                 let bend = super::skip_event(body, old_m);
@@ -1815,7 +1820,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                     }
                     if push.is_none() {
                         if !loose_run.is_empty() {
-                            flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
+                            flush_item_inlines(buf, loose_run, !*is_tight, true, html_state, item_buf, ctx)?;
                             loose_run.clear();
                         }
                         let mut html = std::mem::take(item_buf);
@@ -3732,5 +3737,36 @@ mod tests {
                 assert_eq!(art, format!("<article>{expected}\n"), "eol={eol:?} input={input:?}");
             }
         }
+    }
+
+    #[test]
+    fn details_unquoted_trailing_slash_stays_open_in_prescan_and_export() {
+        let md = "<details id=part/>\n\nAfter\n";
+        let opts = ExportOptions {
+            name: "t.md".to_string(),
+            toc: false,
+            interactive_folds: true,
+            ..Default::default()
+        };
+        let html = export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter)
+            .unwrap()
+            .html;
+        assert!(!html.contains(r#"<details id="part/"></details>"#), "{html}");
+        let open_at = html.find(r#"<details id="part/">"#).unwrap_or_else(|| panic!("{html}"));
+        let after_at = html[open_at..].find("After").unwrap_or_else(|| panic!("{html}")) + open_at;
+        assert!(html[after_at..].contains("</details>"), "{html}");
+    }
+
+    #[test]
+    fn deep_quotes_with_footnotes_export_without_stack_overflow() {
+        let n = DEEP;
+        let deep_only = format!("{}a^[note]\n", "> ".repeat(n));
+        let art1 = article_of(&deep_only);
+        assert!(art1.contains("blockquote"), "{art1}");
+
+        let mixed = format!("> a^[1]\n>\n{}b^[2]\n", "> ".repeat(n));
+        let art2 = article_of(&mixed);
+        assert!(art2.contains("id=\"fn1\""), "{art2}");
+        assert!(art2.contains("id=\"fnref1\""), "{art2}");
     }
 }

@@ -253,30 +253,52 @@ fn block_has_heading(block: &Block) -> bool {
     }
 }
 
-pub fn heading_display_text(inlines: &[Inline]) -> String {
-    fn push(inlines: &[Inline], out: &mut String) {
+/// A heading's inline content as the outline draws it: links as their text,
+/// images (Markdown inline, reference, and HTML `<img>`) as their alt text,
+/// inline HTML left out.
+pub fn heading_display_inlines(inlines: &[Inline]) -> Vec<Inline> {
+    fn push(inlines: &[Inline], out: &mut Vec<Inline>) {
         for i in inlines {
             match i {
-                Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
-                Inline::Math { tex, .. } => {
-                    out.push('$');
-                    out.push_str(tex);
-                    out.push('$');
+                Inline::Link { children, .. } | Inline::Html { children, .. } => {
+                    push(children, out);
                 }
-                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
                 Inline::Raw { source } => {
                     if let Some(spec) = crate::images::parse_inline_image(source) {
-                        out.push_str(&spec.alt);
+                        out.push(Inline::Text {
+                            text: spec.alt,
+                            marks: crate::model::Marks::default(),
+                        });
                     } else if !source.trim_start().starts_with('<') {
-                        out.push_str(source);
+                        out.push(Inline::Text {
+                            text: source.clone(),
+                            marks: crate::model::Marks::default(),
+                        });
                     }
                 }
-                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+                other => out.push(other.clone()),
             }
         }
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     push(inlines, &mut out);
+    out
+}
+
+pub fn heading_display_text(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for i in heading_display_inlines(inlines) {
+        match i {
+            Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(&text),
+            Inline::Math { tex, .. } => {
+                out.push('$');
+                out.push_str(&tex);
+                out.push('$');
+            }
+            Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            _ => {}
+        }
+    }
     crate::index_list::collapse_whitespace(&out)
 }
 
@@ -364,10 +386,7 @@ fn locate_headings(
     if headings.is_empty() {
         return 0;
     }
-    let line_starts: Vec<usize> = crate::properties::line_ranges(src).map(|(r, _)| r.start).collect();
-    let line_of = |byte: usize| -> u32 {
-        line_starts.partition_point(|&s| s <= byte).max(1) as u32
-    };
+    let line_starts = crate::places::LineStarts::of(src);
     let mut reparsed_blocks = 0usize;
     let mut head_ix = 0usize;
     for (ix, (entry, block_range)) in doc.blocks.iter().zip(ranges).enumerate() {
@@ -396,9 +415,7 @@ fn locate_headings(
             } else {
                 block_range.clone()
             };
-            let line = line_of(range.start);
-            let end_byte = if range.end > range.start { range.end - 1 } else { range.start };
-            let end_line = line_of(end_byte).max(line);
+            let (line, end_line) = line_starts.lines_of(&range);
             headings[head_ix].range = range;
             headings[head_ix].line = line;
             headings[head_ix].end_line = end_line;
@@ -474,6 +491,32 @@ fn build_legacy_from_doc(
     (build_legacy(doc, &saved, &located, exact), LegacyBuildStats { reparsed_blocks })
 }
 
+/// Shared heading-anchor resolution order used by both [`HeadingTable`] and
+/// [`HeadingAnchorSet`]:
+/// 1. exact canonical anchor;
+/// 2. canonical anchor ignoring case;
+/// 3. exact legacy name (an ambiguous legacy name returns `None` immediately);
+/// 4. loose comparison (`heading_slug(anchor)` against exact canonical anchors).
+fn resolve_heading_anchor<T>(
+    anchor: &str,
+    exact: impl Fn(&str) -> Option<T>,
+    legacy: impl Fn(&str) -> Option<Option<T>>,
+) -> Option<T> {
+    if anchor.trim().is_empty() {
+        return None;
+    }
+    if let Some(hit) = exact(anchor) {
+        return Some(hit);
+    }
+    if let Some(hit) = exact(&anchor.to_lowercase()) {
+        return Some(hit);
+    }
+    if let Some(hit) = legacy(anchor) {
+        return hit;
+    }
+    exact(&heading_slug(anchor))
+}
+
 /// Compact heading-anchor matcher extracted from [`HeadingTable`] for the
 /// cross-note index: keeps only canonical slugs and differing legacy names
 /// (with ambiguity markers), answering [`Self::contains`] by the same
@@ -491,19 +534,17 @@ impl HeadingAnchorSet {
     }
 
     pub fn contains(&self, anchor: &str) -> bool {
-        if anchor.trim().is_empty() {
-            return false;
-        }
-        if self.has_exact(anchor) {
-            return true;
-        }
-        if self.has_exact(&anchor.to_lowercase()) {
-            return true;
-        }
-        if let Ok(i) = self.legacy.binary_search_by(|(k, _)| k.as_str().cmp(anchor)) {
-            return self.legacy[i].1;
-        }
-        self.has_exact(&heading_slug(anchor))
+        resolve_heading_anchor(
+            anchor,
+            |key| self.has_exact(key).then_some(()),
+            |key| {
+                self.legacy
+                    .binary_search_by(|(k, _)| k.as_str().cmp(key))
+                    .ok()
+                    .map(|i| self.legacy[i].1.then_some(()))
+            },
+        )
+        .is_some()
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -603,22 +644,11 @@ impl HeadingTable {
         anchor: &str,
         legacy: Option<&HashMap<String, Option<usize>>>,
     ) -> Option<&HeadingInfo> {
-        if anchor.trim().is_empty() {
-            return None;
-        }
-        if let Some(h) = self.resolve_exact(anchor) {
-            return Some(h);
-        }
-        if let Some(h) = self.resolve_ci(anchor) {
-            return Some(h);
-        }
-        if let Some(map) = legacy
-            && let Some(hit) = map.get(anchor)
-        {
-            return hit.map(|idx| &self.headings[idx]);
-        }
-        let loose = heading_slug(anchor);
-        self.resolve_exact(&loose)
+        resolve_heading_anchor(
+            anchor,
+            |key| self.resolve_exact(key),
+            |key| legacy.and_then(|map| map.get(key)).map(|hit| hit.map(|idx| &self.headings[idx])),
+        )
     }
 
     /// Resolves `anchor` against this table (legacy names are already loaded

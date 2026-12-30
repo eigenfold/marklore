@@ -25,8 +25,8 @@ use crate::treeops::find_index_file;
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
-    is_web_or_contact, prescan_note, read_text_with_draft, require_note_text_with_draft,
-    resolve_fragment, resolve_local_target_keys,
+    is_web_or_contact, prescan_note, prescan_note_text, read_text_with_draft,
+    require_note_text_with_draft, resolve_fragment, resolve_local_target_keys,
 };
 
 pub const MULTI_FOLDER_MAX_NOTES: usize = 5_000;
@@ -967,6 +967,7 @@ pub(crate) fn stage_html_folder_with_assets(
     struct NoteMeta {
         note: PlannedNote,
         stub: PrescannedNote,
+        content_hash: String,
     }
 
     let mut notes_meta: Vec<NoteMeta> = Vec::with_capacity(plan.note_count);
@@ -982,6 +983,7 @@ pub(crate) fn stage_html_folder_with_assets(
         if let PlanItem::Note(n) = item {
             note_seq += 1;
             let mut pre: PrescannedNote = prescan_note(n, note_seq, open_drafts)?;
+            let content_hash = sha256_hex(pre.markdown.as_bytes());
             // Drop markdown and parsed doc from Pass 1 immediately to keep RAM bounded on large trees.
             pre.markdown = String::new();
             pre.prefix = String::new();
@@ -997,6 +999,7 @@ pub(crate) fn stage_html_folder_with_assets(
             notes_meta.push(NoteMeta {
                 note: n.clone(),
                 stub: pre,
+                content_hash,
             });
         }
     }
@@ -1032,12 +1035,34 @@ pub(crate) fn stage_html_folder_with_assets(
             String::new()
         };
 
+        let pass2_hash = sha256_hex(markdown.as_bytes());
+        let mut fresh_stub = if pass2_hash != meta.content_hash {
+            let _ = note_footnotes[note_idx].take();
+            let mut fresh = prescan_note_text(&meta.note, note_idx + 1, markdown.clone());
+            fresh.markdown = String::new();
+            fresh.prefix = String::new();
+            Some(fresh)
+        } else {
+            None
+        };
+        let (doc, footnote_index) = match fresh_stub.as_mut() {
+            Some(fresh) => (
+                fresh.doc.take().unwrap_or_else(|| crate::Document::open(&markdown)),
+                fresh.footnote_index.take(),
+            ),
+            None => (
+                crate::Document::open(&markdown),
+                note_footnotes[note_idx].take(),
+            ),
+        };
+        let cur_stub = fresh_stub.as_ref().unwrap_or(&meta.stub);
+
         let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
 
         let mut synthesized_heading_html = String::new();
         let mut synthesized_entry: Option<HeadingEntry> = None;
-        if !matches!(meta.stub.title_source, NoteTitleSource::LeadingH1(_)) {
-            let title_text = meta.stub.title_source.text();
+        if !matches!(cur_stub.title_source, NoteTitleSource::LeadingH1(_)) {
+            let title_text = cur_stub.title_source.text();
             let esc = escape_html(title_text);
             synthesized_heading_html =
                 format!("<h1 id=\"{SYNTHESIZED_TITLE_ID}\" class=\"note-title\">{esc}</h1>\n");
@@ -1052,7 +1077,6 @@ pub(crate) fn stage_html_folder_with_assets(
         note_opts.note_path = meta.note.path.clone();
         note_opts.folded_headings = meta.note.folded_headings.clone();
         let cur_note_path = meta.note.path.as_deref();
-        let cur_stub = &meta.stub;
 
         let mut link_fn = |raw_href: &str| -> LinkAction {
             let link = LinkTarget::read(raw_href);
@@ -1090,7 +1114,6 @@ pub(crate) fn stage_html_folder_with_assets(
         };
 
         assets.set_note_prefix("");
-        let doc = crate::Document::open(&markdown);
         let section_spans =
             crate::export::body_section_spans_from_doc(&note_opts, &doc, &markdown, rest_src);
         let mut ctx = ExportContext {
@@ -1098,11 +1121,11 @@ pub(crate) fn stage_html_folder_with_assets(
             formulas,
             highlighter,
             assets,
-            heading_table: Some(Arc::clone(&meta.stub.heading_table)),
+            heading_table: Some(Arc::clone(&cur_stub.heading_table)),
             body_line_base: crate::properties::front_lines(&markdown),
             note_src: Some(&markdown),
             note_doc: Some(doc),
-            footnote_index: note_footnotes[note_idx].take(),
+            footnote_index,
             own_html_targets: HtmlTargets::default(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
@@ -1149,7 +1172,7 @@ pub(crate) fn stage_html_folder_with_assets(
 
         let fm_html = if let Some(front) = front {
             let open = !opts.export.interactive_folds();
-            if matches!(meta.stub.title_source, NoteTitleSource::LeadingH1(_)) {
+            if matches!(cur_stub.title_source, NoteTitleSource::LeadingH1(_)) {
                 render_properties_card(front.yaml, true, open)
             } else {
                 render_properties_card_with_title_mode(front.yaml, FmTitleMode::Omit, open)
@@ -1186,7 +1209,7 @@ pub(crate) fn stage_html_folder_with_assets(
         let article_html = format!("{fm_html}{synthesized_heading_html}{body_html}");
         let notices_href = notices_rel.map(|r| format!("{root_prefix}{r}"));
         let page_html = format_folder_html_page(
-            meta.stub.title_source.text(),
+            cur_stub.title_source.text(),
             &root_prefix,
             &nav_html,
             &crumb_html,
@@ -1231,7 +1254,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 .iter()
                 .map(|e| e.refs.len() as u32)
                 .collect();
-            let idx_html_targets = HtmlTargets::of(&idx_doc);
+            let idx_html_targets = HtmlTargets::of_with_footnotes(&idx_doc, &idx_fn_index);
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let link = LinkTarget::read(raw_href);
