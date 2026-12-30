@@ -1189,14 +1189,14 @@ impl Element for TableBody {
                     .collect()
             };
             let mut drawn_rows = Vec::with_capacity(usize::from(draw_header) + vis_body.len() + extra_shown.len());
-            #[cfg(test)]
+            #[cfg(all(test, feature = "shot"))]
             let mut drawn_bounds = Vec::new();
 
             if draw_header {
                 let mut el = look.row_frame(0, total_w, total_body > 0).children(row_cells(0, 0)).into_any_element();
                 let _size = el.layout_as_root(row_space, window, cx);
                 el.prepaint_at(bounds.origin, window, cx);
-                #[cfg(test)]
+                #[cfg(all(test, feature = "shot"))]
                 drawn_bounds.push((0, Bounds::new(bounds.origin, _size)));
                 drawn_rows.push(el);
             }
@@ -1237,7 +1237,7 @@ impl Element for TableBody {
                 let row_origin = point(bounds.origin.x, bounds.origin.y + row_ys[1 + shown]);
                 let _size = el.layout_as_root(row_space, window, cx);
                 el.prepaint_at(row_origin, window, cx);
-                #[cfg(test)]
+                #[cfg(all(test, feature = "shot"))]
                 drawn_bounds.push((1 + shown, Bounds::new(row_origin, _size)));
                 drawn_rows.push(el);
             }
@@ -1259,7 +1259,7 @@ impl Element for TableBody {
                         has_visible_header,
                         header_drawn: draw_header,
                         header_h,
-                        #[cfg(test)]
+                        #[cfg(all(test, feature = "shot"))]
                         drawn: drawn_bounds,
                     },
                 );
@@ -1523,7 +1523,7 @@ struct TableBand {
     header_drawn: bool,
     header_h: Pixels,
     /// The rows drawn, by where they are shown (0: the header), as laid out.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     drawn: Vec<(usize, Bounds<Pixels>)>,
 }
 

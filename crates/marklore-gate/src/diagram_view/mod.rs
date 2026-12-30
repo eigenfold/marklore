@@ -104,7 +104,7 @@ pub struct Stats {
     pub rasters_done: u64,
     pub raster_us: u64,
     pub raster_hits: u64,
-    #[cfg(any(feature = "shot", test))]
+    #[cfg(feature = "shot")]
     pub thrash: u64,
 }
 
@@ -777,7 +777,7 @@ pub fn stats() -> Stats {
     STORE.with(|s| {
         let s = s.borrow();
         Stats {
-            #[cfg(any(feature = "shot", test))]
+            #[cfg(feature = "shot")]
             thrash: s.compile_thrash + s.bitmaps.thrash_count(),
             ..s.stats
         }

@@ -1595,15 +1595,12 @@ impl GifAnimStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 impl GifAnimStream {
     pub(crate) fn repeat(&self) -> ImageRepeat {
         self.state.lock().unwrap().repeat
     }
-}
 
-#[cfg(all(test, feature = "shot"))]
-impl GifAnimStream {
     pub(crate) fn has_cpu_pixels(&self) -> bool {
         self.state.lock().unwrap().current.pixels.is_some()
     }
