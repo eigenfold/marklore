@@ -627,7 +627,8 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
             || (matches!(stack.last(), Some(OpenNode::Item { .. }))
                 && matches!(&event, Event::Start(Tag::Link { .. } | Tag::Image { .. } |
                     Tag::Emphasis | Tag::Strong | Tag::Strikethrough) |
-                    Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_)))
+                    Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) |
+                    Event::DisplayMath(_) | Event::FootnoteReference(_)))
         ) {
             parsed.paragraphs.push(range.end);
         }
@@ -1361,7 +1362,13 @@ impl FolderNames {
     /// its files.
     pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
         let meant = self.find(name);
-        entry_of(entries, name).filter(|&i| entries[i].name.as_deref().and_then(|n| self.find(n)) == meant)
+        let first = |fits: &dyn Fn(&str) -> bool| {
+            entries.iter().position(|e| {
+                e.name.as_deref().is_some_and(|n| fits(n) && self.find(n) == meant)
+            })
+        };
+        let lower = name.to_lowercase();
+        first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
     }
 }
 

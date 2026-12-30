@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use gpui::App;
 use gpui::Context;
@@ -491,7 +490,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
 
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
-        let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
+        let scan = std::sync::Arc::new(index_list::scan_index(&this_ed.written_text()));
         this_ed.relocate_title(Some(&scan), None, cx);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
@@ -685,7 +684,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                 watch_roots,
                 folder_path: folder_path.clone(),
                 is_generated,
-                scan_root: (*scan_root).clone(),
+                scan_root: scan_root.clone(),
                 folded: this_ed.modes.folds.folded.clone(),
                 cached_root: cached,
                 cached_subfolders,
@@ -1449,7 +1448,7 @@ pub(super) struct PreparedIndexInput {
     pub(super) watch_roots: Vec<PathBuf>,
     pub(super) folder_path: PathBuf,
     pub(super) is_generated: bool,
-    pub(super) scan_root: IndexScan,
+    pub(super) scan_root: std::sync::Arc<IndexScan>,
     pub(super) folded: HashSet<String>,
     pub(super) cached_root: Option<(Vec<FolderChild>, u64, bool)>,
     pub(super) cached_subfolders: HashMap<String, (Vec<FolderChild>, u64, bool)>,
@@ -1778,7 +1777,12 @@ pub(super) fn prepare_open_subfolders_bg(
         let entry = &scan.entries[i];
         let explicit_idx = explicit_folder_index_name(&entry.href);
         let s_key = status_check_key(owner_folder, &entry.href);
-        let (child, missing, is_folder) = match_entry(entry, &s_key, Some(st.info), sub_info, nested);
+        let matched = match_entry(entry, &s_key, Some(st.info), sub_info, nested);
+        let (child, missing, is_folder) = (
+            matched.child,
+            matched.state == EntryMatchState::Missing,
+            matched.is_folder,
+        );
         let child = child.cloned();
         let can_follow_sub = is_folder
             && child.is_some()

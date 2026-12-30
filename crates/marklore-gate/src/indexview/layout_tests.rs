@@ -2728,4 +2728,98 @@ mod suite {
             }
         });
     }
+
+    #[test]
+    fn ambiguous_entry_shows_hint_and_does_not_open() {
+        let folder = PathBuf::from("AmbigFolder");
+        let children: Vec<FolderChild> = ["Dup.md", "dup.md"]
+            .into_iter()
+            .map(|name| FolderChild {
+                name: name.into(),
+                path: folder.join(name),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            })
+            .collect();
+        let mut view = view_of(&folder, children);
+        let deep_key = super::super::load::status_check_key(&folder, "Sub/DUP.md");
+        super::super::load::apply_status_check_outcomes(
+            view.folder.as_mut().unwrap(),
+            vec![super::super::load::StatusCheckOutcome {
+                key: deep_key,
+                probe: super::super::TargetProbe::Ambiguous,
+                via_link: false,
+                linked: None,
+            }],
+            None,
+        );
+        let text = "- [Ambig](DUP.md)\n- [Deep](Sub/DUP.md)\n- [Exact](Dup.md)\n".to_string();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<crate::editor::OpenTarget>::new()));
+        let opened_sub = opened.clone();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = test_editor(folder.join("_目录.md"), &text, cx);
+            ed.update(cx, |e, cx| {
+                e.modes.mode = Mode::Read;
+                e.index_view = Some(view);
+                super::super::load::sync_index_view(e, cx);
+            });
+            cx.subscribe(&ed, move |_, _, ev, _| {
+                if let crate::editor::EditorEvent::Open { target, .. } = ev {
+                    opened_sub.borrow_mut().push(target.clone());
+                }
+            })
+            .detach();
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        let (ambig_id, deep_id, exact_id) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ambig = entry(e, "Ambig");
+            assert!(ambig.ambiguous && !ambig.missing);
+            assert!(ambig.child_path.is_none());
+            assert_eq!(
+                super::super::render::entry_display_title(ambig),
+                crate::indexrow::ambiguous_row_title("Ambig")
+            );
+            let deep = entry(e, "Deep");
+            assert!(deep.ambiguous && !deep.missing);
+            assert!(deep.child_path.is_none());
+            assert_eq!(
+                super::super::render::entry_display_title(deep),
+                crate::indexrow::ambiguous_row_title("Deep")
+            );
+            let exact = entry(e, "Exact");
+            assert!(!exact.ambiguous && !exact.missing);
+            assert_eq!(exact.child_path.as_ref(), Some(&PathBuf::from("AmbigFolder").join("Dup.md")));
+            (ambig.ix_id.clone(), deep.ix_id.clone(), exact.ix_id.clone())
+        });
+
+        for (id, want_opens) in [(ambig_id, 0), (deep_id, 0), (exact_id, 1)] {
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    let ix = e.index_view.as_mut().unwrap();
+                    ix.focused_ix_id = Some(id.clone());
+                    ix.focused_action = None;
+                    super::super::slots::handle_index_activate(
+                        e,
+                        false,
+                        crate::editor::OpenDisposition::Default,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            vcx.run_until_parked();
+            assert_eq!(opened.borrow().len(), want_opens, "row {id}");
+        }
+    }
 }

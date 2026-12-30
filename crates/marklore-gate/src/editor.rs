@@ -2173,7 +2173,7 @@ impl Editor {
             field.retry(cx);
         }
         if let Some(f) = follow && self.is_index_view() {
-            let scan = std::rc::Rc::new(marklore_core::index_list::scan_index(&self.written_text()));
+            let scan = crate::indexview::current_scan(self);
             if let Some(field) = self.index_title.as_mut() {
                 field.follow_rename(&scan, &f);
             }
@@ -2183,7 +2183,7 @@ impl Editor {
 
     pub(crate) fn relocate_title(
         &mut self,
-        scan: Option<&std::rc::Rc<marklore_core::index_list::IndexScan>>,
+        scan: Option<&std::sync::Arc<marklore_core::index_list::IndexScan>>,
         edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
         cx: &mut Context<Self>,
     ) {

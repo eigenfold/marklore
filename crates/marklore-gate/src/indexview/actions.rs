@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf, is_separator};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
@@ -17,12 +18,12 @@ use crate::theme;
 use super::*;
 use super::title::Submission;
 
-pub(super) fn current_scan(ed: &Editor) -> Rc<IndexScan> {
+pub(crate) fn current_scan(ed: &Editor) -> Arc<IndexScan> {
     let text = ed.written_text();
     if let Some(ix) = &ed.index_view && ix.scan.source == text {
         return ix.scan.clone();
     }
-    Rc::new(index_list::scan_index(&text))
+    Arc::new(index_list::scan_index(&text))
 }
 
 pub(super) fn apply_index_edit(this_ed: &mut Editor,
@@ -1295,14 +1296,14 @@ pub(super) fn lead_title_edit(
     cx: &mut Context<Editor>,
 ) {
     if this_ed.title_edit().is_some() {
-        let now = Rc::new(index_list::scan_index(&this_ed.written_text()));
+        let now = current_scan(this_ed);
         this_ed.relocate_title(Some(&now), Some((before, change)), cx);
     }
 }
 
 pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if this_ed.title_edit().is_some() {
-        let scan = this_ed.is_index_view().then(|| Rc::new(index_list::scan_index(&this_ed.written_text())));
+        let scan = this_ed.is_index_view().then(|| current_scan(this_ed));
         this_ed.relocate_title(scan.as_ref(), None, cx);
     }
 }

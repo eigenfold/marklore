@@ -99,6 +99,7 @@ pub(super) fn relocate_batch_or_rollback(
         if let Err(e) = relocate_path_checked(src, dst, exp_id.as_ref()) {
             let mut stopped = WriteDrift {
                 file: file_label(src),
+                reason: None,
                 report: RollbackReport::default(),
                 rolled_back_ids: Vec::new(),
                 remaining_writes: Vec::new(),
@@ -179,8 +180,10 @@ pub(super) fn write_prepared_disk_chunks<'a>(
 /// before it are put back (`roll_back_writes`), the rest never made, and the
 /// caller puts back its moves (`roll_back_moves`).
 pub(super) struct WriteDrift {
-    /// The file found changed.
+    /// The file where writing stopped.
     pub(super) file: String,
+    /// Non-drift write error message, or `None` when another program changed the file.
+    pub(super) reason: Option<String>,
     pub(super) report: RollbackReport,
     /// The identities the files put back took.
     pub(super) rolled_back_ids: Vec<(PathBuf, Option<FileIdentity>)>,
@@ -188,14 +191,16 @@ pub(super) struct WriteDrift {
     pub(super) remaining_writes: Vec<FileRewriteRecord>,
 }
 
-/// Puts back the writes in `written` (latest first) after `file` drifted:
+/// Puts back the writes in `written` (latest first) after `file` failed:
 /// one already changed again by another program is left as it is.
 pub(super) fn roll_back_writes(
     file: String,
+    reason: Option<String>,
     written: &[(&PreparedDiskWrite, FileRewriteRecord)],
 ) -> WriteDrift {
     let mut drift = WriteDrift {
         file,
+        reason,
         report: RollbackReport::default(),
         rolled_back_ids: Vec::new(),
         remaining_writes: Vec::new(),
@@ -301,15 +306,24 @@ impl std::fmt::Display for BatchError {
     }
 }
 
-/// `batch_error` after a file was found changed by another program.
+/// `batch_error` after a file was found changed by another program or a
+/// coupled write failed.
 pub(super) fn drift_error(
-    drift: WriteDrift,
+    mut drift: WriteDrift,
     remaining: (Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>),
     last_move_path: Option<&Path>,
     prev_last_move: Option<Vec<u8>>,
     partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
 ) -> BatchError {
-    let (reason, undone) = (t("文件在写入前变化"), t("关联文件刚被修改，请重试"));
+    let err = drift.reason.take();
+    let undone_io;
+    let (reason, undone) = match err.as_deref() {
+        Some(msg) => {
+            undone_io = format!("{}: {msg}", drift.file);
+            (msg, undone_io.as_str())
+        }
+        None => (t("文件在写入前变化"), t("关联文件刚被修改，请重试")),
+    };
     batch_error(drift, reason, undone, remaining, last_move_path, prev_last_move, partial_undo)
 }
 
@@ -371,10 +385,15 @@ pub(super) fn apply_prepared_disk_writes(
     };
     let mut written: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
     for (ix, (w, result)) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write).enumerate() {
-        if matches!(&result, Err(ReplaceCheckedError::Drifted(_))) || (result.is_err() && ix < together) {
-            return Err(roll_back_writes(file_label(&w.now_path), &written));
-        }
-        let rec_res = result.map(Some).map_err(ReplaceCheckedError::into_message);
+        let rec_res = match result {
+            Err(ReplaceCheckedError::Drifted(_)) => {
+                return Err(roll_back_writes(file_label(&w.now_path), None, &written));
+            }
+            Err(ReplaceCheckedError::Io(msg)) if ix < together => {
+                return Err(roll_back_writes(file_label(&w.now_path), Some(msg), &written));
+            }
+            other => other.map(Some).map_err(ReplaceCheckedError::into_message),
+        };
         if let Some(rec) = kept(&mut out.failed, &w.now_path, rec_res) {
             written.push((w, rec.clone()));
             if w.counts_as_link_rewrite {
@@ -561,9 +580,11 @@ fn plan_move_inner(
         let destinations = std::mem::take(&mut parsed.destinations);
         (index_list::from_parse(text, parsed), destinations)
     });
+    let from_dir_names = folders.names(&from_dir);
+    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
     let tree = source_page
         .as_ref()
-        .map(|(scan, _)| index_text::subtree_in(scan, &name))
+        .map(|(scan, _)| index_text::subtree_in(scan, &from_names, Some(&from_dir_names), &name))
         .unwrap_or_default();
 
     let mut pages = Vec::new();
@@ -851,6 +872,8 @@ pub(super) fn execute_library_move_inner(
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let from_idx_opt = find_index_in(&mut folders, &plan.from_dir);
     let to_idx_opt = find_index_in(&mut folders, &plan.to_dir);
+    let from_dir_names = folders.names(&plan.from_dir);
+    let to_dir_names = folders.names(&plan.to_dir);
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut unchecked = Vec::new();
     let mut prepare_index = |path: &Path, transform: &mut dyn FnMut(&str) -> Option<String>| -> Result<(), String> {
@@ -869,25 +892,32 @@ pub(super) fn execute_library_move_inner(
     };
     // Both index changes are part of the same undo batch. If the receiving
     // page cannot accept an item, its listing stays with its original body.
+    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
     let source = plan.source_page.as_ref().zip(from_idx_opt.as_ref())
         .and_then(|((scan, dests), path)| {
-            Some((scan, dests, path, index_list::entry_of(&scan.entries, &plan.name)?))
+            Some((scan, dests, path, from_names.entry_of(&scan.entries, &plan.name)?))
         });
     let paths: Vec<_> = moves_str.iter()
         .map(|(a, b)| (split_str_path(a), split_str_path(b))).collect();
     let mut cut = None;
     if let Some(to) = &to_idx_opt {
+        let dest_names = FolderNames::new(
+            to_dir_names.iter().map(String::as_str).chain(items.iter().map(|i| i.name.as_str())),
+        );
+        let moving: HashMap<usize, &str> = items
+            .iter()
+            .filter_map(|i| Some((from_names.find(&i.name)?, i.name.as_str())))
+            .collect();
         prepare_index(to, &mut |text| {
             let Some((scan, dests, from, root)) = source else {
-                return insert_entry(text, &plan.name, plan.directory, None, None);
+                return insert_entry_in(text, &dest_names, &plan.name, plan.directory, None, None);
             };
-            let names = FolderNames::new(items.iter().map(|i| i.name.as_str()));
             let old = split_str_path(&from.to_string_lossy());
             let old_dir = dir_of(&from.to_string_lossy());
             let new_dir = dir_of(&to.to_string_lossy());
             let key = path_key(&to.to_string_lossy());
             let (left, right) = index_list::transfer_entry(
-                scan, &index_list::scan_index(text), root, &names, dests,
+                scan, &index_list::scan_index(text), root, &from_names, &moving, &dest_names, dests,
                 |raw, kind| link_rewrite::rewrite_destination(
                     raw, kind, &old, &old_dir, Some(&new_dir), &paths, &twins, &key, None,
                 ),
@@ -1919,14 +1949,18 @@ pub(super) fn trash_entry_in(
 
     if !is_index_name(&name) {
         if let Some(index) = find_index(&parent) {
+            let dir_names = Listings::default().names(&parent);
+            let names = FolderNames::new(
+                dir_names.iter().map(String::as_str).chain(std::iter::once(name.as_str())),
+            );
             let idx_key = path_key(&index.path.to_string_lossy());
             if let Some(dtext) = drafts.get(&idx_key) {
-                if let Some(next) = remove_entry(dtext, &name) {
+                if let Some(next) = remove_entry_in(dtext, &names, &name) {
                     let draft = DraftPatch::from_texts(index.path, dtext.clone(), next);
                     return Ok(ParentIndexChange { draft: Some(draft), ..Default::default() });
                 }
             } else if let Ok(Some(rewritten)) =
-                rewrite_selected_index(index, backups, |t| remove_entry(t, &name))
+                rewrite_selected_index(index, backups, |t| remove_entry_in(t, &names, &name))
             {
                 return Ok(rewritten);
             }

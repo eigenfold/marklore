@@ -232,8 +232,8 @@ fn finish(scan: &IndexScan, mut lines: Vec<Row>, focus: Option<usize>) -> Option
     let mut next = HashMap::new();
     let mut siblings = HashMap::new();
     for (k, row) in lines.iter().enumerate().rev() {
-        if row.head.is_none() && row.owner.is_none() && !row.text.trim().is_empty() {
-            siblings.clear();
+        if row.head.is_none() && !row.text.trim().is_empty() {
+            siblings.remove(&row.owner);
         }
         if let Some(head) = &row.head
             && let Some((indent, placed)) = siblings.insert(row.owner, (head.column(), row.placed))
@@ -285,10 +285,13 @@ fn finish(scan: &IndexScan, mut lines: Vec<Row>, focus: Option<usize>) -> Option
             out.push_str(&head.lead);
             out.push_str(&head.marker);
             out.push_str(&head.gap);
-        } else if let Some((old, now)) = parent {
-            move_prefix(&mut row.text, old, now);
-        } else if !row.text.trim().is_empty() {
-            last_sibling.clear();
+        } else {
+            if let Some((old, now)) = parent {
+                move_prefix(&mut row.text, old, now);
+            }
+            if !row.text.trim().is_empty() {
+                last_sibling.remove(&row.owner);
+            }
         }
         paragraph = row.paragraph.then_some(para_owner);
         previous = Some(row.id);
@@ -299,6 +302,31 @@ fn finish(scan: &IndexScan, mut lines: Vec<Row>, focus: Option<usize>) -> Option
     let change = difference(&scan.source, &out)?;
     let entry_map = EntryMap { forward, after_len };
     Some(IndexEdit { text: out, change, line: focus, entry_map })
+}
+
+/// Marks the lines owned by entry `i` itself (its heading line and its
+/// continuations, never lines inside a child entry). Blank lines between
+/// children that stay behind are left unmarked so they stay with those
+/// children.
+fn mark_own_lines(
+    scan: &IndexScan,
+    i: usize,
+    stays: impl Fn(usize) -> bool,
+    marked: &mut [bool],
+) {
+    let entry = &scan.entries[i];
+    marked[entry.line] = true;
+    let mut saw_kept = false;
+    for (range, child) in scan.body_ranges(i) {
+        let kept = child.is_some_and(&stays);
+        let between = saw_kept && kept;
+        for k in range {
+            marked[k] = !between || !scan.lines[k].text.trim().is_empty();
+        }
+        if kept {
+            saw_kept = true;
+        }
+    }
 }
 
 impl IndexScan {
@@ -357,20 +385,19 @@ impl IndexScan {
 
     pub fn remove_at(&self, i: usize) -> Option<IndexEdit> {
         let entry = self.entries.get(i)?;
+        let parent = self.layout[entry.line].item.as_ref()?.parent;
         let mut lines = rows(self);
         let mut removed = vec![false; lines.len()];
-        removed[entry.line] = true;
+        mark_own_lines(self, i, |_| true, &mut removed);
         for (range, child) in self.body_ranges(i) {
-            let between = child.is_some() && child != entry.children.first().copied();
             for k in range {
-                removed[k] = !between || !self.lines[k].text.trim().is_empty();
                 if !removed[k] {
-                    lines[k].owner = None;
+                    lines[k].owner = parent;
                 }
             }
             if let Some(child) = child {
                 let row = &mut lines[self.entries[child].line];
-                row.owner = self.layout[entry.line].item.as_ref()?.parent;
+                row.owner = parent;
                 row.placed = true;
                 let head = row.head.as_mut()?;
                 head.place(entry.lead.clone(), head.marker.clone(), None);
@@ -432,7 +459,9 @@ pub(crate) fn transfer_entry(
     source: &IndexScan,
     dest: &IndexScan,
     root: usize,
-    names: &FolderNames,
+    source_names: &FolderNames,
+    moving_files: &HashMap<usize, &str>,
+    dest_names: &FolderNames,
     destinations: &[DestMatch],
     rewrite: impl Fn(&str, DestKind) -> Option<String>,
 ) -> Option<(String, String)> {
@@ -441,18 +470,29 @@ pub(crate) fn transfer_entry(
     let spot = append_spot(dest, &mut target, None)?;
     let base = target.len();
     let mut from = rows(source);
-    let mut take = vec![false; from.len()];
+    let last = last_under(source, root);
+    let mut move_entry = vec![false; source.entries.len()];
     let mut accepted = HashSet::new();
-    for item in &source.entries[root..=last_under(source, root)] {
+    for item in &source.entries[root..=last] {
         let moving = match item.name.as_deref() {
-            Some(name) => names.find(name).is_some_and(|i| accepted.insert(i))
-                && entry_of(&dest.entries, name).is_none(),
-            None => take[source.entries[item.parent?].line],
+            Some(name) => source_names
+                .find(name)
+                .and_then(|src_id| moving_files.get(&src_id).copied().map(|file| (src_id, file)))
+                .is_some_and(|(src_id, file)| {
+                    dest_names.entry_of(&dest.entries, file).is_none() && accepted.insert(src_id)
+                }),
+            None => move_entry[item.parent?],
         };
         if item.index == root && !moving {
             return None;
         }
-        take[item.line..=item.end_line].fill(moving);
+        move_entry[item.index] = moving;
+    }
+    let mut take = vec![false; from.len()];
+    for item in &source.entries[root..=last] {
+        if move_entry[item.index] {
+            mark_own_lines(source, item.index, |child| !move_entry[child], &mut take);
+        }
     }
     // Resolve relative images and other destinations at their original
     // offsets, before any change of indentation or line endings.
@@ -491,6 +531,9 @@ pub(crate) fn transfer_entry(
         } else {
             kept.push(row);
         }
+    }
+    while block.len() > 1 && block.last().is_some_and(|r| r.head.is_none() && r.text.trim().is_empty()) {
+        block.pop();
     }
     put(&mut target, spot, block);
     if !dest.runs.is_empty() && !dest.source.ends_with(['\n', '\r']) {

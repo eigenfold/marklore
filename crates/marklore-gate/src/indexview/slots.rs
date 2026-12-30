@@ -436,10 +436,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     }
                 }
             }
-            let (child, missing, direct_folder) = match_entry(entry, &s_key, ctx.info, sub_info, nested);
+            let matched = match_entry(entry, &s_key, ctx.info, sub_info, nested);
+            let child = matched.child;
+            let missing = matched.state == EntryMatchState::Missing;
+            let ambiguous = matched.state == EntryMatchState::Ambiguous;
+            let direct_folder = matched.is_folder;
             // A folder linked deeper than a direct child (`a/b/_目录.md`): its
             // display name, once the status check has loaded it (#T308).
-            let deep_folder = (is_local && child.is_none() && !missing)
+            let deep_folder = (is_local && child.is_none() && !missing && !ambiguous)
                 .then(|| ctx.info.and_then(|inf| inf.linked(&s_key)))
                 .flatten();
             let is_folder = deep_folder.is_some() || direct_folder;
@@ -606,6 +610,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 excerpt_key,
                 is_folder,
                 missing,
+                ambiguous,
                 can_create_missing,
                 can_unify,
                 expandable,
@@ -616,7 +621,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 own_folder,
                 child_path: child
                     .map(|c| c.path.clone())
-                    .or_else(|| resolved_target.filter(|_| !missing && !is_folder).map(Path::to_path_buf)),
+                    .or_else(|| resolved_target.filter(|_| !missing && !ambiguous && !is_folder).map(Path::to_path_buf)),
                 child_name: child.map(|c| c.name.clone()),
                 owner_folder: owner_folder.to_path_buf(),
                 first_top_in_run,
@@ -789,6 +794,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 excerpt_key,
                 is_folder,
                 missing: false,
+                ambiguous: false,
                 can_create_missing: false,
                 can_unify: false,
                 expandable,
@@ -1913,7 +1919,7 @@ pub(super) fn handle_index_activate(
         } else {
             match slot {
                 IndexSlot::Entry(row) => {
-                    if row.missing || alt_enter {
+                    if row.missing || row.ambiguous || alt_enter {
                         return;
                     }
                     Activate::OpenEntry {
