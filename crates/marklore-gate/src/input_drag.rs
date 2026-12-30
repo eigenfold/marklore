@@ -1117,7 +1117,12 @@ mod tests {
                     Editor::from_text("empty.md".into(), text, None, style, "test-empty", crate::settings::BODY_SIZE_DEFAULT, Default::default(), cx)
                 });
                 cx.simulate_resize(size(px(600.0), px(0.0)));
-                cx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+                cx.update(|w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(mode, w, cx);
+                        e.clear_reading_pin();
+                    })
+                });
                 cx.run_until_parked();
                 cx.update(|w, cx| w.draw(cx).clear(cx));
                 let (top0, vh) = cx.update(|_, cx| {
@@ -1132,7 +1137,19 @@ mod tests {
                 });
                 assert_eq!(vh, px(0.0), "empty-view {mode:?} viewport height is 0");
                 drag(cx, point(px(40.0), px(0.0)), point(px(40.0), px(40.0)));
-                assert_eq!(frame(cx, 16), 0, "empty-view {mode:?}: no edge frame");
+                // Other work may ask for frames here, so look at the held edge itself.
+                let edge_held = |cx: &mut VisualTestContext| {
+                    cx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        match mode {
+                            Mode::Source => e.modes.source.as_ref().unwrap().read(cx).has_edge_drag(),
+                            _ => e.autoscroll.is_some(),
+                        }
+                    })
+                };
+                assert!(!edge_held(cx), "empty-view {mode:?}: no edge scroll");
+                frame(cx, 16);
+                assert!(!edge_held(cx), "empty-view {mode:?}: no edge scroll after a frame");
                 let top_after = cx.update(|_, cx| {
                     let e = ed.read(cx);
                     match mode {
@@ -1799,8 +1816,27 @@ mod tests {
         let higher = point(view.left() + px(100.0), view.top() + px(120.0));
         let m = Modifiers::default();
         cx.simulate_mouse_move(near_bottom, None, m);
-        cx.simulate_mouse_down(near_bottom, Left, m);
-        cx.simulate_mouse_move(higher, Left, m);
+        // Both in one update: the window draws again as soon as an update ends.
+        cx.update(|w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: Left,
+                    position: near_bottom,
+                    modifiers: m,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            w.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: higher,
+                    pressed_button: Some(Left),
+                    modifiers: m,
+                }),
+                cx,
+            );
+        });
         cx.update(|w, cx| w.draw(cx).clear(cx));
         cx.run_until_parked();
         let top_after = cx.update(|_, cx| ed.read(cx).modes.source.as_ref().unwrap().read(cx).list.logical_scroll_top());
@@ -1814,7 +1850,8 @@ mod tests {
 
         // Rare 4: moving horizontally while outside the bottom edge before paint samples the latest X.
         {
-            let text: String = (0..120).map(|i| format!("alpha beta gamma delta epsilon zeta {i}\n\n")).collect();
+            // One paragraph of many lines: the edge never falls into a gap between blocks.
+            let text = "alpha beta gamma delta epsilon zeta ".repeat(400);
             let mut app = TestAppContext::single();
             app.update(|cx| cx.set_reduce_motion(true));
             let (ed, cx) = app.add_window_view(move |_, cx| {
@@ -1827,16 +1864,14 @@ mod tests {
                 ed.update(cx, |e, cx| {
                     e.set_mode(Mode::Edit, w, cx);
                     e.clear_reading_pin();
-                    e.list.scroll_to(gpui::ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                    e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(600.0) });
                     cx.notify();
                 });
             });
             cx.run_until_parked();
             cx.update(|w, cx| w.draw(cx).clear(cx));
-            let (from, view) = cx.update(|_, cx| {
-                let e = ed.read(cx);
-                (visible_editor_para(e), e.effective_drag_viewport())
-            });
+            let view = cx.update(|_, cx| ed.read(cx).effective_drag_viewport());
+            let from = view.center();
             let left_out = point(view.left() + px(24.0), view.bottom() + px(80.0));
             let right_out = point(view.left() + px(260.0), view.bottom() + px(80.0));
             // Control: step and draw at left_out.
@@ -1850,14 +1885,27 @@ mod tests {
             cx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     e.clear_reading_pin();
-                    e.list.scroll_to(gpui::ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                    e.anchor = None;
+                    e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(600.0) });
                     cx.notify();
                 });
                 w.draw(cx).clear(cx);
             });
             drag(cx, from, left_out);
-            frame(cx, 16);
-            cx.simulate_mouse_move(right_out, Left, Modifiers::default());
+            cx.executor().advance_clock(Duration::from_millis(16));
+            // Both in one update: the window draws again as soon as an update ends.
+            cx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                assert!(ed.read(cx).drag_state().pending_drag_sample.is_some(), "Rare 4: a sample waits for the draw");
+                w.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: right_out,
+                        pressed_button: Some(Left),
+                        modifiers: Modifiers::default(),
+                    }),
+                    cx,
+                );
+            });
             cx.update(|w, cx| w.draw(cx).clear(cx));
             cx.run_until_parked();
             let right_at = cx.update(|_, cx| ed.read(cx).caret.at);

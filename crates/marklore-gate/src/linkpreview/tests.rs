@@ -2738,7 +2738,13 @@ mod suite {
                 vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
                 scroll_mid(vcx);
                 open_popups(vcx, 40);
-                let top_before = vcx.update(|_, cx| list_top(&ed.read(cx).list));
+                let caret_row = |e: &crate::editor::Editor| {
+                    e.list.bounds_for_item(40).expect("the caret's row is on screen").top()
+                };
+                let (top_before, caret_before) = vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    (list_top(&e.list), caret_row(e))
+                });
                 send_scroll(vcx, pos, row.ctrl, row.delta);
                 vcx.update(|_, cx| {
                     let e = ed.read(cx);
@@ -2757,7 +2763,13 @@ mod suite {
                         crate::smooth_scroll::CtrlWheel::Zoom(step) => {
                             let want_size = (default_size as i16 + step) as u16;
                             assert_eq!(e.body_size, want_size, "body {}: size stepped", row.case);
-                            assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
+                            // The rows above grow or shrink; the line with the caret stays where it is.
+                            let caret_after = caret_row(e);
+                            assert!(
+                                (caret_after - caret_before).abs() < px(3.0),
+                                "body {}: the caret's line stays: {caret_before} -> {caret_after}",
+                                row.case
+                            );
                             assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after zoom", row.case);
                         }
                     }
@@ -4125,12 +4137,21 @@ mod suite {
                         cx,
                     );
                 }
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        // The newest tab has been brought into view; back to the first one.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
                 s.tab_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             });
             w.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tab_scroll.offset().x), px(0.0), "tab bar: starts at the first tab");
         let tab_pos = vcx.update(|_, cx| shell.read(cx).tab_scroll.bounds().center());
         crate::smooth_scroll::clear_touchpad_memory_for_test();
         send(vcx, tab_pos, true, ScrollDelta::Pixels(point(px(0.0), px(-40.0))));

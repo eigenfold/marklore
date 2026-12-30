@@ -1299,6 +1299,10 @@ mod suite {
         for name in ["one.md", "two.md"] {
             std::fs::write(lib.join(name), "# Note\n\ntext\n").unwrap();
         }
+        // Enough rows below them for the list to scroll.
+        for i in 0..60 {
+            std::fs::write(lib.join(format!("z-{i:02}.md")), "# Note\n").unwrap();
+        }
         let lib = lib.canonicalize().unwrap_or(lib);
         let (one, two) = (lib.join("one.md"), lib.join("two.md"));
 
