@@ -6298,13 +6298,14 @@ mod suite {
                 // Case 1: blank line between two staying children stays with them.
                 let root = dir.join(format!("between-{tag}"));
                 let before = format!("- [A](A.md){eol}  - [B](B.md){eol}{eol}  - [C](C.md){last}");
-                let target = format!("- [D](D.md){last}");
+                // Two lines, so that the page itself says which line end it uses.
+                let target = format!("- [E](E.md){eol}- [D](D.md){last}");
                 write_tree(&root, &[("A.md", "# A"), ("B.md", "# B"), ("C.md", "# C"), ("SUMMARY.md", &before), ("Sub/SUMMARY.md", &target)]);
                 let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
                 let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
                 let moved = execute_library_move_with_undo(scope, &plan, false, false, &drafts, &backups, None).unwrap();
                 let want_left = format!("- [B](B.md){eol}{eol}- [C](C.md){last}");
-                let want_right = format!("- [D](D.md){eol}- [A](A.md){last}");
+                let want_right = format!("- [E](E.md){eol}- [D](D.md){eol}- [A](A.md){last}");
                 assert_eq!(fs::read(root.join("SUMMARY.md")).unwrap(), want_left.as_bytes(), "between left {tag}");
                 assert_eq!(fs::read(root.join("Sub/SUMMARY.md")).unwrap(), want_right.as_bytes(), "between right {tag}");
                 let (_, skipped) = test_undo(&moved.undo.unwrap(), &drafts, &backups).unwrap();

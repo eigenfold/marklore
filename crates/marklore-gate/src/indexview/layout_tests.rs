@@ -2744,18 +2744,8 @@ mod suite {
                 page_count: None,
             })
             .collect();
-        let mut view = view_of(&folder, children);
+        let view = view_of(&folder, children);
         let deep_key = super::super::load::status_check_key(&folder, "Sub/DUP.md");
-        super::super::load::apply_status_check_outcomes(
-            view.folder.as_mut().unwrap(),
-            vec![super::super::load::StatusCheckOutcome {
-                key: deep_key,
-                probe: super::super::TargetProbe::Ambiguous,
-                via_link: false,
-                linked: None,
-            }],
-            None,
-        );
         let text = "- [Ambig](DUP.md)\n- [Deep](Sub/DUP.md)\n- [Exact](Dup.md)\n".to_string();
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<crate::editor::OpenTarget>::new()));
         let opened_sub = opened.clone();
@@ -2780,6 +2770,29 @@ mod suite {
         vcx.simulate_resize(size(px(900.0), px(400.0)));
         vcx.run_until_parked();
         let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        // The page has asked the disk, which has no such folder. Now the disk answers with two files.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().unwrap();
+                let info = ix.folder.as_mut().unwrap();
+                info.version += 1;
+                super::super::load::apply_status_check_outcomes(
+                    info,
+                    vec![super::super::load::StatusCheckOutcome {
+                        key: deep_key,
+                        probe: super::super::TargetProbe::Ambiguous,
+                        via_link: false,
+                        linked: None,
+                    }],
+                    None,
+                );
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
 
         let (ambig_id, deep_id, exact_id) = vcx.update(|_, cx| {
             let e = ed.read(cx);
