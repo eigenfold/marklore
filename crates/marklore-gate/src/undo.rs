@@ -82,19 +82,15 @@ impl Default for UndoLog {
 }
 
 impl UndoLog {
-    pub(crate) fn with_fresh_doc(doc: &Document, fresh: bool, doc_rev: u64) -> Self {
+    pub(crate) fn with_doc(doc: &Document, doc_rev: u64) -> Self {
         let log = Self::default();
-        log.init_shadow(doc, fresh, doc_rev);
+        log.init_shadow(doc, doc_rev);
         log
     }
 
-    pub(crate) fn init_shadow(&self, doc: &Document, fresh: bool, doc_rev: u64) {
+    pub(crate) fn init_shadow(&self, doc: &Document, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
-        if fresh && doc.slot_count() == doc.blocks.len() {
-            st.1 = (0..doc.blocks.len()).map(SavedBlock::Origin).collect();
-        } else {
-            st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
-        }
+        st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
         st.0 = Some((doc_rev, doc.raw_inner_rev()));
     }
 
@@ -530,7 +526,7 @@ mod tests {
     fn structural_snapshots_share_untouched_blocks_and_restore_roundtrip() {
         let src = "# Title\n\nFirst para.\n\nSecond para.\n\nThird para.\n";
         let mut doc = Document::open(src);
-        let log = UndoLog::with_fresh_doc(&doc, true, 1);
+        let log = UndoLog::with_doc(&doc, 1);
         let snap0 = log.snapshot_blocks(&doc, 1);
         assert!(matches!(snap0[0], SavedBlock::Origin(0)));
         assert!(log.same_blocks(&snap0, &doc, 1));
@@ -576,7 +572,7 @@ mod tests {
     fn detach_origins_survives_document_replacement() {
         let src1 = "Old A.\n\nOld B.\n";
         let doc1 = Document::open(src1);
-        let mut log = UndoLog::with_fresh_doc(&doc1, true, 1);
+        let mut log = UndoLog::with_doc(&doc1, 1);
         log.push(Snapshot {
             blocks: log.snapshot_blocks(&doc1, 1),
             caret: at(0, 0),
@@ -594,7 +590,7 @@ mod tests {
         });
         log.detach_origins(&doc1);
         let mut doc2 = Document::open("New only.\n");
-        log.init_shadow(&doc2, true, 2);
+        log.init_shadow(&doc2, 2);
         let saved = log.past.pop().unwrap().blocks;
         log.apply_restore(&mut doc2, saved, 2);
         assert_eq!(doc2.blocks.len(), 2);
@@ -605,7 +601,7 @@ mod tests {
     fn restore_distinguishes_equal_edited_formulas_by_origin() {
         let src = "A\n\n$$a$$\n\n$$\nb\n$$\n";
         let mut doc = Document::open(src);
-        let log = UndoLog::with_fresh_doc(&doc, true, 1);
+        let log = UndoLog::with_doc(&doc, 1);
         doc.set_math_display_tex(&TextPath::top(1), "x");
         log.sync_block(&doc, 1, 2);
         doc.set_math_display_tex(&TextPath::top(2), "x");
@@ -627,7 +623,7 @@ mod tests {
         let t0 = Instant::now();
         let mut log = UndoLog::default();
         let doc1 = Document::open("# Title\n\nFirst\n\nSecond\n\nThird\n");
-        log.init_shadow(&doc1, true, 1);
+        log.init_shadow(&doc1, 1);
         log.push(Snapshot {
             blocks: log.snapshot_blocks(&doc1, 1),
             caret: at(1, 0),

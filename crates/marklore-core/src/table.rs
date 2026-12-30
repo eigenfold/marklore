@@ -555,7 +555,7 @@ impl Document {
         let text = write_table(origin.as_ref().map(|(s, t)| (s.as_str(), t)), &table);
         self.tables.insert(text.clone(), table);
         if let Some(Block::Raw { source, .. }) = self.node_mut(path) {
-            *source = text;
+            crate::edit::replace_source(source, None, &text, None);
         }
         true
     }

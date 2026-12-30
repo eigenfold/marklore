@@ -285,10 +285,6 @@ impl Block {
         Block::Raw { id: TransientId::new(), source: source.into(), kind, inner: RawInner::default() }
     }
 
-    pub fn raw_with_id(id: BlockId, source: impl Into<String>, kind: RawKind) -> Block {
-        Block::Raw { id: TransientId(id), source: source.into(), kind, inner: RawInner::default() }
-    }
-
     pub fn id(&self) -> Option<BlockId> {
         match self {
             Block::Raw { id, .. } => Some(id.0),

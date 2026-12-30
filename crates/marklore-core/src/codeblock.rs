@@ -719,7 +719,7 @@ impl Document {
             written.push('\n');
         }
         if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            *source = written;
+            crate::edit::replace_source(source, None, &written, None);
             true
         } else {
             false
@@ -789,7 +789,7 @@ impl Document {
             written.push('\n');
         }
         if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            *source = written;
+            crate::edit::replace_source(source, None, &written, None);
             true
         } else {
             false
@@ -882,23 +882,6 @@ impl Document {
         }
     }
 
-    /// Pastes plain text verbatim into a code block, normalizing CRLF/CR to `\n`.
-    pub(crate) fn paste_in_code(&mut self, caret: &Caret, text: &str) -> Caret {
-        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-        let Some(mut f) = self.flat(&caret.path) else {
-            return caret.clone();
-        };
-        let at = caret.at.min(f.text.len());
-        f.insert(at, &clean);
-        self.set_flat(&caret.path, &f);
-        if self.flat(&caret.path).is_none() {
-            return Caret { path: caret.path.clone(), at: 0 };
-        }
-        Caret {
-            path: caret.path.clone(),
-            at: at + clean.len(),
-        }
-    }
 }
 
 #[cfg(test)]

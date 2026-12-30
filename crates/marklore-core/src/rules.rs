@@ -68,6 +68,9 @@ pub fn replace_range_with_marks(
     stored: Option<Marks>,
 ) -> Caret {
     let clean: String = s.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    if doc.is_code(path) || doc.is_open_raw_block(path) {
+        return doc.replace_raw_range(path, from, to, &clean);
+    }
     let Some(mut f) = doc.flat(path) else {
         return Caret { path: path.clone(), at: from };
     };

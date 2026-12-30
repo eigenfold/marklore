@@ -2415,6 +2415,49 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn raw_identity_across_image_and_column_resizes() {
+        let rows = include!("../../marklore-core/tests/fixtures/rules/raw-identity.rs");
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|w, cx| {
+            for &(op, left, cut, right, _, from, to) in rows {
+                if !matches!(op, "image" | "columns") {
+                    continue;
+                }
+                let note = format!("{left}{cut}{right}");
+                let editor = crate::editor::state_tests::test_editor("layout.md".into(), &note, cx);
+                editor.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let p = TextPath::top(0);
+                    if op == "columns" {
+                        // While editing HTML locally it can still be a raw block.
+                        let raw = Block::raw(note.as_str(), marklore_core::RawKind::Html);
+                        e.replace_doc(marklore_core::Document::from_blocks(vec![raw]));
+                    }
+                    e.toggle_html_details(&p, from, false, cx);
+                    let code = |e: &Editor| {
+                        let texts = e.doc.raw_texts(&p).unwrap();
+                        let slot = texts.in_order()
+                            .find(|(_, t)| t.kind == marklore_core::rawview::HtmlSlotKind::Code).unwrap().0;
+                        marklore_core::Document::raw_html_path(&p, slot)
+                    };
+                    let card = code(e);
+                    assert!(e.set_code_wrapped(&card, false));
+                    if op == "columns" {
+                        let edit = imglayout::set_column_shares(&e.doc, 0, 0, [65.0, 35.0]);
+                        assert!(e.apply_image_layout(edit, cx));
+                    } else {
+                        let at = ImagePlace { line: TextPath::top(1), index: 0 };
+                        assert!(e.resize_image(at, Some("50%".into()), cx));
+                    }
+                    assert!(e.doc.html_details_is_open(&p, to.unwrap(), false));
+                    assert!(!e.is_code_wrapped(&code(e)));
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_painted_fold_image_is_selectable_until_its_fold_closes() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {
