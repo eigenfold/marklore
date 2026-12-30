@@ -3280,6 +3280,7 @@ mod suite {
             name: "Sub".into(),
             directory: true,
             title: Some("Sub".into()),
+            heading: None,
             excerpt: None,
             path: folder.join("Sub"),
             page_count: Some(1),
@@ -3289,7 +3290,7 @@ mod suite {
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let opened_sub = opened.clone();
         vcx.update(|_, cx| {
-            cx.subscribe(&ed, move |_, _, ev, _| {
+            cx.subscribe(&ed, move |_, ev, _| {
                 if let crate::editor::EditorEvent::Open { target, .. } = ev {
                     opened_sub.borrow_mut().push(target.clone());
                 }
