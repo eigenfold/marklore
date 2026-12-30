@@ -311,7 +311,7 @@ fn estimate_row_with(
     let code_look = |_: &TextPath, block: &marklore_core::codeblock::CodeBlock, _: Option<marklore_core::BlockId>| {
         crate::rawdraw::codetoolbar::CodeLook::read_only(block, look.font_px, 0.0, 1.0)
     };
-    // Each block with the gap before it.
+    // Each block with the gap before it (diff/compare panes render with footnotes: None).
     let blocks = |doc: &Document, details_folds: Option<&HashMap<TextPath, bool>>, w: f32| {
         let folded = |path: &TextPath, default_folded: bool| {
             details_folds.and_then(|f| f.get(path)).copied().unwrap_or(default_folded)
@@ -319,7 +319,7 @@ fn estimate_row_with(
         let view = sections::EstimateView {
             code_look: &code_look,
             details_folded: &folded,
-            hide_footnote_defs: true,
+            hidden_footnotes: None,
         };
         doc.blocks
             .iter()
@@ -351,7 +351,7 @@ fn estimate_row_with(
     let src_view = sections::EstimateView {
         code_look: &code_look,
         details_folded: &sections::default_details_folded,
-        hide_footnote_defs: true,
+        hidden_footnotes: None,
     };
     let line = |row: &SourceRow, pill: bool| {
         let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
@@ -370,15 +370,20 @@ fn estimate_row_with(
                 if place.anchor && kind.is_none() {
                     0.0
                 } else {
+                    let revise_view = sections::EstimateView {
+                        code_look: &code_look,
+                        details_folded: &sections::default_details_folded,
+                        hidden_footnotes: (!revise.footnotes.is_empty()).then_some(revise.footnotes.as_ref()),
+                    };
                     let (pills_w, pills_h) = beside(pills(badge.map(|(_, st)| st), note.as_deref()));
                     let w = look.col_w - place.indent - pills_w;
                     let above = if item.is_none_or(|i| i == 0) { place.space_above } else { 0.0 };
                     let path = TextPath::top(*block_ix);
                     let content = match (item, &revise.doc.blocks[*block_ix].block) {
                         (Some(i), Block::List { items, .. }) => {
-                            sections::list_item_height_hint_in(items, *i, path, est, w, &src_view)
+                            sections::list_item_height_hint_in(items, *i, path, est, w, &revise_view)
                         }
-                        (_, block) => sections::block_height_hint_in(block, path, est, w, &src_view),
+                        (_, block) => sections::block_height_hint_in(block, path, est, w, &revise_view),
                     };
                     above + content.max(pills_h)
                 }

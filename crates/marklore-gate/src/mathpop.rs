@@ -386,7 +386,7 @@ impl Editor {
             want_focus: true,
             saw_focus: false,
         });
-        self.remeasure_block_keeping_reading_line(block);
+        self.note_height_row(block, true);
         cx.notify();
     }
 
@@ -415,7 +415,7 @@ impl Editor {
         });
         if preview_changed {
             let block = pop.target.path().block;
-            self.remeasure_block_keeping_reading_line(block);
+            self.note_height_row(block, true);
             cx.notify();
         }
     }
@@ -441,7 +441,7 @@ impl Editor {
                         self.caret = Caret { path: path.clone(), at: 0 };
                     }
                 }
-                self.remeasure_block_keeping_reading_line(block);
+                self.note_height_row(block, true);
                 self.active = None;
                 cx.notify();
             }
@@ -544,7 +544,7 @@ impl Editor {
             if had_made {
                 self.refresh_dirty(&self.doc.save());
             }
-            self.remeasure_block_keeping_reading_line(block);
+            self.note_height_row(block, true);
             self.active = None;
             cx.notify();
         }
@@ -565,7 +565,7 @@ impl Editor {
         if old_len != self.doc.blocks.len() {
             self.edited_range(lo, old_hi, new_hi, cx);
         } else {
-            self.remeasure_block_keeping_reading_line(block);
+            self.note_height_row(block, true);
             self.bump_rev();
             self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
             cx.notify();
@@ -617,7 +617,7 @@ impl Editor {
         self.refresh_dirty(&self.doc.save());
         self.active = None;
         if new_len != old_len {
-            self.remeasure_block_keeping_reading_line(old_block);
+            self.note_height_row(old_block, true);
             self.list.splice(old_block + 1..old_block + 1, new_len - old_len);
         }
         if crate::settings::current().formula_edit.display_uses_popover() {
@@ -637,7 +637,7 @@ impl Editor {
     pub(crate) fn drop_math_pop(&mut self) {
         if let Some(pop) = self.math_pop.take() {
             let b = pop.target.path().block;
-            self.remeasure_block_keeping_reading_line(b);
+            self.note_height_row(b, true);
         }
     }
 

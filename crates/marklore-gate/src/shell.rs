@@ -367,6 +367,8 @@ impl Shell {
 
     pub(crate) fn note_peek(&self) -> &Entity<crate::linkpreview::NotePeek> { &self.note_peek }
 
+    pub(crate) fn is_window_resizing(&self) -> bool { self.window_resize.is_active() }
+
     pub(crate) fn settings_path(&self) -> &Path { &self.settings }
 
     pub(crate) fn library_root_for(&self, path: &Path) -> Option<&Path> {
@@ -2610,12 +2612,11 @@ impl Render for Shell {
             preview_w,
             ..editor_insets
         };
-        crate::settings::set_wide_column_px(crate::settings::wide_column_in(preview_w));
         let active_ed = self.editor().cloned();
-        let split_resizing = self.split_drag.resizing;
-        self.window_resize.sync(vp_size, active_ed.as_ref(), split_resizing, cx, |s, cx| {
+        let pane_resizing = self.split_drag.resizing || self.is_library_resizing();
+        self.window_resize.sync(vp_size, active_ed.as_ref(), pane_resizing, cx, |s, cx| {
             let active = s.editor().cloned();
-            let resizing = s.split_drag.resizing;
+            let resizing = s.split_drag.resizing || s.is_library_resizing();
             s.window_resize.finish(active.as_ref(), resizing, cx);
         });
         if let Some(ed) = self.editor() {

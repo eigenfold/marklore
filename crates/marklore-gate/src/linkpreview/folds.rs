@@ -3,13 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{Context, ListAlignment, ListOffset, ListState, Pixels, Window, px};
 use marklore_core::edit::TextPath;
 
-use super::prep::{PREVIEW_HINT_COL_W, PreparedPreview, preview_height_hints_with};
+use super::prep::{PreparedPreview, preview_height_hints_for_rows, preview_last_visible};
 use super::{NotePeek, PreviewLoaded};
 use crate::motion::{self, FoldKey};
 use crate::shell_style::space;
@@ -23,42 +22,49 @@ pub(super) fn card_body_height(card_h: f32) -> f32 {
     (card_h - ui.card_header_h - ui.peek_footer_h).max(0.0)
 }
 
+/// Pending height-estimate updates collected for a preview card and flushed
+/// once per draw with the card's actual laid-out dimensions.
+#[derive(Default)]
+pub(super) struct PreviewHeightDirty {
+    all: bool,
+    viewport_h: bool,
+    rows: Vec<usize>,
+}
+
 impl PreviewLoaded {
-    /// Row `block` shows other texts now. Those folded away paint nothing that would replace them.
+    /// Marks every row of the card for height re-estimation on the next draw.
+    pub(super) fn note_all_dirty(&self) {
+        self.height_dirty.borrow_mut().all = true;
+    }
+
+    /// Row `block` shows other texts or display state now; flushed once on the next draw.
     pub(super) fn row_changed(&self, block: usize) {
         self.painted_flats.borrow_mut().keep(|b| b != block);
         if self.target_row() == Some(block) {
             self.target_bounds.set(None);
         }
-        if block < self.list.item_count() {
-            self.list.remeasure_items(block..block + 1);
-        }
+        self.height_dirty.borrow_mut().rows.push(block);
     }
 }
 
 impl NotePeek {
-    /// Current card body inner width and viewport height (`(inner_w, body_h)`).
-    pub(super) fn preview_card_metrics(&self) -> (f32, f32) {
-        let rect = if self.pinned {
-            self.session_rect.map(|r| (r.preferred.width, r.preferred.height))
-        } else {
-            self.unpinned_rect.map(|r| (r.width, r.height))
-        };
-        let (card_w, body_h) = match rect {
-            Some((w, h)) => (w, card_body_height(h)),
-            None => (
-                self.outer_bounds
-                    .get()
-                    .map(|b| f32::from(b.size.width))
-                    .unwrap_or(PREVIEW_HINT_COL_W + space::S6 * 2.0),
-                self.card_viewport_h.get(),
-            ),
-        };
-        (card_inner_width(card_w), body_h)
+    /// Initial sizing hint before the card's first laid-out frame.
+    pub(super) fn preview_initial_metrics(&self) -> (f32, f32) {
+        let card_w = self.outer_bounds.get().map_or(
+            super::prep::PREVIEW_HINT_COL_W + space::S6 * 2.0,
+            |b| f32::from(b.size.width),
+        );
+        (card_inner_width(card_w), self.card_viewport_h.get())
     }
 
-    fn loaded_heights(&self, loaded: &PreviewLoaded, rows: Range<usize>, inner_w: f32, viewport_h: f32) -> Vec<Pixels> {
-        preview_height_hints_with(
+    fn loaded_heights(
+        &self,
+        loaded: &PreviewLoaded,
+        rows: impl IntoIterator<Item = usize>,
+        inner_w: f32,
+        viewport_h: f32,
+    ) -> Vec<Pixels> {
+        preview_height_hints_for_rows(
             &loaded.doc,
             &loaded.places,
             &loaded.footnotes,
@@ -71,49 +77,73 @@ impl NotePeek {
             inner_w,
             viewport_h,
             loaded.is_footnote_preview,
+            loaded.last_visible,
             rows,
         )
     }
 
-    pub(super) fn reestimate_loaded_for(&self, inner_w: f32, viewport_h: f32) {
+    /// Flushes all pending row-height updates for the card in one pass using its
+    /// actual laid-out `(inner_w, body_h)`.
+    pub(super) fn flush_loaded_heights(&self, inner_w: f32, body_h: f32) {
         let Some(loaded) = &self.loaded else {
             return;
         };
-        let hints = self.loaded_heights(loaded, 0..loaded.doc.blocks.len(), inner_w, viewport_h);
-        loaded.estimated_inner_w.set(inner_w);
-        loaded.estimated_viewport_h.set(viewport_h);
-        crate::scrollbar::replace_item_height_hints(&loaded.list, hints);
-    }
-
-    fn reestimate_loaded_row_for(&self, block_ix: usize, inner_w: f32, viewport_h: f32) {
-        let Some(loaded) = &self.loaded else {
-            return;
-        };
-        if block_ix < loaded.list.item_count().min(loaded.doc.blocks.len()) {
-            for height in self.loaded_heights(loaded, block_ix..block_ix + 1, inner_w, viewport_h) {
-                loaded.list.remeasure_item_as(block_ix, height);
-            }
-        }
-    }
-
-    pub(super) fn reestimate_loaded_row(&self, block_ix: usize) {
-        let (inner_w, viewport_h) = self.preview_card_metrics();
-        self.reestimate_loaded_row_for(block_ix, inner_w, viewport_h);
-    }
-
-    pub(super) fn sync_loaded_estimates_for_size(&self, inner_w: f32, body_h: f32) {
-        let Some(loaded) = &self.loaded else {
-            return;
+        let (mut all, mut vp_h_dirty, mut rows) = {
+            let mut dirty = loaded.height_dirty.borrow_mut();
+            (
+                std::mem::take(&mut dirty.all),
+                std::mem::take(&mut dirty.viewport_h),
+                std::mem::take(&mut dirty.rows),
+            )
         };
         if (loaded.estimated_inner_w.get() - inner_w).abs() > 0.5 {
-            self.reestimate_loaded_for(inner_w, body_h);
+            all = true;
         } else if (loaded.estimated_viewport_h.get() - body_h).abs() > 0.5 {
+            vp_h_dirty = true;
+        }
+        let prev_lv = loaded.last_estimated_visible.replace(loaded.last_visible);
+        if prev_lv != loaded.last_visible {
+            if let Some(prev) = prev_lv {
+                rows.push(prev);
+            }
+            if let Some(cur) = loaded.last_visible {
+                rows.push(cur);
+            }
+        }
+        if !all && !vp_h_dirty && rows.is_empty() {
+            return;
+        }
+        let len = loaded.doc.blocks.len();
+        if len == 0 || loaded.list.item_count() != len {
+            return;
+        }
+        if all {
+            let hints = self.loaded_heights(loaded, 0..len, inner_w, body_h);
+            loaded.estimated_inner_w.set(inner_w);
             loaded.estimated_viewport_h.set(body_h);
+            crate::scrollbar::replace_item_height_hints(&loaded.list, hints);
+            return;
+        }
+        if vp_h_dirty {
+            loaded.estimated_viewport_h.set(body_h);
+            if let Some(lv) = loaded.last_visible {
+                rows.push(lv);
+            }
             for (ix, entry) in loaded.doc.blocks.iter().enumerate() {
                 if crate::sections::block_has_diagram(&entry.block) {
-                    self.reestimate_loaded_row_for(ix, inner_w, body_h);
+                    rows.push(ix);
                 }
             }
+        }
+        rows.retain(|&ix| ix < len);
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            return;
+        }
+        let heights = self.loaded_heights(loaded, rows.iter().copied(), inner_w, body_h);
+        for (ix, height) in rows.into_iter().zip(heights) {
+            loaded.list.remeasure_item_as(ix, height);
         }
     }
 
@@ -132,7 +162,6 @@ impl NotePeek {
             }
             loaded.row_changed(path.block);
         }
-        self.reestimate_loaded_row(path.block);
         cx.notify();
     }
 
@@ -145,7 +174,6 @@ impl NotePeek {
             }
             loaded.row_changed(path.block);
         }
-        self.reestimate_loaded_row(path.block);
         cx.notify();
     }
 
@@ -164,11 +192,10 @@ impl NotePeek {
             // Rows folded away paint nothing that would replace their texts.
             loaded.painted_flats.borrow_mut().keep(|_| false);
             loaded.target_bounds.set(None);
+            loaded.note_all_dirty();
             toggled = true;
         }
         if toggled {
-            let (inner_w, viewport_h) = self.preview_card_metrics();
-            self.reestimate_loaded_for(inner_w, viewport_h);
             cx.notify();
         }
     }
@@ -183,7 +210,6 @@ impl NotePeek {
             None
         };
         if let Some(next) = next {
-            self.reestimate_loaded_row(path.block);
             motion::fold_start(
                 cx.entity_id(),
                 self.doc_rev,
@@ -274,7 +300,7 @@ impl NotePeek {
         };
         let code_open = remap(old.code_open);
         let code_unwrapped = remap(old.code_unwrapped);
-        let (inner_w, viewport_h) = self.preview_card_metrics();
+        let (inner_w, viewport_h) = self.preview_initial_metrics();
         let full = full.for_window(
             self.preview_size as f32,
             self.style.line_height,
@@ -298,10 +324,17 @@ impl NotePeek {
                 }
             }
         }
+        let last_visible = preview_last_visible(
+            &full.bundle.doc,
+            &full.bundle.places,
+            &full.bundle.footnotes,
+            Some((&full.bundle.sections, &folded_sections)),
+            false,
+        );
         let hints = if folded_sections.is_empty() && details_folds.is_empty() {
             full.hints
         } else {
-            preview_height_hints_with(
+            preview_height_hints_for_rows(
                 &full.bundle.doc,
                 &full.bundle.places,
                 &full.bundle.footnotes,
@@ -314,6 +347,7 @@ impl NotePeek {
                 inner_w,
                 viewport_h,
                 false,
+                last_visible,
                 0..full.bundle.doc.blocks.len(),
             )
         };
@@ -349,6 +383,8 @@ impl NotePeek {
             code_unwrapped,
             estimated_inner_w: Cell::new(inner_w),
             estimated_viewport_h: Cell::new(viewport_h),
+            last_estimated_visible: Cell::new(last_visible),
+            height_dirty: RefCell::default(),
             prop_unfolded: old.prop_unfolded,
             prop_more_open: old.prop_more_open,
             target_block: full.target_block,

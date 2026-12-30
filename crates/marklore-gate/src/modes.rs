@@ -212,11 +212,13 @@ pub struct ModeState {
     pub(crate) window_live_resize: Cell<bool>,
     /// The next preview frame completes a width change and must not request another.
     pub(crate) width_follow_up: bool,
-    /// The list width last used for off-screen row height estimates.
-    pub(crate) estimated_list_w: f32,
+    /// The effective column width and badge rule last used for off-screen row height estimates.
+    pub(crate) estimated_layout: Option<ColumnLayout>,
     /// The page height last used for them: diagrams, folded code and the space
     /// under the last row depend on it.
     pub(crate) estimated_page_h: f32,
+    /// Pending height-estimate updates noted since the last frame.
+    pub(crate) height_dirty: HeightDirty,
     pub(crate) source_focus: Option<gpui::FocusHandle>,
     pub(crate) source_list: Option<gpui::ListState>,
     pub(crate) source_toolbar: Cell<(usize, bool)>,
@@ -224,6 +226,94 @@ pub struct ModeState {
     pub(crate) save_failed: bool,
     /// The reading pins of the last Edit/Read switch; written only in `set_mode`.
     return_pin: Option<ReturnPin>,
+}
+
+/// Effective text column width and badge margin rule a page was last estimated with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColumnLayout {
+    pub eff_col_w: f32,
+    pub narrow_badge: bool,
+}
+
+impl ColumnLayout {
+    pub(crate) fn differs(self, other: Self) -> bool {
+        (self.eff_col_w - other.eff_col_w).abs() > 0.5 || self.narrow_badge != other.narrow_badge
+    }
+}
+
+/// Pending height-estimate updates collected between frames and flushed once
+/// per frame in `Editor::flush_height_updates`.
+#[derive(Default)]
+pub(crate) struct HeightDirty {
+    all: bool,
+    viewport_h: bool,
+    rows: Vec<usize>,
+    ranges: Vec<Range<usize>>,
+    keep_reading_line: Option<usize>,
+    last_visible: Option<usize>,
+    last_fn_host: Option<usize>,
+}
+
+impl HeightDirty {
+    pub(crate) fn mark_all(&mut self) {
+        self.all = true;
+    }
+
+    pub(crate) fn mark_viewport_h(&mut self) {
+        self.viewport_h = true;
+    }
+
+    pub(crate) fn mark_row(&mut self, ix: usize, keep_reading_line: bool) {
+        self.rows.push(ix);
+        if keep_reading_line {
+            self.keep_reading_line.get_or_insert(ix);
+        }
+    }
+
+    pub(crate) fn mark_range(&mut self, range: Range<usize>, keep_reading_line: bool) {
+        if range.start < range.end {
+            if keep_reading_line {
+                self.keep_reading_line.get_or_insert(range.start);
+            }
+            self.ranges.push(range);
+        }
+    }
+
+    pub(crate) fn mark_rows(&mut self, rows: impl IntoIterator<Item = usize>, keep_reading_line: bool) {
+        for ix in rows {
+            self.mark_row(ix, keep_reading_line);
+        }
+    }
+
+    pub(crate) fn take_keep_reading_line(&mut self) -> Option<usize> {
+        self.keep_reading_line.take()
+    }
+
+    pub(crate) fn clear_last_visible(&mut self) {
+        self.last_visible = None;
+        self.last_fn_host = None;
+    }
+
+    pub(crate) fn set_last_visible(&mut self, last_visible: Option<usize>) -> Option<usize> {
+        std::mem::replace(&mut self.last_visible, last_visible)
+    }
+
+    pub(crate) fn set_last_fn_host(&mut self, fn_host: Option<usize>) -> Option<usize> {
+        std::mem::replace(&mut self.last_fn_host, fn_host)
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.all || self.viewport_h || !self.rows.is_empty() || !self.ranges.is_empty()
+    }
+
+    pub(crate) fn take(&mut self) -> (bool, bool, Vec<usize>, Vec<Range<usize>>) {
+        (
+            std::mem::take(&mut self.all),
+            std::mem::take(&mut self.viewport_h),
+            std::mem::take(&mut self.rows),
+            std::mem::take(&mut self.ranges),
+        )
+    }
 }
 
 /// A switch back before the view has moved lands where the earlier mode was,
@@ -276,8 +366,9 @@ impl Default for ModeState {
             page_hit: RefCell::new(None),
             window_live_resize: Cell::new(false),
             width_follow_up: false,
-            estimated_list_w: 0.0,
+            estimated_layout: None,
             estimated_page_h: 0.0,
+            height_dirty: HeightDirty::default(),
             source_focus: None,
             source_list: None,
             source_toolbar: Cell::new((0, false)),
@@ -1125,7 +1216,7 @@ impl Editor {
             }
             self.modes.last_pane = crate::editsplit::ActivePane::Preview;
         }
-        self.reestimate_rows(None, false);
+        self.note_heights_all();
         self.find_follows_view(false, window, cx);
         cx.notify();
     }
@@ -1356,7 +1447,7 @@ impl Editor {
             if to == Mode::Read {
                 self.reveal_block(top.item_ix);
             }
-            self.reestimate_rows(None, false);
+            self.note_heights_all();
             self.list.scroll_to(top);
             if self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty()) {
                 self.notify_shell_follow_disk(cx);
@@ -1505,7 +1596,7 @@ impl Editor {
                 if to == Mode::Read {
                     self.reveal_block(self.list.logical_scroll_top().item_ix);
                 }
-                self.reestimate_rows(None, false);
+                self.note_heights_all();
                 if let Some(fresh) = mode_pin {
                     let pin = back_pin.unwrap_or_else(|| fresh.clone());
                     self.modes.return_pin = Some(ReturnPin {
@@ -1630,7 +1721,7 @@ impl Editor {
                 self.active = None;
                 self.places.clear();
                 self.places_rev = 0;
-                self.list.remeasure();
+                self.note_heights_all();
             }
         }
     }
@@ -1646,9 +1737,9 @@ impl Editor {
     }
 
     pub(crate) fn settle_window_resize(&mut self, clear_list_live: bool, cx: &mut Context<Self>) {
-        self.modes.window_live_resize.set(false);
-        let _ = self.images.read(cx).set_defer_svg_raster(false);
         if clear_list_live {
+            self.modes.window_live_resize.set(false);
+            let _ = self.images.read(cx).set_defer_svg_raster(false);
             self.list.set_live_resize(false);
             self.list.pause_idle_measure(false);
             if let Some(src) = &self.modes.source {
