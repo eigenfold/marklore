@@ -10,9 +10,11 @@ use std::ops::Range;
 
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
+use crate::footnotes::FootnoteIndex;
 use crate::model::{Block, Inline, RawKind};
-use crate::rawview::{self, RawView};
 use crate::outline::is_anchor_only;
+use crate::places::{LineStarts, PlaceNeed, PlaceNode};
+use crate::rawview::{self, RawView};
 use crate::slug::{HeadingInfo, HeadingTable, opened_ranges, walk_block, walk_blocks};
 
 /// The names one element can be jumped to by: at least one is set.
@@ -161,7 +163,13 @@ fn for_each_inline_target(inlines: &[Inline], f: &mut dyn FnMut(HtmlTarget)) {
             continue;
         };
         match inline {
-            Inline::Raw { source } => for_each_target(source, f),
+            Inline::Raw { source } => {
+                // Inline footnotes are walked from `FootnoteIndex::entries` so
+                // their own blocks and depth limits apply.
+                if crate::footnotes::parse_inline_footnote(source).is_none() {
+                    for_each_target(source, f);
+                }
+            }
             Inline::Html { mark, children } => {
                 for_each_target(&mark.open, f);
                 open.push(children.iter());
@@ -199,7 +207,32 @@ fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
             return for_each_inline_target(inlines, f);
         }
         Block::Details { fold, .. } => &fold.head,
-        Block::Raw { source, kind: RawKind::Html | RawKind::Other | RawKind::IndexRun, .. } => source,
+        Block::Raw { source, kind: RawKind::Other, .. } => {
+            if crate::footnotes::is_footnote_def_source(source)
+                || crate::refdefs::is_link_ref_def_source(source)
+            {
+                return;
+            }
+            source
+        }
+        Block::Raw { source, kind: RawKind::IndexRun, .. } => source,
+        Block::Raw { source, kind: RawKind::Html, .. } => {
+            if crate::columns::parse(source).is_some()
+                && let RawView::Columns(cols) = rawview::parse(RawKind::Html, source)
+            {
+                for (_, blocks) in &cols {
+                    for block in blocks {
+                        walk_block(block, 0, |path, inner, _| {
+                            let quotes = path.steps.iter().filter(|s| matches!(s, Step::Quote(_))).count();
+                            block_targets(inner, quotes, f);
+                            None::<()>
+                        });
+                    }
+                }
+                return;
+            }
+            source
+        }
         Block::Raw { source, kind: kind @ (RawKind::Table | RawKind::Quote), .. } if source.contains('<') => {
             match rawview::parse(*kind, source) {
                 RawView::Table(table) => {
@@ -225,81 +258,188 @@ fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
     for_each_target(source, f);
 }
 
+/// One HTML jump target with the 1-based line its open tag starts on and the
+/// heading or block label resolved by core rules for the link index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedTarget {
+    pub line: u32,
+    pub target: HtmlTarget,
+    pub heading: Option<String>,
+    pub label: String,
+}
+
 /// The targets of a note with the lines (1-based) its elements begin on.
 #[derive(Debug, Clone, Default)]
 pub struct TargetLines {
     /// In reading order; the lines never go back.
-    pub targets: Vec<(u32, HtmlTarget)>,
-    /// First and last line of each top-level block that holds targets alone.
-    pub alone: Vec<(u32, u32)>,
+    pub targets: Vec<IndexedTarget>,
 }
 
 impl TargetLines {
-    /// Those of `doc`, which was opened from `src`.
-    pub fn of(doc: &Document, src: &str) -> Self {
+    /// Those of `doc`, which was opened from `src`, using pre-built `headings`
+    /// and `fn_index`.
+    pub fn of_with(
+        doc: &Document,
+        src: &str,
+        headings: &HeadingTable,
+        fn_index: &FootnoteIndex,
+    ) -> Self {
         let mut out = Self::default();
         if !src.contains('<') {
             return out;
         }
-        let starts: Vec<usize> = crate::properties::line_ranges(src).map(|(r, _)| r.start).collect();
-        let line_of = |byte: usize| starts.partition_point(|&s| s <= byte).max(1) as u32;
-        for (ix, (entry, range)) in doc.blocks.iter().zip(opened_ranges(doc, src)).enumerate() {
-            let mut written = Vec::new();
-            walk_block(&entry.block, ix, |_, block, _| {
-                for_each_block_target(block, &mut |target| written.push(target));
-                None::<()>
-            });
-            if written.is_empty() {
-                continue;
-            }
-            let text = src.get(range.clone()).unwrap_or("");
-            if is_anchor_only(&entry.block) {
-                let end = range.start + text.trim_end().len().max(1) - 1;
-                out.alone.push((line_of(range.start), line_of(end)));
-            }
-            let places = places_in_source(text);
-            let mut rest = &places[..];
-            let mut at = 0;
-            for target in written {
-                // What only looks like an element, in code, is passed over. A tag
-                // that a quote mark splits is found nowhere: it takes the place
-                // of the one before.
-                if let Some(next) = rest.iter().position(|(_, seen)| *seen == target) {
-                    at = rest[next].0;
-                    rest = &rest[next + 1..];
-                }
-                out.targets.push((line_of(range.start + at), target));
-            }
+        let line_starts = LineStarts::of(src);
+        let ranges = opened_ranges(doc, src);
+        let n = doc.blocks.len().min(ranges.len());
+        let mut heading_by_path: HashMap<&TextPath, &str> = HashMap::new();
+        for h in headings.headings() {
+            heading_by_path.insert(&h.path, h.id.as_str());
         }
+        crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            let mut found = Vec::new();
+            let mut first = 0usize;
+            while first < n {
+                let start = ranges[first].start;
+                let mut after = first + 1;
+                while after < n && ranges[after].start <= start {
+                    after += 1;
+                }
+                let from = start.min(src.len());
+                let to = ranges[after - 1].end.min(src.len()).max(from);
+                if after == first + 1
+                    && matches!(
+                        &doc.blocks[first].block,
+                        Block::Raw {
+                            kind: RawKind::FrontMatter | RawKind::Code | RawKind::Rule,
+                            ..
+                        }
+                    )
+                {
+                    first = after;
+                    continue;
+                }
+                if let Some(slice) = src.get(from..to)
+                    && slice.contains('<')
+                {
+                    let (_, mut nodes) = crate::read::parse_blocks_depth_with_places(
+                        slice,
+                        0,
+                        PlaceNeed::TARGETS,
+                    );
+                    PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                    PlaceNode::collect_targets(&nodes, first, &mut found);
+                }
+                first = after;
+            }
+            // Precompute the next non-anchor-only top-level block for lone anchor blocks.
+            let mut next_content: Vec<Option<usize>> = vec![None; doc.blocks.len()];
+            let mut next = None;
+            for ix in (0..doc.blocks.len()).rev() {
+                if !is_anchor_only(&doc.blocks[ix].block) {
+                    next = Some(ix);
+                }
+                next_content[ix] = next;
+            }
+            for (path, ts, is_fn_def) in found {
+                let line = line_starts.line_of(ts.range.start);
+                if is_fn_def {
+                    let Some(entry) = fn_index.entry_by_def_path(&path) else {
+                        continue;
+                    };
+                    let label = entry
+                        .blocks
+                        .first()
+                        .map(crate::ctxanchor::block_display_label)
+                        .unwrap_or_default();
+                    out.targets.push(IndexedTarget {
+                        line,
+                        target: ts.target,
+                        heading: None,
+                        label,
+                    });
+                    continue;
+                }
+                let block = doc.node(&path);
+                if let Some(&hid) = heading_by_path.get(&path) {
+                    out.targets.push(IndexedTarget {
+                        line,
+                        target: ts.target,
+                        heading: Some(hid.to_string()),
+                        label: String::new(),
+                    });
+                    continue;
+                }
+                let (heading, label) = if block.is_some_and(is_anchor_only) && path.steps.is_empty() {
+                    match next_content.get(path.block).copied().flatten() {
+                        Some(target_ix) => {
+                            let target_path = TextPath::top(target_ix);
+                            if let Some(&hid) = heading_by_path.get(&target_path) {
+                                (Some(hid.to_string()), String::new())
+                            } else {
+                                (None, crate::ctxanchor::block_display_label(&doc.blocks[target_ix].block))
+                            }
+                        }
+                        None => (None, String::new()),
+                    }
+                } else {
+                    let label = block
+                        .map(crate::ctxanchor::block_display_label)
+                        .unwrap_or_default();
+                    (None, label)
+                };
+                out.targets.push(IndexedTarget {
+                    line,
+                    target: ts.target,
+                    heading,
+                    label,
+                });
+            }
+        });
+        out.targets.sort_by_key(|t| t.line);
         out
+    }
+
+    /// Those of `doc`, which was opened from `src`.
+    pub fn of(doc: &Document, src: &str) -> Self {
+        if !src.contains('<') {
+            return Self::default();
+        }
+        let headings = HeadingTable::from_doc(doc);
+        let fn_index = FootnoteIndex::build(doc);
+        Self::of_with(doc, src, &headings, &fn_index)
     }
 }
 
-/// Every place in a block's source that reads as a target, in order: those
-/// within a line, and the tags over several lines. A `<` in code is no tag, but
-/// reads as one that ends with the next element: what holds a place found
-/// within a line is not taken for a tag.
-fn places_in_source(text: &str) -> Vec<(usize, HtmlTarget)> {
-    let mut found = Vec::new();
-    let mut start = 0;
-    for line in text.split_inclusive('\n') {
-        visit_html_targets(line, |tag, target| {
-            found.push((start + tag.start, target));
-            false
-        });
-        start += line.len();
-    }
-    let mut over_lines = Vec::new();
-    visit_html_targets(text, |tag, target| {
-        let next = found.partition_point(|(at, _)| *at < tag.start);
-        if found.get(next).is_none_or(|(at, _)| *at >= tag.end) {
-            over_lines.push((tag.start, target));
+/// Compact set of HTML jump target names for O(log N) lookup in the index.
+#[derive(Debug, Clone, Default)]
+pub struct HtmlAnchorSet {
+    names: Box<[String]>,
+}
+
+impl HtmlAnchorSet {
+    pub fn from_names(names: impl IntoIterator<Item = String>) -> Self {
+        let mut sorted: Vec<String> = names
+            .into_iter()
+            .map(|mut s| {
+                s.shrink_to_fit();
+                s
+            })
+            .collect();
+        sorted.sort();
+        sorted.dedup();
+        Self {
+            names: sorted.into_boxed_slice(),
         }
-        false
-    });
-    found.extend(over_lines);
-    found.sort_by_key(|(at, _)| *at);
-    found
+    }
+
+    pub fn contains_exact(&self, anchor: &str) -> bool {
+        self.names.binary_search_by(|k| k.as_str().cmp(anchor)).is_ok()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.names.len() * std::mem::size_of::<String>()
+            + self.names.iter().map(String::capacity).sum::<usize>()
+    }
 }
 
 /// Where a name of an element leads.
@@ -318,15 +458,61 @@ pub enum Spot<'a> {
     Element(&'a HtmlPlace),
 }
 
+fn block_may_have_fn_html(doc: &Document) -> bool {
+    let mut has_fn = false;
+    let mut has_lt = false;
+    for entry in &doc.blocks {
+        walk_block(&entry.block, 0, |_, b, _| {
+            match b {
+                Block::Raw { source, kind: RawKind::Other, .. }
+                    if crate::footnotes::is_footnote_def_source(source) =>
+                {
+                    has_fn = true;
+                    if source.contains('<') {
+                        has_lt = true;
+                    }
+                }
+                Block::Raw { source, .. } if source.contains("^[") || source.contains("[^") => {
+                    has_fn = true;
+                    if source.contains('<') {
+                        has_lt = true;
+                    }
+                }
+                Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+                    for inline in inlines {
+                        if let Inline::Raw { source } = inline {
+                            if crate::footnotes::parse_inline_footnote(source).is_some() {
+                                has_fn = true;
+                                if source.contains('<') {
+                                    has_lt = true;
+                                }
+                            } else if crate::footnotes::parse_footnote_ref(source).is_some() {
+                                has_fn = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (has_fn && has_lt).then_some(())
+        });
+        if has_fn && has_lt {
+            return true;
+        }
+    }
+    false
+}
+
 /// The names of all elements of a note, each with the first element that has it.
 #[derive(Debug, Clone, Default)]
 pub struct HtmlTargets(HashMap<String, HtmlPlace>);
 
 impl HtmlTargets {
-    pub fn of(doc: &Document) -> Self {
+    pub fn of_with_footnotes(doc: &Document, fn_index: &FootnoteIndex) -> Self {
         let mut places: HashMap<String, HtmlPlace> = HashMap::new();
         walk_blocks(doc, |path, block, _| {
-            for_each_block_target(block, &mut |target| {
+            let quotes = path.steps.iter().filter(|s| matches!(s, Step::Quote(_))).count();
+            block_targets(block, quotes, &mut |target| {
                 let names: Vec<String> = target.names().map(str::to_string).collect();
                 let id = target.into_id();
                 for name in names {
@@ -335,7 +521,34 @@ impl HtmlTargets {
             });
             None::<()>
         });
+        for entry in &fn_index.entries {
+            for block in &entry.blocks {
+                walk_block(block, 0, |sub, inner, _| {
+                    let quotes = sub.steps.iter().filter(|s| matches!(s, Step::Quote(_))).count();
+                    block_targets(inner, quotes, &mut |target| {
+                        let names: Vec<String> = target.names().map(str::to_string).collect();
+                        let id = target.into_id();
+                        for name in names {
+                            places.entry(name).or_insert_with(|| HtmlPlace {
+                                path: entry.def_path.clone(),
+                                id: id.clone(),
+                            });
+                        }
+                    });
+                    None::<()>
+                });
+            }
+        }
         Self(places)
+    }
+
+    pub fn of(doc: &Document) -> Self {
+        if block_may_have_fn_html(doc) {
+            let fn_index = FootnoteIndex::build(doc);
+            Self::of_with_footnotes(doc, &fn_index)
+        } else {
+            Self::of_with_footnotes(doc, &FootnoteIndex::default())
+        }
     }
 
     /// Every name with its place, in no order.
@@ -377,16 +590,22 @@ mod tests {
     fn a_target_stands_on_the_line_its_tag_begins() {
         let lines = |src: &str| -> Vec<(u32, String)> {
             let doc = Document::open(src);
-            TargetLines::of(&doc, src).targets.into_iter().map(|(line, t)| (line, t.into_id())).collect()
+            TargetLines::of(&doc, src)
+                .targets
+                .into_iter()
+                .map(|item| (item.line, item.target.into_id()))
+                .collect()
         };
         let at = |line: u32, id: &str| (line, id.to_string());
         assert_eq!(lines("x\n\n<a\n  id=\"k\"></a>\n\ny\n"), [at(3, "k")]);
         assert_eq!(lines("- `Vec<T` a\n- b\n- <a id=\"k\"></a>c\n"), [at(3, "k")]);
-        assert_eq!(lines("`<a id=\"n\">` b\nc <a id=\"k\"></a>\n"), [at(2, "k")]);
+        assert_eq!(lines("`<a id=\"k\"></a>` b\nc <a id=\"k\"></a>\n"), [at(2, "k")]);
         assert_eq!(lines("<!--\n<a id=\"n\"></a>\n-->\n\n    <a id=\"n\"></a>\n\n<a id=\"k\"></a>\n"), [at(7, "k")]);
         assert_eq!(lines("---\nt: 1\n---\n\n> a\n> <a id=\"k\"></a>\n"), [at(6, "k")]);
         let src = "<a\nid=\"k\"></a>\n\ntext\n";
-        assert_eq!(TargetLines::of(&Document::open(src), src).alone, [(1, 2)]);
+        let got = TargetLines::of(&Document::open(src), src).targets;
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].line, got[0].heading.as_deref(), got[0].label.as_str()), (1, None, "text"));
     }
 
     #[test]

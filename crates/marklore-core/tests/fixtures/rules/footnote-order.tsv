@@ -13,3 +13,6 @@ compact_summary_with_tag_plain	<details><summary>S^[one]<sup>x</sup></summary>Bo
 compact_summary_with_bold_tag_plain	<details><summary>S^[one]<b>x</b></summary>Body</details>␊␊After^[two]	two	1	1	fnref1
 indented_inline_body	A^[    text ^[inner]] B^[last]	text,last,inner	1,2	1,1,1	fnref1;fnref2;fnref3
 depth_limit_16	A^[d1 ^[d2 ^[d3 ^[d4 ^[d5 ^[d6 ^[d7 ^[d8 ^[d9 ^[d10 ^[d11 ^[d12 ^[d13 ^[d14 ^[d15 ^[d16 ^[d17]]]]]]]]]]]]]]]]]	d1,d2,d3,d4,d5,d6,d7,d8,d9,d10,d11,d12,d13,d14,d15,d16	1	1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1	fnref1;fnref2;fnref3;fnref4;fnref5;fnref6;fnref7;fnref8;fnref9;fnref10;fnref11;fnref12;fnref13;fnref14;fnref15;fnref16
+compact_summary_named_only	<details><summary>S[^a]</summary>Body</details>␊␊[^a]: note	note	1	1	fnref1
+tight_list_formula_then_footnote	- \[x\]␊  After^[note]	note	1	1	fnref1
+columns_formula_then_list_footnote	<div class="columns">␊<div class="column">␊␊A␊$$x$$␊2. B^[note]␊␊</div>␊</div>	note	1	1	fnref1

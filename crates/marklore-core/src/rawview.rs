@@ -275,6 +275,154 @@ pub(crate) fn parse_cell_inlines(cell: &str) -> Vec<Inline> {
     inlines
 }
 
+/// HTML jump targets inside a table cell or `<details>` summary, with byte
+/// ranges relative to `cell`.
+pub(crate) fn cell_target_spans(cell: &str) -> Vec<crate::places::TargetSpan> {
+    if !cell.contains('<') {
+        return Vec::new();
+    }
+    let lead_trimmed = cell.trim_start();
+    let lead = cell.len() - lead_trimmed.len();
+    let trimmed = lead_trimmed.trim_end();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let wrapped = format!("x {trimmed}");
+    let (_, places) =
+        read::parse_blocks_depth_with_places(&wrapped, 0, crate::places::PlaceNeed::TARGETS);
+    let mut raw_targets = Vec::new();
+    crate::places::PlaceNode::collect_targets(&places, 0, &mut raw_targets);
+    raw_targets
+        .into_iter()
+        .filter(|(_, _, is_def)| !*is_def)
+        .filter_map(|(_, mut ts, _)| {
+            let start = ts.range.start.checked_sub(2)?;
+            let end = ts.range.end.checked_sub(2)?;
+            if end <= trimmed.len() {
+                ts.range = lead + start..lead + end;
+                Some(ts)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn split_pipe_row_with_places(line: &str, line_start: usize) -> Vec<(String, Vec<usize>)> {
+    let lead_trimmed = line.trim_start();
+    let trim_off = line.len() - lead_trimmed.len();
+    let s = lead_trimmed.trim_end();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let s_base = line_start + trim_off;
+    let chars: Vec<char> = s.chars().collect();
+    let guard = crate::table::math_pipes(&chars);
+    let mut guarded = vec![false; s.len()];
+    for ((at, _), g) in s.char_indices().zip(guard) {
+        guarded[at] = g;
+    }
+    let bytes = s.as_bytes();
+    let has_leading_pipe = bytes[0] == b'|';
+    let mut ended_with_pipe = false;
+    let mut cells: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_places: Vec<usize> = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'|' {
+                cur.push('|');
+                cur_places.push(s_base + i + 1);
+                i += 2;
+            } else {
+                let ch = s[i + 1..].chars().next().expect("valid utf8 boundary");
+                cur.push('\\');
+                cur_places.push(s_base + i);
+                cur.push(ch);
+                for k in 0..ch.len_utf8() {
+                    cur_places.push(s_base + i + 1 + k);
+                }
+                i += 1 + ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'|' && !guarded[i] {
+            cur_places.push(s_base + i);
+            cells.push((std::mem::take(&mut cur), std::mem::take(&mut cur_places)));
+            i += 1;
+            if i == bytes.len() {
+                ended_with_pipe = true;
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("valid utf8 boundary");
+        cur.push(ch);
+        for k in 0..ch.len_utf8() {
+            cur_places.push(s_base + i + k);
+        }
+        i += ch.len_utf8();
+    }
+
+    if !ended_with_pipe {
+        cur_places.push(s_base + s.len());
+        cells.push((cur, cur_places));
+    }
+    if has_leading_pipe && !cells.is_empty() {
+        cells.remove(0);
+    }
+    cells
+}
+
+/// HTML jump targets inside a GFM pipe table, with byte ranges relative to `source`.
+pub(crate) fn table_target_spans(source: &str) -> Vec<crate::places::TargetSpan> {
+    if !source.contains('<') {
+        return Vec::new();
+    }
+    let lines: Vec<(usize, &str)> = crate::properties::line_ranges(source)
+        .filter_map(|(r, _)| {
+            let line = &source[r.clone()];
+            (!line.trim().is_empty()).then_some((r.start, line))
+        })
+        .collect();
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let header_raw = split_pipe_row_with_places(lines[0].1, lines[0].0);
+    let delim_raw = split_pipe_row(lines[1].1);
+    if delim_raw.is_empty() || header_raw.len() != delim_raw.len() {
+        return Vec::new();
+    }
+    if delim_raw.iter().any(|c| parse_align_cell(c).is_none()) {
+        return Vec::new();
+    }
+    let cols = delim_raw.len();
+    let mut out = Vec::new();
+    for (cell, places) in &header_raw {
+        for mut ts in cell_target_spans(cell) {
+            if let Some(mapped) = crate::quote::quote_range(places, ts.range) {
+                ts.range = mapped;
+                out.push(ts);
+            }
+        }
+    }
+    for &(line_start, line) in &lines[2..] {
+        let raw_cells = split_pipe_row_with_places(line, line_start);
+        for (cell, places) in raw_cells.iter().take(cols) {
+            for mut ts in cell_target_spans(cell) {
+                if let Some(mapped) = crate::quote::quote_range(places, ts.range) {
+                    ts.range = mapped;
+                    out.push(ts);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Splits one GFM pipe-table row as Electron reads it: every unescaped `|`
 /// splits cells (inside inline code spans too) except one inside a formula
 /// (`table::math_pipes`, Electron's `folio_math_tables`), while `\|`
@@ -2055,7 +2203,7 @@ pub struct HtmlTextSlot {
     /// The steps to it from the raw block, whose own `block` is 0 here
     /// (`RawTexts::at`).
     pub place: TextPath,
-    /// Where its inline footnotes are counted, as steps from the raw block,
+    /// Where its footnote references are counted, as steps from the raw block,
     /// and how many of each came before it there (`FootnoteIndex`); `None`
     /// where the index counts none.
     pub notes: Option<(TextPath, Vec<(String, usize)>)>,

@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::backlinks::{join_split, split_str_path};
 use crate::doc::{Document, Entry};
 use crate::edit::{Flat, Step, TextPath};
-use crate::htmltarget::{HtmlTarget, for_each_block_target, lone_link_target};
+use crate::htmltarget::{HtmlTarget, HtmlTargets, for_each_block_target, lone_link_target};
 use crate::i18n::t;
 use crate::linktarget::{LinkTarget, Place};
 use crate::localtime::LocalTime;
@@ -20,7 +20,7 @@ use crate::properties::{
     split_frontmatter_block, split_lines,
 };
 use crate::rawview::missing_summary;
-use crate::slug::{HeadingTable, heading_slug, walk_blocks};
+use crate::slug::{HeadingTable, heading_slug};
 
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
 pub const DEFAULT_PROPERTY_TEMPLATE: &str = "title: {title}\ncreated: {datetime}\ntags: []";
@@ -628,10 +628,9 @@ pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
     for h in HeadingTable::from_doc(doc).headings() {
         taken.insert(h.id.clone());
     }
-    walk_blocks(doc, |_, block, _| {
-        for_each_block_target(block, &mut |target| taken.extend(target.names().map(str::to_string)));
-        None::<()>
-    });
+    for (name, _) in HtmlTargets::of(doc).iter() {
+        taken.insert(name.to_string());
+    }
     taken
 }
 
