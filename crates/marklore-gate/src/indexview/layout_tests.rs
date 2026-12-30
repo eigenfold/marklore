@@ -1096,7 +1096,7 @@ mod suite {
             w.focus(&page, cx);
             input
         });
-        vcx.run_until_parked();
+        draw_title_frame(vcx);
         vcx.update(|w, cx| {
             assert!(ed.read(cx).title_edit().is_none());
             assert!(ed.read(cx).written_text().contains("Betani"));
@@ -1367,6 +1367,17 @@ mod suite {
         let index_path = root.join("_目录.md");
         let new_path = root.join("new.md");
         type_title_text(vcx, &ed, "Alpha", "Beta");
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _watch = vcx.update(|_, cx| {
+            let steps = steps.clone();
+            cx.observe(&ed, move |ed, cx| {
+                let e = ed.read(cx);
+                steps.borrow_mut().push(format!(
+                    "written {:?} saved {:?} title {} replaceable {} blocked {}",
+                    e.written_text(), e.saved_text(), e.title_edit().is_some(), e.may_replace_from_outside(cx), e.blocks_tree_patch(cx),
+                ));
+            })
+        });
         vcx.update(|w, cx| {
             let id = ed.entity_id();
             shell.update(cx, |s, cx| {
@@ -1397,7 +1408,7 @@ mod suite {
             assert!(e.title_edit().is_none());
             assert!(!e.has_changes());
             if let Some(toast) = &shell.read(cx).toast {
-                assert!(!toast.message.contains("冲突"), "{}", toast.message);
+                assert!(!toast.message.contains("冲突"), "{}: {:#?}", toast.message, steps.borrow());
             }
         });
     }

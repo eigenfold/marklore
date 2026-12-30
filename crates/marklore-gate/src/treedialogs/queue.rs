@@ -1200,7 +1200,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             let total = count + applied.patched_links;
             if !achieved && moved {
                 Some(tf!("文件已改名，标题未改为“{to_display}”", to_display => to_display))
-            } else if !achieved {
+            } else if !achieved && !title_written {
                 Some(tf!("未改名为“{to_display}”", to_display => to_display))
             } else if update_links && total > 0 {
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))
