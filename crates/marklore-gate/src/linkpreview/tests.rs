@@ -2040,6 +2040,45 @@ mod suite {
         assert!(sum_after < sum_before, "expected shorter hints for tighter line height: {sum_before} -> {sum_after}");
     }
 
+    #[test]
+    fn prepared_preview_for_window_applies_card_state_and_cached_width() {
+        let many = format!("```rust\n{}```", "a\n".repeat(40));
+        let long = format!("```rust\n{}\n```", "x".repeat(200));
+        let diag = format!("```mermaid\ngraph TD\n{}```", "A-->B\n".repeat(20));
+        let text = format!("{many}\n\n{long}\n\n{diag}\n");
+        let prepared = super::super::prep::prepare_preview_payload(
+            std::path::PathBuf::from("card.md"),
+            None,
+            text,
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let folded_h = f32::from(prepared.hints[0]);
+        let wrapped_h = f32::from(prepared.hints[1]);
+        let diag_unbounded_h = f32::from(prepared.hints[2]);
+        let mut code_open = HashSet::new();
+        code_open.insert(TextPath::top(0));
+        let mut code_unwrapped = HashSet::new();
+        code_unwrapped.insert(TextPath::top(1));
+        let updated = prepared.for_window(16.0, 1.7, 360.0, 200.0, Some(&code_open), Some(&code_unwrapped));
+        assert!(f32::from(updated.hints[0]) > folded_h, "opened code block must grow");
+        assert!(f32::from(updated.hints[1]) < wrapped_h, "unwrapped long code line must shrink");
+        assert!(
+            f32::from(updated.hints[2]) < diag_unbounded_h,
+            "diagram row must reflect window viewport_h cap: unbounded={diag_unbounded_h} capped={:?}",
+            updated.hints[2]
+        );
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn ctrl_wheel_over_preview_body_steps_size_without_scrolling() {

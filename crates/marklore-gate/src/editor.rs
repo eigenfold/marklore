@@ -556,8 +556,13 @@ impl Editor {
             drag: Default::default(),
             last_post_img_state: (false, 0),
         };
-        crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights());
+        ed.modes.folds.set_owner_id(cx.entity_id());
         ed.modes_opened(cx);
+        if ed.is_index_view() {
+            crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights(0..ed.doc.blocks.len()));
+        } else {
+            ed.reestimate_rows(None, false);
+        }
         #[cfg(feature = "shot")]
         {
             let editor_id = cx.entity_id();
@@ -2364,8 +2369,12 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let hints = self.estimate_note_heights();
-        crate::scrollbar::set_item_height_hints(&self.list, hints);
+        if self.is_index_view() {
+            let hints = self.estimate_note_heights(0..self.doc.blocks.len());
+            crate::scrollbar::set_item_height_hints(&self.list, hints);
+        } else {
+            self.reestimate_rows(None, false);
+        }
         self.settle();
         self.on_find_doc_edited(cx);
         cx.notify();

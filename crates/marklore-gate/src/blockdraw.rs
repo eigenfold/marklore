@@ -96,13 +96,64 @@ fn details_guide_rect(line_px: f32) -> (f32, f32) {
     (DETAILS_AXIS - DETAILS_GUIDE_W * 0.5, line_px * 0.5 + DETAILS_GUIDE_GAP)
 }
 
-/// The space above each block of an open body.
-fn details_body_gap(n: f32) -> f32 {
-    match crate::settings::current().reading_style {
+/// Shared metrics of a blockquote container so drawing and height estimation agree.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuoteMetrics {
+    pub bar_w: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub gap: f32,
+}
+
+impl QuoteMetrics {
+    pub(crate) fn inner_w(&self, outer_w: f32) -> f32 {
+        f32::from(nested_width(px(outer_w), px(self.bar_w + self.pad_x * 2.0)))
+    }
+}
+
+pub(crate) fn quote_metrics(font_px: f32) -> QuoteMetrics {
+    QuoteMetrics {
+        bar_w: space::S1,
+        pad_x: font_px * 1.15,
+        pad_y: font_px * 0.6,
+        gap: font_px * 0.55,
+    }
+}
+
+/// Gaps above and after `child` inside a column, and whether it is a pure image block.
+pub(crate) fn column_block_gaps(child: &Block, font_px: f32) -> (f32, f32, bool) {
+    let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
+        || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
+    let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, font_px) };
+    (above, after, image)
+}
+
+const FOOTNOTE_DEF_SCALE: f32 = 0.85;
+const FOOTNOTE_DEF_LH: f32 = 1.6;
+const FOOTNOTE_DEF_PAD_X: f32 = 10.0;
+const FOOTNOTE_DEF_PAD_Y: f32 = 6.0;
+
+/// Height of an inline footnote definition pill shown in Edit mode.
+pub(crate) fn footnote_def_height(source: &str, font_px: f32, width: f32) -> f32 {
+    let size = font_px * FOOTNOTE_DEF_SCALE;
+    let inner_w = (width - 2.0 * FOOTNOTE_DEF_PAD_X).max(size);
+    let rows = crate::sections::code_rows(source, Some(inner_w / size.max(1.0))) as f32;
+    2.0 * FOOTNOTE_DEF_PAD_Y + rows * size * FOOTNOTE_DEF_LH
+}
+
+/// The space above each block of an open body for `style`.
+pub(crate) fn details_body_gap_for(n: f32, style: crate::settings::ReadingStyle) -> f32 {
+    match style {
         crate::settings::ReadingStyle::Compact => 0.95 * n,
         crate::settings::ReadingStyle::Relaxed => 1.15 * n,
         _ => n,
     }
+}
+
+/// The space above each block of an open body.
+fn details_body_gap(n: f32) -> f32 {
+    let style = crate::settings::with_current(|s| s.reading_style);
+    details_body_gap_for(n, style)
 }
 
 /// The view whose folds move, and the revision of the note it shows: a height
@@ -272,12 +323,13 @@ fn body_blocks(
     style: &TextStyle,
     width: Pixels,
     room: Option<f32>,
-    code_look: &dyn Fn(&TextPath, &CodeBlock) -> CodeLook,
+    view: &crate::sections::EstimateView<'_>,
     skip: impl Fn(&Block, &TextPath) -> bool,
     mut draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
 ) -> Vec<AnyElement> {
     let n = f32::from(style.size);
-    let gap = details_body_gap(n);
+    let est = room.map(|_| crate::sections::EstimateStyle::current(n, style.line_height));
+    let gap = est.as_ref().map_or(0.0, |est| details_body_gap_for(n, est.reading_style));
     let mut out = Vec::new();
     let mut filled = 0.0f32;
     for (i, child) in children.iter().enumerate().skip(1) {
@@ -290,9 +342,17 @@ fn body_blocks(
             continue;
         }
         out.push(draw(i, child, &child_path));
-        if room.is_some() {
+        if let (Some(room), Some(est)) = (room, est.as_ref()) {
+            let left = (room - filled - gap).max(0.0);
             filled += gap
-                + crate::sections::block_height_hint_for(child, child_path, n, style.line_height, f32::from(width), code_look);
+                + crate::sections::block_height_hint_capped(
+                    child,
+                    child_path,
+                    est,
+                    f32::from(width),
+                    view,
+                    Some(left),
+                );
         }
     }
     out
@@ -353,8 +413,30 @@ pub(crate) trait BlockHost {
     /// The fold at `path`: whether it is folded, and what its arrow does.
     fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a>;
     /// How the code block at `path` is shown.
-    fn code_look(&self, _path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+    fn code_look(
+        &self,
+        _path: &TextPath,
+        block: &CodeBlock,
+        _id: Option<marklore_core::BlockId>,
+        style: &TextStyle,
+    ) -> CodeLook {
         CodeLook::read_only(block, f32::from(style.size), 0.0, style.page_scale)
+    }
+    /// How a code block inside raw HTML at `path` is shown (never editable or a diagram).
+    fn raw_code_look(&self, path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+        CodeLook {
+            viewport_h: None,
+            diagram_owner: None,
+            ..self.code_look(path, block, None, style)
+        }
+    }
+    /// Whether the `<details>` fold at `path` is currently collapsed.
+    fn details_folded(&self, _path: &TextPath, default_folded: bool) -> bool {
+        default_folded
+    }
+    /// The link preview card owning this view, if any.
+    fn preview_peek(&self) -> Option<gpui::WeakEntity<crate::linkpreview::NotePeek>> {
+        None
     }
     /// The divider being dragged between two columns, and their shares.
     fn dragged_column_shares(&self, _path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -485,10 +567,10 @@ pub(crate) fn draw_quote(
     let DrawCtx { style, max_width, wrap, .. } = ctx;
     let n = f32::from(style.size);
     let p = crate::theme::palette();
-    let (pad_y, pad_x) = (px(n * 0.6), px(n * 1.15));
-    let inner_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
+    let qm = quote_metrics(n);
+    let inner_w = px(qm.inner_w(f32::from(max_width)));
     let wraps = block_wrapper_aligns(children, wrap);
-    let mut content = div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(n * 0.55));
+    let mut content = div().flex_1().min_w(px(0.0)).py(px(qm.pad_y)).px(px(qm.pad_x)).flex().flex_col().gap(px(qm.gap));
     let mut shown = 0usize;
     for (i, (child, wrap)) in children.iter().zip(wraps).enumerate() {
         let mut child_path = path.clone();
@@ -510,7 +592,7 @@ pub(crate) fn draw_quote(
         .bg(p.bq_bg)
         .rounded_r(px(radius::SM))
         .overflow_hidden()
-        .child(div().w(px(space::S1)).flex_none().bg(p.accent))
+        .child(div().w(px(qm.bar_w)).flex_none().bg(p.accent))
         .child(content)
         .into_any_element()
 }
@@ -560,9 +642,7 @@ pub(crate) fn draw_columns(
             if is_hidden_footnote_def(host, child, &child_path) {
                 continue;
             }
-            let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
-                || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
-            let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
+            let (above, after, image) = column_block_gaps(child, n);
             let top = if first_shown { 0.0 } else { above.max(below) };
             first_shown = false;
             let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
@@ -610,14 +690,24 @@ fn draw_leaf(
                     (own, around) => own.or(around),
                 };
                 let wraps = block_wrapper_aligns(children.get(1..).unwrap_or_default(), wrap);
-                let code_look = |path: &TextPath, block: &CodeBlock| host.code_look(path, block, style);
+                let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
+                    host.code_look(path, block, id, style)
+                };
+                let details_folded = |path: &TextPath, default_folded: bool| {
+                    host.details_folded(path, default_folded)
+                };
+                let view = crate::sections::EstimateView {
+                    code_look: &code_look,
+                    details_folded: &details_folded,
+                    hide_footnote_defs: host.hide_footnote_defs(),
+                };
                 body_blocks(
                     children,
                     path,
                     style,
                     ctx.max_width,
                     room,
-                    &code_look,
+                    &view,
                     |child, child_path| is_hidden_footnote_def(host, child, child_path),
                     |i, child, path| {
                         draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
@@ -649,8 +739,8 @@ fn draw_leaf(
             }
             let fn_style = TextStyle {
                 font: style.mono.clone(),
-                size: style.size * 0.85,
-                line_height: 1.6,
+                size: style.size * FOOTNOTE_DEF_SCALE,
+                line_height: FOOTNOTE_DEF_LH,
                 color: style.muted,
                 ..style.clone()
             };
@@ -658,8 +748,8 @@ fn draw_leaf(
                 .w_full()
                 .rounded(px(radius::SM))
                 .bg(p.reading_ink.opacity(0.04))
-                .px(px(10.0))
-                .py(px(6.0))
+                .px(px(FOOTNOTE_DEF_PAD_X))
+                .py(px(FOOTNOTE_DEF_PAD_Y))
                 .child(rawdraw::render_footnote_def_text(host, path, source, fn_style));
             host.wrap_footnote_def(path, pill)
         }
@@ -695,7 +785,7 @@ fn draw_list_item(
     let item = &items[i];
     let style = ctx.style;
     let n = f32::from(style.size);
-    let rs = crate::settings::current().reading_style;
+    let rs = crate::settings::with_current(|s| s.reading_style);
     let nesting = base.steps.iter().filter(|s| matches!(s, Step::List(_, _))).count();
     let marker = match (item.task, start) {
         (Some(done), _) => {
@@ -897,8 +987,15 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let drawn = |room: Option<f32>| {
             let mut paths = Vec::new();
-            let look = |_: &TextPath, block: &CodeBlock| CodeLook::read_only(block, 16.0, 0.0, 1.0);
-            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &look, |_, _| false, |i, _, path| {
+            let look = |_: &TextPath, block: &CodeBlock, _: Option<marklore_core::BlockId>| {
+                CodeLook::read_only(block, 16.0, 0.0, 1.0)
+            };
+            let view = crate::sections::EstimateView {
+                code_look: &look,
+                details_folded: &crate::sections::default_details_folded,
+                hide_footnote_defs: false,
+            };
+            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &view, |_, _| false, |i, _, path| {
                 assert_eq!(path.steps, vec![Step::Details(i)]);
                 paths.push(i);
                 div().into_any_element()
@@ -947,8 +1044,17 @@ mod tests {
         fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
             self.0.details(path, fold, style)
         }
-        fn code_look(&self, path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
-            self.0.code_look(path, block, style)
+        fn code_look(&self, path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>, style: &TextStyle) -> CodeLook {
+            self.0.code_look(path, block, id, style)
+        }
+        fn raw_code_look(&self, path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+            self.0.raw_code_look(path, block, style)
+        }
+        fn details_folded(&self, path: &TextPath, default_folded: bool) -> bool {
+            self.0.details_folded(path, default_folded)
+        }
+        fn preview_peek(&self) -> Option<gpui::WeakEntity<crate::linkpreview::NotePeek>> {
+            self.0.preview_peek()
         }
         fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
             self.0.dragged_column_shares(path)

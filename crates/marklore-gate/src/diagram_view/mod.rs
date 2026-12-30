@@ -13,7 +13,7 @@ pub use viewer::{Viewer, bind_keys};
 pub(crate) use viewer::viewer_shot_bounds;
 #[cfg(feature = "shot")]
 pub(crate) use zoom::{diagram_ctrl_wheel_step, set_inline_zoom};
-pub(crate) use zoom::{diagram_takes_scroll, inline_zoom, with_error};
+pub(crate) use zoom::{diagram_takes_scroll, error_height, inline_zoom, with_error};
 #[cfg(test)]
 pub(crate) use zoom::inline_scroll_x;
 
@@ -51,7 +51,7 @@ const RASTER_BUDGET: usize = 12 * 1024 * 1024;
 const COMPILE_ENTRIES: usize = 32;
 /// The code card body's padding (`.diagram-host { padding: 12px }`) and
 /// border.
-pub(super) const HOST_PAD: f32 = 12.0;
+pub(crate) const HOST_PAD: f32 = 12.0;
 pub(crate) const CARD_BORDER: f32 = 1.0;
 
 // ---------------------------------------------------------------------------
@@ -1519,21 +1519,174 @@ pub(super) fn diagram_metrics(size: Pixels, max_width: Pixels) -> (f32, f32) {
     (font_px, inner.max(40.0))
 }
 
-/// The height of the figure of the code block `raw`, read as `block`, in a card
-/// `max_width` wide among a text of `size`; `None` where its text is drawn.
-pub(crate) fn figure_height(raw: &str, block: &CodeBlock, size: Pixels, max_width: Pixels, viewport_h: f32) -> Option<f32> {
-    if !diagram::may_be_mermaid(raw) || !diagram::is_diagram(block) || diagram::too_long(&block.text) {
-        return None;
+/// The editor and block that own a diagram's measured card width and inline zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiagramOwner {
+    pub editor_id: EntityId,
+    pub block_id: BlockId,
+}
+
+/// Shared size of a rendered diagram frame, including horizontal scrollbar lane when zoomed wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DiagramFrameSize {
+    pub drawn_w: f32,
+    pub drawn_h: f32,
+    pub height: f32,
+    pub hscroll: bool,
+}
+
+/// Shared decision for how a code block candidate is shown and sized as a diagram.
+pub(crate) enum DiagramChoice {
+    Source,
+    SourceWithError(String),
+    Pending {
+        key: CompileKey,
+        text: String,
+        known_size: Option<(f32, f32)>,
+        fit_inputs: FitInputs,
+        frame: (f32, f32),
+    },
+    Drawn {
+        compiled: Rc<Compiled>,
+        fit: diagram::Fit,
+        explicit_zoom: Option<f32>,
+        frame: DiagramFrameSize,
+    },
+}
+
+pub(super) fn diagram_frame_size(
+    compiled_w: f32,
+    compiled_h: f32,
+    fit: diagram::Fit,
+    inner_w: f32,
+    explicit_zoom: Option<f32>,
+    page_scale: f32,
+) -> DiagramFrameSize {
+    let Some(scale) = explicit_zoom else {
+        return DiagramFrameSize {
+            drawn_w: fit.frame_w,
+            drawn_h: fit.frame_h,
+            height: fit.frame_h,
+            hscroll: false,
+        };
+    };
+    let drawn_w = (compiled_w * scale).max(1.0);
+    let drawn_h = (compiled_h * scale).max(1.0);
+    let hscroll = drawn_w > inner_w + 0.5;
+    let lane = if hscroll {
+        crate::rawdraw::hscroll::bar_sizes(page_scale).lane
+    } else {
+        0.0
+    };
+    DiagramFrameSize {
+        drawn_w,
+        drawn_h,
+        height: drawn_h + lane,
+        hscroll,
     }
-    let (font_px, inner_w) = diagram_metrics(size, max_width);
+}
+
+/// One decision shared by drawing and height estimation for whether a code block
+/// shows its source, source with error message, compiling placeholder, or drawn figure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_diagram(
+    raw: &str,
+    parsed: Option<&CodeBlock>,
+    source_open: bool,
+    size: Pixels,
+    max_width: Pixels,
+    viewport_h: f32,
+    page_scale: f32,
+    owner: Option<DiagramOwner>,
+    record_hit: bool,
+) -> DiagramChoice {
+    if source_open || !diagram::may_be_mermaid(raw) {
+        return DiagramChoice::Source;
+    }
+    let card_w = owner.map_or(max_width, |o| {
+        effective_card_width(max_width, measured_card_width(o.editor_id, o.block_id))
+    });
+    let (font_px, inner_w) = diagram_metrics(size, card_w);
+    let fit_inputs = FitInputs { inner_w, viewport_h, font_px };
     let key = CompileKey::new(raw, crate::theme::current(), font_px, inner_w);
-    let known_size = STORE.with(|s| {
-        let s = s.borrow();
-        let failed = matches!(s.outcome(&key, raw), Some(Outcome::Failed(_)));
-        (!failed).then(|| s.last_sizes.peek(&(key.source, key.len)))
-    })?;
-    let (_, h) = diagram::reserved_size(known_size, &block.text, inner_w, viewport_h, font_px);
-    Some(h + 2.0 * HOST_PAD)
+    let cached = STORE.with(|s| {
+        if record_hit {
+            s.borrow_mut().hit(&key, raw)
+        } else {
+            s.borrow().outcome(&key, raw).cloned()
+        }
+    });
+    if let Some(outcome) = cached {
+        return match outcome {
+            Outcome::Failed(msg) => {
+                let msg = if msg == diagram::TOO_LONG {
+                    marklore_core::i18n::t(diagram::TOO_LONG).to_string()
+                } else {
+                    msg
+                };
+                DiagramChoice::SourceWithError(msg)
+            }
+            Outcome::Drawn(compiled) => {
+                let fit = fit_inputs.fit(compiled.width, compiled.height);
+                let explicit_zoom = owner.and_then(|o| inline_zoom(o.editor_id, o.block_id));
+                let frame = diagram_frame_size(
+                    compiled.width,
+                    compiled.height,
+                    fit,
+                    inner_w,
+                    explicit_zoom,
+                    page_scale,
+                );
+                DiagramChoice::Drawn {
+                    compiled,
+                    fit,
+                    explicit_zoom,
+                    frame,
+                }
+            }
+        };
+    }
+    let owned_text;
+    let text_str: &str = match parsed {
+        Some(block) => {
+            if !diagram::is_diagram(block) {
+                return DiagramChoice::Source;
+            }
+            &block.text
+        }
+        None => match diagram::mermaid_source(raw) {
+            Some(text) => {
+                owned_text = text;
+                &owned_text
+            }
+            None => return DiagramChoice::Source,
+        },
+    };
+    if diagram::too_long(text_str) {
+        if record_hit {
+            STORE.with(|s| {
+                s.borrow_mut()
+                    .keep(key, raw.into(), Outcome::Failed(diagram::TOO_LONG.to_string()), true)
+            });
+        }
+        return DiagramChoice::SourceWithError(marklore_core::i18n::t(diagram::TOO_LONG).to_string());
+    }
+    let known_size = STORE.with(|s| s.borrow().last_sizes.peek(&(key.source, key.len)));
+    let frame = diagram::reserved_size(known_size, text_str, inner_w, viewport_h, font_px);
+    DiagramChoice::Pending {
+        key,
+        text: if record_hit { text_str.to_string() } else { String::new() },
+        known_size,
+        fit_inputs,
+        frame,
+    }
+}
+
+/// Drops cached measured card widths for `editor_id` after pane width or layout changes.
+pub(crate) fn clear_editor_host_widths(editor_id: EntityId) {
+    STORE.with(|s| {
+        s.borrow_mut().host_widths.retain(|&(ed, _), _| ed != editor_id);
+    });
 }
 
 fn clamp_column_width(max_width: Pixels, viewport_w: Pixels, read_gutter: bool) -> Pixels {
@@ -1608,26 +1761,27 @@ impl Editor {
         if kind != RawKind::Code || !diagram::may_be_mermaid(source) {
             return Err(None);
         }
-        if self.is_diagram_open(path) {
-            return Err(None);
-        }
         let Some(block_id) = self.doc.node(path).and_then(Block::id) else {
             return Err(None);
         };
-        let (font_px, inner_w) = diagram_metrics(self.style.size, effective_card_width(max_width, measured_card_width(this.entity_id(), block_id)));
-        let fit_inputs = FitInputs {
-            inner_w,
-            viewport_h: self.viewport_height(Some(window)),
-            font_px,
-        };
-        match lookup_compiled(source, font_px, inner_w) {
-            Lookup::NotDiagram => Err(None),
-            Lookup::Ready(Outcome::Failed(message)) => Err(Some(message)),
-            Lookup::Ready(Outcome::Drawn(compiled)) => {
-                let fit = fit_inputs.fit(compiled.width, compiled.height);
-                Ok(diagram_card(this, self.doc_rev(), path.clone(), block_id, compiled, fit, inner_w, &self.style, self.editable))
+        let owner = DiagramOwner { editor_id: this.entity_id(), block_id };
+        match decide_diagram(
+            source,
+            None,
+            self.is_diagram_open(path),
+            self.style.size,
+            max_width,
+            self.viewport_height(Some(window)),
+            self.style.page_scale,
+            Some(owner),
+            true,
+        ) {
+            DiagramChoice::Source => Err(None),
+            DiagramChoice::SourceWithError(message) => Err(Some(message)),
+            DiagramChoice::Drawn { compiled, fit, explicit_zoom, frame } => {
+                Ok(diagram_card(this, self.doc_rev(), path.clone(), block_id, compiled, fit, explicit_zoom, frame, &self.style, self.editable))
             }
-            Lookup::Pending { key, text, known_size } => {
+            DiagramChoice::Pending { key, text, known_size, fit_inputs, .. } => {
                 let (editor, block) = (this.downgrade(), path.block);
                 let target = Some((this.entity_id(), self.doc_rev(), path.clone()));
                 let copy_source = Some(text.clone());
@@ -1764,8 +1918,6 @@ pub(crate) fn render_static(
     if kind != RawKind::Code || !diagram::may_be_mermaid(source) {
         return Err(None);
     }
-    let (font_px, inner_w) = diagram_metrics(style.size, max_width);
-    let fit_inputs = FitInputs { inner_w, viewport_h, font_px };
     let block_ix = path.block;
     let ids = preview_diagram_ids(path);
     let waiter_for = move |preview: &Option<PreviewTarget>, window: &Window| match preview {
@@ -1773,18 +1925,17 @@ pub(crate) fn render_static(
         Some(PreviewTarget::Peek(pk)) => Waiter::peek_row(pk, block_ix),
         None => Waiter::view(window),
     };
-    match lookup_compiled(source, font_px, inner_w) {
-        Lookup::NotDiagram => Err(None),
-        Lookup::Ready(Outcome::Failed(message)) => Err(Some(message)),
-        Lookup::Pending { key, text, known_size } => {
+    match decide_diagram(source, None, false, style.size, max_width, viewport_h, style.page_scale, None, true) {
+        DiagramChoice::Source => Err(None),
+        DiagramChoice::SourceWithError(message) => Err(Some(message)),
+        DiagramChoice::Pending { key, text, known_size, fit_inputs, .. } => {
             let copy_source = Some(text.clone());
             let waiter = move |window: &Window| waiter_for(&preview, window);
             let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, None);
             let card_id: gpui::ElementId = ids.pending_host.into();
             Ok(host_card(card_id, None, None, None, None, copy_source, None, None, frame, None, style))
         }
-        Lookup::Ready(Outcome::Drawn(compiled)) => {
-            let fit = fit_inputs.fit(compiled.width, compiled.height);
+        DiagramChoice::Drawn { compiled, fit, .. } => {
             let crop = inline_crop(compiled.view_box, fit);
             let compiled_paint = compiled.clone();
             let preview_paint = preview.clone();
@@ -2616,6 +2767,68 @@ mod tests {
         assert_eq!(
             marklore_core::i18n::lookup_en(diagram::TOO_LONG),
             Some("The diagram is over 50,000 characters. Shorten it to view it")
+        );
+    }
+
+    #[test]
+    fn decide_diagram_uses_exact_hit_dimensions_and_reports_failed_error_height() {
+        let theme = crate::theme::current();
+        let raw = "```mermaid\ngraph TD\nA-->B\n```";
+        let font_px = 16.0 * diagram::FONT_SHARE;
+        let key_narrow = CompileKey::new(raw, theme, font_px, 300.0);
+        let key_wide = CompileKey::new(raw, theme, font_px, 600.0);
+        let job = |w: f32, h: f32| CompileJobResult {
+            outcome: Ok(CompiledData {
+                svg: "<svg viewBox=\"0 0 100 100\"></svg>".into(),
+                width: w,
+                height: h,
+                view_box: [0.0, 0.0, w, h],
+            }),
+            compile_us: 0,
+            raster: None,
+        };
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.record_compile(key_narrow, raw.into(), None, job(200.0, 100.0), false);
+            // Compiling at wide updates last_sizes to 400x300.
+            s.record_compile(key_wide, raw.into(), None, job(400.0, 300.0), false);
+        });
+        let card_w_narrow = 300.0 + 2.0 * (CARD_BORDER + HOST_PAD);
+        match decide_diagram(raw, None, false, px(16.0), px(card_w_narrow), 800.0, 1.0, None, false) {
+            DiagramChoice::Drawn { frame, .. } => {
+                assert!((frame.height - 100.0).abs() < 0.5, "expected exact narrow height 100, got {}", frame.height);
+            }
+            _ => panic!("expected exact Drawn hit for narrow key"),
+        }
+
+        // Failed diagram includes error height when closed, plain source when open.
+        let bad_raw = "```mermaid\nbad syntax here\n```";
+        let bad_key = CompileKey::new(bad_raw, theme, font_px, 600.0);
+        let err_msg = "line 1\nline 2".to_string();
+        STORE.with(|s| {
+            s.borrow_mut().record_compile(
+                bad_key,
+                bad_raw.into(),
+                None,
+                CompileJobResult {
+                    outcome: Err(err_msg.clone()),
+                    compile_us: 0,
+                    raster: None,
+                },
+                false,
+            );
+        });
+        let card_w_wide = 600.0 + 2.0 * (CARD_BORDER + HOST_PAD);
+        let parsed = marklore_core::codeblock::parse(bad_raw).unwrap();
+        let est = crate::sections::EstimateStyle::current(16.0, 1.7);
+        let look_closed = crate::rawdraw::codetoolbar::CodeLook::read_only(&parsed, 16.0, 800.0, 1.0);
+        let look_open = crate::rawdraw::codetoolbar::CodeLook { viewport_h: None, ..look_closed };
+        let h_closed = crate::rawdraw::codetoolbar::code_card_height(bad_raw, &parsed, look_closed, &est, card_w_wide);
+        let h_open = crate::rawdraw::codetoolbar::code_card_height(bad_raw, &parsed, look_open, &est, card_w_wide);
+        let expected_err = error_height(&err_msg, card_w_wide, est.ui_sm);
+        assert!(
+            ((h_closed - h_open) - expected_err).abs() < 0.01,
+            "closed={h_closed} open={h_open} expected_err={expected_err}"
         );
     }
 }

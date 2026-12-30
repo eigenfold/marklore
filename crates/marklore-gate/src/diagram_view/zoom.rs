@@ -98,7 +98,6 @@ pub(crate) fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option
         return false;
     }
     ed.update(cx, |e, cx| {
-        e.modes.folds.set_owner_id(ed_id);
         e.remeasure_block_keeping_reading_line(path.block);
         cx.notify();
     });
@@ -180,13 +179,13 @@ pub(super) fn diagram_card(
     block_id: BlockId,
     compiled: Rc<Compiled>,
     fit: Fit,
-    inner_w: f32,
+    explicit_zoom: Option<f32>,
+    frame_size: super::DiagramFrameSize,
     style: &crate::textblock::TextStyle,
     editable: bool,
 ) -> AnyElement {
     let (drawn, paint_path) = (compiled.clone(), path.clone());
     let (editor, editor_id, block) = (this.downgrade(), this.entity_id(), path.block);
-    let explicit_zoom = inline_zoom(editor_id, block_id);
     let effective_scale = explicit_zoom.unwrap_or(fit.scale);
     let reduced = fit.reduced();
     let code = editable.then(|| {
@@ -255,8 +254,8 @@ pub(super) fn diagram_card(
         .id(SharedString::from(format!("diagram-{}", path_key(&path))))
         .into_any_element()
     } else {
-        let drawn_w = (compiled.width * effective_scale).max(1.0);
-        let drawn_h = (compiled.height * effective_scale).max(1.0);
+        let drawn_w = frame_size.drawn_w;
+        let drawn_h = frame_size.drawn_h;
         let canvas_el = div()
             .flex_none()
             .w(px(drawn_w))
@@ -269,7 +268,7 @@ pub(super) fn diagram_card(
                 })
                 .size_full(),
             );
-        if drawn_w > inner_w + 0.5 {
+        if frame_size.hscroll {
             let hscroll = inline_scroll_handle(editor_id, block_id);
             let hscroll_key = format!("diagram:{editor_id:?}:{path:?}");
             let scroll_id: gpui::ElementId = SharedString::from(format!("diagram-scroll-{}", path_key(&path))).into();
@@ -530,6 +529,13 @@ pub(super) fn hover_card(
     .into_any_element()
 }
 
+/// Height added under a failed diagram card by [`with_error`].
+pub(crate) fn error_height(message: &str, width: f32, sm: crate::shell_style::typography::TypeStep) -> f32 {
+    let cap_em = (width / sm.size.max(1.0)).max(1.0);
+    let rows = crate::sections::code_rows(message, Some(cap_em)) as f32;
+    crate::shell_style::space::S3 + rows * sm.line_height
+}
+
 /// Electron's error line under the source (`.diagram-error`: danger, 12 px,
 /// 10 px above, wrapped as written, in the code's monospace so the caret
 /// under the column lines up). Electron puts it inside the dark code card;
@@ -537,6 +543,7 @@ pub(super) fn hover_card(
 pub(crate) fn with_error(el: AnyElement, error: Option<String>, style: &crate::textblock::TextStyle) -> AnyElement {
     let Some(message) = error else { return el };
     let p = crate::theme::palette();
+    let sm = crate::shell_style::ui_scale().sm;
     div()
         .w_full()
         .flex()
@@ -546,7 +553,8 @@ pub(crate) fn with_error(el: AnyElement, error: Option<String>, style: &crate::t
             div()
                 .mt(px(crate::shell_style::space::S3))
                 .font(style.mono.clone())
-                .text_size(px(crate::shell_style::ui_scale().sm.size))
+                .text_size(px(sm.size))
+                .line_height(px(sm.line_height))
                 .text_color(p.danger)
                 .flex()
                 .flex_col()

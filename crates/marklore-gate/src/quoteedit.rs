@@ -1516,14 +1516,7 @@ impl Editor {
     }
 
     pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
-        let Some(item_ix) = self.block_to_list_item(ix) else {
-            return;
-        };
-        if item_ix >= self.list.item_count() {
-            return;
-        }
-        self.capture_reading_pin(ix);
-        self.list.remeasure_items(item_ix..item_ix + 1);
+        self.reestimate_rows(Some(ix..ix + 1), true);
     }
 
     fn is_atomic_pin_path(&self, path: &TextPath) -> bool {
