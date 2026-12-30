@@ -62,9 +62,14 @@ impl TreeWriteQueue {
     }
 
     pub(crate) fn needs_editor(&self, id: gpui::EntityId) -> bool {
-        self.picking.contains(&id)
-            || matches!(&self.active,
-                Some(Active::Running { owner, .. } | Active::Asking { owner }) if *owner == Some(id))
+        self.picking.contains(&id) || self.has_write_of(id)
+    }
+
+    /// Whether a write of the editor `id` is running or queued. The open dialog
+    /// for its copy's name is none: closing the tab gives that copy up.
+    pub(crate) fn has_write_of(&self, id: gpui::EntityId) -> bool {
+        matches!(&self.active,
+            Some(Active::Running { owner, .. } | Active::Asking { owner }) if *owner == Some(id))
             || self.queue.iter().any(|job| job.editor_id() == Some(id))
     }
 

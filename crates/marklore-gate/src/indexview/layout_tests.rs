@@ -1026,7 +1026,8 @@ mod suite {
                             s.replace_text_in_range(None, &conflict_text, w, cx);
                         });
                     });
-                    conflict_written = Some(conflict_text);
+                    // What was typed stays; its address follows the file.
+                    conflict_written = Some(format!("- [Changed]({file})\n- [Extra](Extra.md)\n"));
                 }
                 draw_title_frame(vcx);
             }

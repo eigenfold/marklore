@@ -127,7 +127,7 @@ impl Shell {
     /// Whether closing the tab holding `ed` must wait for an in-flight write
     /// or a title rename that is waiting or queued.
     pub(crate) fn tab_write_busy(&self, ed: &Entity<Editor>, cx: &App) -> bool {
-        self.tree_queue.needs_editor(ed.entity_id())
+        self.tree_queue.has_write_of(ed.entity_id())
             || matches!(
                 ed.read(cx).unfinished_index_title(),
                 Some(
@@ -3171,6 +3171,7 @@ mod tests {
                 s.close(0, w, cx);
                 assert!(!s.tree_queue.needs_editor(id));
             });
+            assert_eq!(desk.strip(), "*e", "the open dialog does not hold the tab");
             desk.vcx.simulate_new_path_selection(|_| None);
             desk.draw();
         }
