@@ -1842,10 +1842,6 @@ impl Document {
             && !self.is_html_image_line_with(p, read)
     }
 
-    fn can_hold_open_raw_block(&self, p: &TextPath) -> bool {
-        self.can_hold_open_raw_block_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
-    }
-
     /// Hands `old`'s `BlockId`s (and transient view state: HTML fold overrides,
     /// inner `RawInner` IDs, native fold overrides, and the open raw block editor)
     /// to this freshly parsed document using the single 3-phase pairing rule
