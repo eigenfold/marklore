@@ -4225,6 +4225,7 @@ mod suite {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn first_block_diagram_picture_and_formula_stay_at_top_and_diagram_zoom_keeps_top_edge() {
         use crate::editor::Editor;

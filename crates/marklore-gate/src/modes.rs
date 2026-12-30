@@ -1198,6 +1198,7 @@ impl Editor {
         let path = loc.path().clone();
         self.reveal_path_for_navigation(&path);
         self.cancel_reveal();
+        self.smooth_scroll.cancel();
         let block = self
             .block_to_list_item(path.block)
             .unwrap_or_else(|| path.block.min(self.list.item_count().saturating_sub(1)));

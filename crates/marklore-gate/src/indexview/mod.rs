@@ -8,6 +8,7 @@
 
 
 mod actions;
+pub(crate) use actions::index_slot_top_pad;
 mod create;
 mod hover;
 mod load;

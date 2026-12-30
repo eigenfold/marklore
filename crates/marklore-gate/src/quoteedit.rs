@@ -150,7 +150,7 @@ impl ReadingPin {
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     drawn_texts: DrawnTexts,
-    pub(crate) footnote_drawn: crate::preview_render::FootnoteDrawn,
+    pub(crate) footnote_drawn: crate::linkpreview::FootnoteDrawn,
     pub(crate) reveal: crate::links::RevealOwner,
     pub(crate) layout_rev: u64,
     pub(crate) pressed_mark: std::rc::Rc<std::cell::RefCell<Option<String>>>,
@@ -2978,6 +2978,7 @@ mod tests {
         use super::HitEpoch;
         let base = HitEpoch {
             doc_rev: 3,
+            layout_rev: 0,
             mode: crate::modes::Mode::Edit,
             fold_rev: 1,
             body_size: crate::settings::BODY_SIZE_DEFAULT,
@@ -2990,6 +2991,7 @@ mod tests {
         };
         assert_eq!(base, base);
         assert_ne!(base, HitEpoch { index_rows: Some(1), ..base });
+        assert_ne!(base, HitEpoch { layout_rev: 1, ..base });
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });

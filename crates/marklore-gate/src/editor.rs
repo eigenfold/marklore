@@ -978,7 +978,7 @@ impl Editor {
     /// in view. `from_block` is where the edit started, before it.
     pub(crate) fn edited(&mut self, from_block: usize, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(false, cx);
-        self.cancel_reveal();
+        self.cancel_reveal_for_edit();
         self.bump_rev();
         if self.composition_before.is_none() {
             self.mark_dirty();
@@ -1025,12 +1025,13 @@ impl Editor {
         if !keep_glide {
             self.smooth_scroll.cancel();
         }
-        let id = self.drag_state_mut().reveal.set(crate::links::RevealRequest::new(
+        let req = crate::links::RevealRequest::new(
             crate::links::RevealAsker::Caret,
             self.doc_rev(),
             crate::links::RevealTarget::Caret { smooth_near: true },
             6,
-        ));
+        );
+        let id = self.drag_state_mut().reveal.set(req);
         if keep_glide {
             self.smooth_scroll.rebind_caret_reveal(id);
         }

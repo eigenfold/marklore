@@ -1543,6 +1543,16 @@ impl Editor {
         had || had_glide
     }
 
+    /// An edit ends the request, not the glide that follows the caret: the
+    /// next request carries it on, so typing at the edge of the view stays smooth.
+    pub(crate) fn cancel_reveal_for_edit(&mut self) {
+        if self.smooth_scroll.following_caret() {
+            self.clear_pending_reveal();
+        } else {
+            self.cancel_reveal();
+        }
+    }
+
     pub(crate) fn cancel_reveal_if_caret(&mut self) {
         self.drag_state_mut().reveal.cancel_if_caret();
     }
@@ -1699,12 +1709,13 @@ impl Editor {
     pub(crate) fn queue_pending_anchor(&mut self, anchor: String) {
         self.zoom_pin = None;
         self.clear_reading_pin();
-        self.drag_state_mut().reveal.set(RevealRequest::new(
+        let req = RevealRequest::new(
             RevealAsker::HeadingLink,
             self.doc_rev(),
             RevealTarget::PendingAnchor { anchor, record_history: false },
             crate::find::MAX_REVEAL_TRIES,
-        ));
+        );
+        self.drag_state_mut().reveal.set(req);
     }
 
     pub(crate) fn reveal_ai_mark_by_id(
@@ -2081,7 +2092,7 @@ impl Editor {
                 if !glide_started {
                     let top_level = doc_path.is_none_or(|p| p.steps.is_empty());
                     let sa = if in_index {
-                        crate::indexview::actions::index_slot_top_pad(self, item_ix)
+                        crate::indexview::index_slot_top_pad(self, item_ix)
                     } else if let Some(p) = doc_path {
                         self.places.get(p.block).map_or(0.0, |pl| pl.space_above)
                             + if item_ix == 0 { f32::from(self.note_top_inset) } else { 0.0 }
@@ -2180,7 +2191,7 @@ impl Editor {
                     self.smooth_scroll.request_reveal_frame(window);
                 }
                 let sa = if in_index {
-                    crate::indexview::actions::index_slot_top_pad(self, item_ix)
+                    crate::indexview::index_slot_top_pad(self, item_ix)
                 } else {
                     self.places.get(item_ix).map_or(0.0, |p| p.space_above)
                 };

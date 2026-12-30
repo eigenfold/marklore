@@ -182,95 +182,81 @@ pub(crate) fn indented_def(source: &str) -> Option<String> {
     (out != source).then_some(out)
 }
 
-/// The Markdown inside a definition, `rest` being all of it behind its label,
-/// line for line: each line ends as the line of `rest` does.
-pub(crate) fn def_inner(rest: &str) -> String {
-    let mut lines = rest.split('\n').map(|line| line.trim_end_matches('\r'));
-    let mut inner = lines.next().unwrap_or("").trim_start_matches([' ', '\t']).to_owned();
-    for line in lines {
-        inner.push('\n');
-        // Blank lines stay inside a definition of several paragraphs.
-        if !line.trim().is_empty() {
-            inner.push_str(strip_def_continuation(line));
-        }
-    }
-    inner
+/// One line of a definition: `len` bytes of text at `from` in what stands
+/// behind the label, and at `at` in the Markdown read from it.
+struct DefLine {
+    from: usize,
+    at: usize,
+    len: usize,
 }
 
-/// Maps a byte `range` in a footnote definition's raw `source` to its trimmed
-/// body string and the corresponding byte range inside that body.
-/// Returns `None` if `source` is not a footnote definition or `range` does not
-/// overlap the parsed body text.
+/// The Markdown inside a definition, `rest` being all of it behind its label,
+/// line for line: each line ends as the line of `rest` does.
+fn def_inner_lines(rest: &str) -> (String, Vec<DefLine>) {
+    let mut inner = String::with_capacity(rest.len());
+    let mut lines = Vec::new();
+    let mut from = 0;
+    for (i, whole) in rest.split('\n').enumerate() {
+        let line = whole.trim_end_matches('\r');
+        let text = if i == 0 {
+            line.trim_start_matches([' ', '\t'])
+        } else if line.trim().is_empty() {
+            // Blank lines stay inside a definition of several paragraphs.
+            ""
+        } else {
+            strip_def_continuation(line)
+        };
+        if i > 0 {
+            inner.push('\n');
+        }
+        lines.push(DefLine { from: from + line.len() - text.len(), at: inner.len(), len: text.len() });
+        inner.push_str(text);
+        from += whole.len() + 1;
+    }
+    (inner, lines)
+}
+
+pub(crate) fn def_inner(rest: &str) -> String {
+    def_inner_lines(rest).0
+}
+
+/// The body of a definition: its Markdown without the empty ends.
+fn def_body(inner: &str) -> &str {
+    inner
+        .trim_end_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['\r', '\n'])
+}
+
+/// The body of the footnote definition `source`, and where the text of the
+/// byte `range` of `source` stands in it; `None` when no text of the body is
+/// in the range.
 pub fn def_source_to_body_range(
     source: &str,
     range: std::ops::Range<usize>,
 ) -> Option<(String, std::ops::Range<usize>)> {
     let (_, rest) = split_def_header(source)?;
-    let rest_off = source.len() - rest.len();
-    if range.end <= rest_off {
-        return None;
-    }
-    let mut inner = String::new();
-    let mut segs: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
-    let mut src_pos = rest_off;
-    for (i, raw_line) in rest.split('\n').enumerate() {
-        if i > 0 {
-            let nl_in = inner.len();
-            inner.push('\n');
-            if src_pos > rest_off {
-                segs.push((src_pos - 1..src_pos, nl_in..nl_in + 1));
-            }
-        }
-        let line_no_cr = raw_line.trim_end_matches('\r');
-        let line_start = src_pos;
-        if i == 0 {
-            let trimmed_start = line_no_cr.trim_start_matches([' ', '\t']);
-            let skip = line_no_cr.len() - trimmed_start.len();
-            let in_start = inner.len();
-            inner.push_str(trimmed_start);
-            if !trimmed_start.is_empty() {
-                segs.push((line_start + skip..line_start + line_no_cr.len(), in_start..inner.len()));
-            }
-        } else if !line_no_cr.trim().is_empty() {
-            let stripped = strip_def_continuation(line_no_cr);
-            let skip = line_no_cr.len() - stripped.len();
-            let in_start = inner.len();
-            inner.push_str(stripped);
-            if !stripped.is_empty() {
-                segs.push((line_start + skip..line_start + line_no_cr.len(), in_start..inner.len()));
-            }
-        }
-        src_pos += raw_line.len() + 1;
-    }
-    let lead_trim = inner.len() - inner.trim_start_matches(['\r', '\n']).len();
-    let trimmed = inner[lead_trim..].trim_end_matches([' ', '\t', '\r', '\n']).to_string();
-    let mut min_in: Option<usize> = None;
-    let mut max_in: Option<usize> = None;
-    for (sr, ir) in segs {
-        let ov_start = sr.start.max(range.start);
-        let ov_end = sr.end.min(range.end);
-        if ov_start < ov_end {
-            let mapped_s = ir.start + (ov_start - sr.start);
-            let mapped_e = ir.start + (ov_end - sr.start);
-            min_in = Some(min_in.map_or(mapped_s, |m| m.min(mapped_s)));
-            max_in = Some(max_in.map_or(mapped_e, |m| m.max(mapped_e)));
+    let label_len = source.len() - rest.len();
+    let (inner, lines) = def_inner_lines(rest);
+    let body = def_body(&inner);
+    let lead = inner.len() - inner.trim_start_matches(['\r', '\n']).len();
+    let mut found: Option<std::ops::Range<usize>> = None;
+    for line in &lines {
+        let start = range.start.max(label_len + line.from) - label_len;
+        let end = range.end.min(label_len + line.from + line.len).saturating_sub(label_len);
+        if start < end {
+            let end = line.at + end - line.from;
+            found = Some(found.map_or(line.at + start - line.from, |f| f.start)..end);
         }
     }
-    let (s_in, e_in) = (min_in?, max_in?);
-    let s = trimmed.floor_char_boundary(s_in.saturating_sub(lead_trim).min(trimmed.len()));
-    let e = trimmed.ceil_char_boundary(e_in.saturating_sub(lead_trim).min(trimmed.len())).max(s);
-    if s >= trimmed.len() && e >= trimmed.len() && !trimmed.is_empty() {
-        return None;
-    }
-    Some((trimmed, s..e))
+    let found = found?;
+    let (start, end) = (found.start - lead, (found.end - lead).min(body.len()));
+    (start < end).then(|| (body.to_owned(), start..end))
 }
 
 fn parse_footnote_def_with_body(source: &str) -> Option<(String, Vec<Block>, String)> {
     let (label, rest) = split_def_header(source)?;
     let inner = def_inner(rest);
-    let trimmed = inner
-        .trim_end_matches([' ', '\t', '\r', '\n'])
-        .trim_start_matches(['\r', '\n']);
+    let trimmed = def_body(&inner);
     let blocks = if trimmed.trim().is_empty() {
         Vec::new()
     } else {
