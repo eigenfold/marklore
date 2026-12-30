@@ -470,22 +470,26 @@ pub(crate) enum StripEntry {
     Tab(usize),
 }
 
+/// What a tree operation changed in the text of the open notes.
+pub(crate) struct DraftsPatched {
+    pub patched_count: usize,
+    pub patched_links: usize,
+    pub skipped_conflicts: usize,
+    /// Every note the operation had a patch for, by `path_key`.
+    pub patched_keys: HashSet<String>,
+    pub pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate>,
+    /// The notes that stand in `pending_updates`, by `path_key`.
+    pub updated_keys: HashSet<String>,
+    pub lazy_changed: bool,
+}
+
 impl Shell {
-    #[allow(clippy::type_complexity)]
     pub(crate) fn apply_outcome_draft_patches(
         &mut self,
         patches: &[marklore_core::treeops::DraftPatch],
         has_undo: bool,
         cx: &mut Context<Self>,
-    ) -> (
-        usize,
-        usize,
-        usize,
-        HashSet<String>,
-        Vec<crate::treedialogs::PendingDraftUndoUpdate>,
-        HashSet<String>,
-        bool,
-    ) {
+    ) -> DraftsPatched {
         let mut patched_count = 0usize;
         let mut patched_links = 0usize;
         let mut skipped_conflicts = 0usize;
@@ -546,7 +550,7 @@ impl Shell {
                 });
             }
         }
-        (
+        DraftsPatched {
             patched_count,
             patched_links,
             skipped_conflicts,
@@ -554,7 +558,7 @@ impl Shell {
             pending_updates,
             updated_keys,
             lazy_changed,
-        )
+        }
     }
 
     pub(crate) fn apply_lazy_outcome_rewrites(
@@ -1118,7 +1122,6 @@ fn close_tab_with_overlays(s: &mut Shell, id: TabId, w: &mut Window, cx: &mut Co
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tab_element(
     shell_ent: &Entity<Shell>,
     ix: usize,

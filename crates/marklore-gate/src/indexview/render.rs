@@ -459,7 +459,6 @@ pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyEle
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_new_page_input_row(
     ix: &IndexViewState,
     slot_ix: usize,
@@ -502,7 +501,6 @@ pub(super) fn render_new_page_input_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_run_header(
     this_ed: &Editor,
     this: &Entity<Editor>,
@@ -682,7 +680,6 @@ pub(super) fn render_run_footer(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_index_entry_row(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -1502,7 +1499,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     id: String,
     icon: Icon,
@@ -1557,7 +1553,6 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     el.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ix_text_button(this_ed: &Editor,
     id: String,
     label: &'static str,
@@ -1610,7 +1605,6 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     btn
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_header(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -1715,7 +1709,6 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_item(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -2045,7 +2038,6 @@ pub(super) fn toggle_index_fold_by_key(this_ed: &mut Editor, fold_key: &str, cx:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_entry_title_highlighted(
     id: SharedString,
     title: &str,

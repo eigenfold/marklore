@@ -134,7 +134,6 @@ pub fn remove_dir_all_matching_identity(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn remove_dir_all_matching_identity_with(
     path: &Path,
     expected_id: &FileIdentity,

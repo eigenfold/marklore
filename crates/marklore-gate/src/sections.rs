@@ -598,7 +598,6 @@ impl PlacesCache {
 
     /// Updates `places` for `blocks` and returns top-level indices whose
     /// `indent` or `space_above` changed (for list remeasurement).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         blocks: &[marklore_core::Entry],
@@ -791,7 +790,6 @@ pub(crate) fn undrawn_row_height(
 /// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
 /// so the scrollbar thumb starts near its true size and position before idle layout
 /// measures every block.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_block_heights(
     blocks: &[&Block],
     places: &[Place],
@@ -889,7 +887,6 @@ pub(crate) fn list_item_height_hint_in(
 }
 
 /// One item with the gap to the item before it; `inner_w` is the width beside the marker.
-#[allow(clippy::too_many_arguments)]
 fn estimate_list_item(
     items: &[ListItem],
     i: usize,

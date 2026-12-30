@@ -1752,7 +1752,6 @@ impl Shell {
         self.save_as_picked(ix, chosen, picker_overwrite, after, focus, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_as_picked(
         &mut self,
         ix: usize,
@@ -2635,7 +2634,7 @@ impl Shell {
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
-        let (
+        let crate::tabs::DraftsPatched {
             patched_count,
             patched_links,
             mut skipped_conflicts,
@@ -2643,7 +2642,7 @@ impl Shell {
             mut pending_updates,
             mut updated_keys,
             mut lazy_changed,
-        ) = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
+        } = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
         let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
             .disk_rewrites
             .iter()
@@ -2810,7 +2809,6 @@ impl Shell {
         queue::pump_tree_op_queue(self, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rename_from_index(
         &mut self,
         editor_id: gpui::EntityId,

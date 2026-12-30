@@ -171,7 +171,6 @@ pub(super) fn icon_button(
 /// toolbar; `.diagram-host`: paper, 12 px padding, centred), as a figure.
 /// In Read (`editable` false) the source is not offered: the caret cannot
 /// leave it there, so the figure would stay as code.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn diagram_card(
     this: &Entity<Editor>,
     doc_rev: u64,
@@ -340,7 +339,6 @@ pub(super) fn figure_frame(fit: Fit, paint: impl FnOnce(Bounds<Pixels>, &mut Win
 /// exact fitted size when known or a stable line-based estimate, painted in
 /// the theme's diagram paper colour with no text or spinner. Painting it
 /// starts the compile; `waiter` is who draws again when it is done.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pending_frame(
     key: CompileKey,
     raw: Arc<str>,
@@ -367,7 +365,6 @@ pub(super) fn pending_frame(
 
 /// `frame` in the `mermaid` code card's body, with `buttons` over its top
 /// right.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn host_card(
     id: gpui::ElementId,
     editor: Option<Entity<Editor>>,
@@ -495,7 +492,6 @@ impl RenderOnce for DiagramHoverCard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn hover_card(
     id: SharedString,
     group: &'static str,

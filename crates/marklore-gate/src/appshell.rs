@@ -1301,7 +1301,6 @@ impl Shell {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_save_as_other(
         &mut self,
         editor_id: gpui::EntityId,

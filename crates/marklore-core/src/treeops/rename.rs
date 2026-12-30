@@ -350,7 +350,6 @@ pub(super) fn prepare_held_note_link_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn disk_link_update(
     file: &Path,
     now_path: PathBuf,

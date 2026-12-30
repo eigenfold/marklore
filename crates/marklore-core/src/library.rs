@@ -714,7 +714,6 @@ fn overwrite_existing_note_with_hook(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn overwrite_existing_note_with_ops(
     path: &Path,
     name: &str,
@@ -835,7 +834,6 @@ fn save_note_with_identity_locked_with(
     .map_err(SaveNoteError::into_message)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn save_note_with_identity_typed_locked_with(
     root: Option<&Path>,
     path: &Path,

@@ -270,7 +270,6 @@ pub(super) fn tokenize_range_with_dests(
     tokens
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn push_refined_hunk_edits(
     old_text: &str,
     new_text: &str,
@@ -2032,7 +2031,6 @@ pub(super) fn replace_file_atomic_checked_detailed(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn replace_tree_file_checked_with(
     file: &Path,
     before: &[u8],
@@ -2104,7 +2102,6 @@ impl FileIdentity {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn replace_file_atomic_checked_detailed_with(
     file: &Path,
     after: &[u8],
@@ -2244,7 +2241,6 @@ pub(super) fn restore_written_with(
 /// `held`, kept open: a file at `file` or at the aside name counts as the
 /// one written only while the file held is still on disk. `publish` puts
 /// the staged old bytes in place (`publish_staged`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn restore_held_with(
     file: &Path,
     written_id: &FileIdentity,
@@ -2813,7 +2809,6 @@ pub fn create_entry_with_template(
 }
 
 /// `create_entry_with_template` with the folder's index found by `find_index`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_entry_in(
     root: &Path,
     folder: &Path,

@@ -413,7 +413,6 @@ fn estimate_row_with(
 }
 
 /// The blocks of `doc`, a part of the note as it was or will be.
-#[allow(clippy::too_many_arguments)]
 fn render_part(
     doc: &Document,
     details_folds: Option<&HashMap<TextPath, bool>>,
@@ -440,7 +439,6 @@ fn render_part(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_before_after_sides(
     id_tag: &'static str,
     ix: usize,
@@ -522,7 +520,6 @@ fn render_before_after_sides(
     sides.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_revise_row(
     ix: usize,
     revise: &ReviseDoc,
@@ -801,7 +798,6 @@ fn render_revise_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_compare_row(
     ix: usize,
     cmp: &CompareDoc,
@@ -885,7 +881,6 @@ fn render_compare_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_source_row(
     ix: usize,
     src: &SourceDoc,

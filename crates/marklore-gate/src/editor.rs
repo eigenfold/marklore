@@ -1555,7 +1555,6 @@ fn clamp_scroll_offset(block: usize, offset_y: f32, item_count: usize) -> Option
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn can_undo_or_redo(can_format: bool, is_read: bool, rich_ok: bool, rich_blocked: bool, is_diff: bool, is_index_view: bool, is_generated_index: bool, raw_top: bool, marked: bool) -> bool {
     if marked || (is_diff && is_read) || is_generated_index { return false; }
     if is_read && (!rich_ok || rich_blocked) && !is_index_view && !raw_top { return false; }
@@ -1647,7 +1646,6 @@ impl Editor {
         self.click_at(caret, false, shift, window.modifiers().alt, count, formula, None, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn click_at(
         &mut self,
         caret: Caret,

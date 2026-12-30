@@ -339,7 +339,6 @@ impl ShownNotes {
 
 /// What an object atom draws as, and its width. `note`: the number of the footnote it shows
 /// and whether that reads as a link.
-#[allow(clippy::too_many_arguments)]
 fn atom_draw(
     a: &Inline,
     read: bool,
@@ -666,7 +665,6 @@ pub fn layout(
     layout_with_broken(flat, style, width, formulas, marked, img_ctx, code_highlights, None, window)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn layout_with_broken(
     flat: &Flat,
     style: &TextStyle,
@@ -681,7 +679,6 @@ pub fn layout_with_broken(
     layout_full(flat, style, width, true, true, formulas, marked, img_ctx, code_highlights, broken_links, &ShownNotes::default(), window)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_with_notes(
     flat: &Flat,
     style: &TextStyle,
@@ -694,7 +691,6 @@ pub(crate) fn layout_with_notes(
 }
 
 /// Measure unwrapped text and image boxes capped to the available room.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_unwrapped_with_footnotes_at(
     flat: &Flat,
     style: &TextStyle,
@@ -730,7 +726,6 @@ pub(crate) const UNWRAPPED_W: Pixels = Pixels::MAX;
 /// `rawdraw.rs`, a diff's bands) with optional images, code highlighting, footnotes
 /// (looked up at `path`, with the occurrence offsets, and whether they read as
 /// links), and the alignment of the text and of its lines of images (`effective_image_align`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_at(
     flat: &Flat,
     path: Option<&TextPath>,
@@ -752,7 +747,6 @@ pub(crate) fn layout_read_only_at(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_in(
     flat: &Flat,
     path: Option<&TextPath>,
@@ -780,7 +774,6 @@ fn offsets_in(offsets: &[usize], r: Range<usize>) -> &[usize] {
     &offsets[offsets.partition_point(|&at| at < r.start)..offsets.partition_point(|&at| at < r.end)]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_full(
     flat: &Flat,
     style: &TextStyle,
@@ -2272,7 +2265,6 @@ fn align_image_lines(lines: &mut [Line], width: Pixels, align: marklore_core::im
 }
 
 /// The layout of the text block at `path` of `editor`; `preset` and `fn_occ` as in `TextBlock`.
-#[allow(clippy::too_many_arguments)]
 fn build(
     editor: &Entity<Editor>,
     path: &TextPath,
@@ -2347,7 +2339,6 @@ pub(crate) fn has_image_atom(flat: &Flat) -> bool {
 /// A block's layout out of `LAYOUT_CACHE`, laid out when it is not there. The editors and every
 /// read-only drawing go through here, so the entry holds all that `layout_full` reads; reference
 /// definitions are the ones active around the call (`with_ref_defs_arc`).
-#[allow(clippy::too_many_arguments)]
 fn cached_layout(
     flat: &Flat,
     path: Option<&TextPath>,

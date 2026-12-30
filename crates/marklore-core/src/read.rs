@@ -1348,7 +1348,6 @@ fn has_blank_line_between(text: &str, from: usize, to: usize) -> bool {
 /// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
 /// Lists nest by calling this again for every level, so what does not lead to a list
 /// is read in functions of its own: their variables would take stack at every level.
-#[allow(clippy::too_many_arguments)]
 fn read_block_into(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -1441,7 +1440,6 @@ fn read_heading(
 }
 
 /// The list of `events`, its start and end among them.
-#[allow(clippy::too_many_arguments)]
 fn read_list(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -1556,7 +1554,6 @@ fn parse_columns(source: &str, want_headings: bool) -> Option<(Block, Vec<Option
 }
 
 /// Pushes the column block read at `start` of `text`, whose bodies stand at `bodies`.
-#[allow(clippy::too_many_arguments)]
 fn push_columns(
     text: &str,
     start: usize,
@@ -1584,7 +1581,6 @@ fn push_columns(
 }
 
 /// The column block or the HTML block starting at event `i`; the index of the event after it.
-#[allow(clippy::too_many_arguments)]
 fn read_html(
     text: &str,
     events: &[(Event, Range<usize>)],

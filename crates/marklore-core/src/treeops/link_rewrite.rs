@@ -380,7 +380,6 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
 /// `moved_to` is the note's new folder when the note itself moved (callers
 /// compare the folders once per note). `new_anchor` gives the new name of an
 /// anchor from the note's path key and the old name.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn rewrite_destination<'a>(
     raw: &str,
     kind: DestKind,

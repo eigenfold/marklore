@@ -233,7 +233,6 @@ fn write_version_node(
     buf[start..start + 2].copy_from_slice(&total_len.to_le_bytes());
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_resource(
     buf: &mut Vec<u8>,
     type_marker: u16,

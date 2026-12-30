@@ -1931,7 +1931,6 @@ fn image_bar_click(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,

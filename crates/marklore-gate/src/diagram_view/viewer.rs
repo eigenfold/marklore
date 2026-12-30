@@ -379,7 +379,6 @@ fn detail_region(c: &Compiled, image: Bounds<Pixels>, view: Bounds<Pixels>, z: f
     Some((crop, part))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn viewer_toolbar_btn(
     id: impl Into<gpui::ElementId>,
     focus: FocusHandle,

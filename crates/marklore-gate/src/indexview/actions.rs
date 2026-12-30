@@ -691,7 +691,6 @@ pub(super) fn create_missing_entry(this_ed: &mut Editor,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_missing_entry(
     this_ed: &mut Editor,
     made: MissingCreated,

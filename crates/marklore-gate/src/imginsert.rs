@@ -654,7 +654,6 @@ impl Editor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn can_insert_image_for_state(
         editable: bool,
         has_source_target: bool,

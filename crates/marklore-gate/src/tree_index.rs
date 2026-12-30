@@ -174,7 +174,6 @@ fn open_index_icon_button(
 }
 
 /// Renders the trailing open-index button container for a folder tree row.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_row_index_button(
     ix: usize,
     hover_group: String,

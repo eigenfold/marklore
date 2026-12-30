@@ -179,7 +179,6 @@ impl Palette {
     pub fn group(&self, color: crate::tabgroups::GroupColor) -> GroupPalette {
         self.tab_groups[color.index()]
     }
-    #[allow(clippy::too_many_arguments)]
     fn build(
         bg_rgb: u32,
         paper_rgb: u32,
