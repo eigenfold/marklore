@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
 use crate::i18n::{t, tf};
+use crate::index_list;
 use crate::library;
 use super::*;
 
@@ -210,7 +211,7 @@ pub(super) fn plan_rename_with(
         if let Some(before_text) = text.as_deref()
             && leading_heading(before_text).is_some()
         {
-            let h = crate::index_list::collapse_whitespace(title);
+            let h = index_list::collapse_whitespace(title);
             let et = plain_title(&h);
             let after_text = set_note_name(before_text, Some(&h), None, false)
                 .unwrap_or_else(|| before_text.to_string());
