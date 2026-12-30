@@ -3505,287 +3505,282 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn l3_modal_rules_table() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/l3-modals.tsv");
+        for row in table.lines().skip(1).filter(|row| !row.trim().is_empty()) {
+            // A thread of its own for each: what a thread keeps by entity id would
+            // otherwise meet the entities of the next app, whose ids start anew.
+            let ran = std::thread::scope(|scope| scope.spawn(|| l3_modal_row(row)).join());
+            if let Err(panic) = ran {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn l3_modal_row(row: &str) {
         use crate::modes::Mode;
         use gpui::{EntityInputHandler as _, Modifiers, TestAppContext};
         use marklore_core::edit::{Caret, TextPath};
 
-        let table = include_str!("../../marklore-core/tests/fixtures/rules/l3-modals.tsv");
-        let saved_split = crate::settings::current().edit_split;
-        struct RestoreSplit(bool);
-        impl Drop for RestoreSplit {
-            fn drop(&mut self) {
-                let mut settings = crate::settings::current();
-                settings.edit_split = self.0;
-                crate::settings::set(settings);
-            }
-        }
-        let _restore = RestoreSplit(saved_split);
         let mut settings = crate::settings::current();
         settings.edit_split = false;
         crate::settings::set(settings);
 
-        let body = "paragraph line\n\n".repeat(80);
-        let a_text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n{body}");
-        let b_text = body;
+        let b_text = "paragraph line\n\n".repeat(80);
+        let a_text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n{b_text}");
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [case, note_col, win_col, toast_col, keys_col, wheel_col] = cols[..] else {
+            panic!("bad row: {row:?}");
+        };
+        let want_note = note_col == "yes";
+        let want_win = win_col == "yes";
+        let want_toast = toast_col == "yes";
+        let want_keys = keys_col == "yes";
+        let want_wheel = wheel_col == "yes";
 
-        for row in table.lines().skip(1) {
-            if row.trim().is_empty() {
-                continue;
-            }
-            let cols: Vec<&str> = row.split('\t').collect();
-            let [case, note_col, win_col, toast_col, keys_col, wheel_col] = cols[..] else {
-                panic!("bad row: {row:?}");
-            };
-            let want_note = note_col == "yes";
-            let want_win = win_col == "yes";
-            let want_toast = toast_col == "yes";
-            let want_keys = keys_col == "yes";
-            let want_wheel = wheel_col == "yes";
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-l3-modals-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let a_path = lib.join("a.md");
+        let b_path = lib.join("b.md");
+        std::fs::write(&a_path, &a_text).unwrap();
+        std::fs::write(&b_path, &b_text).unwrap();
+        let settings_path = dir.join("settings.cfg");
 
-            let dir = marklore_core::paths::canonical_temp_dir()
-                .join(format!("marklore-l3-modals-{case}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let lib = dir.join("lib");
-            std::fs::create_dir_all(&lib).unwrap();
-            let a_path = lib.join("a.md");
-            let b_path = lib.join("b.md");
-            std::fs::write(&a_path, &a_text).unwrap();
-            std::fs::write(&b_path, &b_text).unwrap();
-            let settings_path = dir.join("settings.cfg");
-
-            let mut cx = TestAppContext::single();
-            cx.update(|cx| {
-                cx.set_reduce_motion(true);
-                crate::editor::bind_keys(cx);
-                crate::shell::bind_keys(cx);
-                crate::find::bind_keys(cx);
-                crate::treedialogs::bind_keys(cx);
-                crate::tree::bind_keys(cx);
-                crate::dialog::bind_keys(cx);
-                crate::diagram_view::bind_keys(cx);
-            });
-            let style = crate::editor::state_tests::test_style();
-            let lib_for_shell = lib.clone();
-            let (shell, vcx) = cx.add_window_view(move |w, cx| {
-                w.set_scroll_layers(false);
-                let mut s = Shell::new(None, Default::default(), style, "test-l3", 18, settings_path, w, cx);
-                s.sidebar_visible = true;
-                let mut roots = crate::settings::LibraryRoots::default();
-                roots.add(lib_for_shell);
-                let mut tree = crate::tree::Tree::new(roots, cx);
-                tree.refresh_all(cx);
-                s.tree = Some(tree);
-                s
-            });
-            vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
-            let (tid0, ed0) = vcx.update(|w, cx| {
-                w.activate_window();
-                shell.update(cx, |s, cx| {
-                    s.open_paths(vec![a_path.clone(), b_path.clone()], w, cx);
-                    assert_eq!(s.tabs.len(), 2, "{case}");
-                    for tab in &s.tabs {
-                        if let Some(ed) = tab.editor() {
-                            ed.update(cx, |e, cx| {
-                                e.set_mode(Mode::Edit, w, cx);
-                                if e.doc.blocks.len() > 1 {
-                                    e.move_to(Caret { path: TextPath::top(1), at: 0 }, false, cx);
-                                }
-                            });
-                        }
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+            crate::tree::bind_keys(cx);
+            crate::dialog::bind_keys(cx);
+            crate::diagram_view::bind_keys(cx);
+        });
+        let style = crate::editor::state_tests::test_style();
+        let lib_for_shell = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-l3", 18, settings_path, w, cx);
+            s.sidebar_visible = true;
+            let mut roots = crate::settings::LibraryRoots::default();
+            roots.add(lib_for_shell);
+            let mut tree = crate::tree::Tree::new(roots, cx);
+            tree.refresh_all(cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        let (tid0, ed0) = vcx.update(|w, cx| {
+            w.activate_window();
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![a_path.clone(), b_path.clone()], w, cx);
+                assert_eq!(s.tabs.len(), 2, "{case}");
+                for tab in &s.tabs {
+                    if let Some(ed) = tab.editor() {
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(Mode::Edit, w, cx);
+                            if e.doc.blocks.len() > 1 {
+                                e.move_to(Caret { path: TextPath::top(1), at: 0 }, false, cx);
+                            }
+                        });
                     }
-                    s.activate_with_reveal(0, true, w, cx);
-                    (s.tabs[0].id, s.tabs[0].editor().cloned().unwrap())
-                })
-            });
-            vcx.run_until_parked();
-            vcx.update(|w, cx| w.draw(cx).clear(cx));
-            vcx.run_until_parked();
+                }
+                s.activate_with_reveal(0, true, w, cx);
+                (s.tabs[0].id, s.tabs[0].editor().cloned().unwrap())
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
 
-            match case {
-                "none" => {}
-                "settings" => {
-                    vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
-                }
-                "close-confirm" => {
-                    vcx.update(|w, cx| shell.update(cx, |s, cx| s.confirm(tid0, AfterClose::Tab, w, cx)));
-                }
-                "quit-prompt" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| s.open_quit_prompt(crate::session::QuitPrompt::Dirty, w, cx));
-                    });
-                }
-                "showcase-prompt" => {
-                    let prompt = crate::showcase::ShowcasePrompt {
-                        lang: marklore_core::showcase::ShowcaseLang::En,
-                        parent: dir.clone(),
-                        existing: dir.join("ex"),
-                        next_copy: dir.join("next"),
-                        reason: marklore_core::showcase::ConflictReason::Foreign,
-                    };
-                    vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_showcase_prompt(prompt, w, cx)));
-                }
-                "group-dialog" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.open_group_dialog(crate::tabbar_ext::GroupDialogMode::CreateForTab(tid0), w, cx);
-                        });
-                    });
-                }
-                "multi-export" => {
-                    vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_multi_export_picker(w, cx)));
-                }
-                "tree-confirm-trash" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.tree.as_mut().unwrap().selected_row = Some(b_path.clone());
-                            s.trigger_tree_trash(w, cx);
-                        });
-                    });
-                }
-                "peek-external-link" => {
-                    let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
-                    vcx.update(|w, cx| {
-                        peek.update(cx, |pk, cx| pk.confirm_external_link("https://example.com".into(), w, cx));
-                    });
-                }
-                "editor-modal" => {
-                    vcx.update(|w, cx| {
-                        ed0.update(cx, |e, cx| {
-                            e.open_dialog(
-                                crate::dialog::ModalDialog {
-                                    title: "T".into(),
-                                    message: "M".into(),
-                                    buttons: Vec::new(),
-                                    default_ix: 0,
-                                    cancel_ix: 0,
-                                },
-                                w,
-                                cx,
-                            );
-                        });
-                    });
-                }
-                "repair-dialog" => {
-                    vcx.update(|w, cx| {
-                        ed0.update(cx, |e, cx| e.open_repair_dialog("missing.md".into(), w, cx));
-                    });
-                }
-                "diagram-viewer" => {
-                    vcx.update(|w, cx| {
-                        ed0.update(cx, |e, cx| e.open_diagram_viewer(&TextPath::top(0), w, cx).unwrap());
-                    });
-                }
-                "toolbar-form" => {
-                    vcx.update(|w, cx| {
-                        ed0.update(cx, |e, cx| e.open_table_form(w, cx));
-                    });
-                }
-                "tree-rename" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.open_name_prompt(
-                                crate::treedialogs::NamePromptKind::Rename {
-                                    old_name: "b.md".into(),
-                                    is_dir: false,
-                                },
-                                lib.clone(),
-                                "b.md",
-                                w,
-                                cx,
-                            );
-                        });
-                    });
-                }
-                "settings-plus-confirm-close-settings" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.open_settings(None, w, cx);
-                            s.confirm(tid0, AfterClose::Tab, w, cx);
-                            s.close_settings(w, cx);
-                        });
-                    });
-                }
-                "settings-plus-confirm-close-confirm" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.open_settings(None, w, cx);
-                            s.confirm(tid0, AfterClose::Tab, w, cx);
-                            s.answer(crate::shell::Choice::Cancel, w, cx);
-                        });
-                    });
-                }
-                "settings-after-tab-switch" => {
-                    vcx.update(|w, cx| {
-                        shell.update(cx, |s, cx| {
-                            s.open_settings(None, w, cx);
-                            s.activate_with_reveal(1, true, w, cx);
-                        });
-                    });
-                }
-                other => panic!("unknown l3-modals case: {other}"),
+        match case {
+            "none" => {}
+            "settings" => {
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
             }
-
-            vcx.run_until_parked();
-            vcx.update(|w, cx| w.draw(cx).clear(cx));
-            vcx.run_until_parked();
-
-            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
-            let (before_scroll, pos, before_viewer, before_text) = vcx.update(|w, cx| {
-                shell.update(cx, |s, cx| {
-                    s.show_toast("shell-toast", false, cx);
-                    assert_eq!(s.has_l3_modal(cx), want_win, "{case}: window_blocked");
-                    assert_eq!(s.render_shell_toast(cx).is_none(), want_toast, "{case}: shell toast");
-                    assert_eq!(s.blocks_shell_keys(cx), want_keys, "{case}: blocks_shell_keys");
-                });
-                ed.update(cx, |e, cx| {
-                    e.show_toast("editor-toast", cx);
-                    assert_eq!(e.has_l3_modal(), want_note, "{case}: note_blocked");
-                    assert_eq!(e.image_editing(), !want_note, "{case}: image_editing");
-                    assert_eq!(e.render_toast(cx).is_none(), want_toast, "{case}: editor toast");
-                    (
-                        e.list.logical_scroll_top(),
-                        e.list.viewport_bounds().center(),
-                        e.viewer_state(w),
-                        e.note_text(),
-                    )
-                })
-            });
-
-            vcx.simulate_mouse_move(pos, None, Modifiers::none());
-            vcx.simulate_event(gpui::ScrollEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
-                ..Default::default()
-            });
-            vcx.run_until_parked();
-            vcx.update(|w, cx| {
-                let e = ed.read(cx);
-                assert_eq!(e.list.logical_scroll_top() == before_scroll, want_wheel, "{case}: wheel_stopped");
-                if case == "diagram-viewer" && before_viewer.as_deref() != Some("loading") {
-                    assert_ne!(e.viewer_state(w), before_viewer, "{case}: viewer takes wheel");
-                }
-            });
-
-            if want_note {
+            "close-confirm" => {
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.confirm(tid0, AfterClose::Tab, w, cx)));
+            }
+            "quit-prompt" => {
                 vcx.update(|w, cx| {
-                    ed.update(cx, |e, cx| {
-                        let fh = e.focus.clone();
-                        w.focus(&fh, cx);
-                        e.replace_text_in_range(None, "Z", w, cx);
-                        assert_eq!(e.note_text(), before_text, "{case}: typing blocked");
+                    shell.update(cx, |s, cx| s.open_quit_prompt(crate::session::QuitPrompt::Dirty, w, cx));
+                });
+            }
+            "showcase-prompt" => {
+                let prompt = crate::showcase::ShowcasePrompt {
+                    lang: marklore_core::showcase::ShowcaseLang::En,
+                    parent: dir.clone(),
+                    existing: dir.join("ex"),
+                    next_copy: dir.join("next"),
+                    reason: marklore_core::showcase::ConflictReason::Foreign,
+                };
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_showcase_prompt(prompt, w, cx)));
+            }
+            "group-dialog" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_group_dialog(crate::tabbar_ext::GroupDialogMode::CreateForTab(tid0), w, cx);
                     });
                 });
             }
+            "multi-export" => {
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_multi_export_picker(w, cx)));
+            }
+            "tree-confirm-trash" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.tree.as_mut().unwrap().selected_row = Some(b_path.clone());
+                        s.trigger_tree_trash(w, cx);
+                    });
+                });
+            }
+            "peek-external-link" => {
+                let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
+                vcx.update(|w, cx| {
+                    peek.update(cx, |pk, cx| pk.confirm_external_link("https://example.com".into(), w, cx));
+                });
+            }
+            "editor-modal" => {
+                vcx.update(|w, cx| {
+                    ed0.update(cx, |e, cx| {
+                        e.open_dialog(
+                            crate::dialog::ModalDialog {
+                                title: "T".into(),
+                                message: "M".into(),
+                                buttons: Vec::new(),
+                                default_ix: 0,
+                                cancel_ix: 0,
+                            },
+                            w,
+                            cx,
+                        );
+                    });
+                });
+            }
+            "repair-dialog" => {
+                vcx.update(|w, cx| {
+                    ed0.update(cx, |e, cx| e.open_repair_dialog("missing.md".into(), w, cx));
+                });
+            }
+            "diagram-viewer" => {
+                vcx.update(|w, cx| {
+                    ed0.update(cx, |e, cx| e.open_diagram_viewer(&TextPath::top(0), w, cx).unwrap());
+                });
+            }
+            "toolbar-form" => {
+                vcx.update(|w, cx| {
+                    ed0.update(cx, |e, cx| e.open_table_form(w, cx));
+                });
+            }
+            "tree-rename" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_name_prompt(
+                            crate::treedialogs::NamePromptKind::Rename {
+                                old_name: "b.md".into(),
+                                is_dir: false,
+                            },
+                            lib.clone(),
+                            "b.md",
+                            w,
+                            cx,
+                        );
+                    });
+                });
+            }
+            "settings-plus-confirm-close-settings" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_settings(None, w, cx);
+                        s.confirm(tid0, AfterClose::Tab, w, cx);
+                        s.close_settings(w, cx);
+                    });
+                });
+            }
+            "settings-plus-confirm-close-confirm" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_settings(None, w, cx);
+                        s.confirm(tid0, AfterClose::Tab, w, cx);
+                        s.answer(crate::shell::Choice::Cancel, w, cx);
+                    });
+                });
+            }
+            "settings-after-tab-switch" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_settings(None, w, cx);
+                        s.activate_with_reveal(1, true, w, cx);
+                    });
+                });
+            }
+            other => panic!("unknown l3-modals case: {other}"),
+        }
 
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        let (before_scroll, pos, before_viewer, before_text) = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.show_toast("shell-toast", false, cx);
+                assert_eq!(s.has_l3_modal(cx), want_win, "{case}: window_blocked");
+                assert_eq!(s.render_shell_toast(cx).is_none(), want_toast, "{case}: shell toast");
+                assert_eq!(s.blocks_shell_keys(cx), want_keys, "{case}: blocks_shell_keys");
+            });
+            ed.update(cx, |e, cx| {
+                e.show_toast("editor-toast", cx);
+                assert_eq!(e.has_l3_modal(), want_note, "{case}: note_blocked");
+                assert_eq!(e.image_editing(), !want_note, "{case}: image_editing");
+                assert_eq!(e.render_toast(cx).is_none(), want_toast, "{case}: editor toast");
+                (
+                    e.list.logical_scroll_top(),
+                    e.list.viewport_bounds().center(),
+                    e.viewer_state(w),
+                    e.note_text(),
+                )
+            })
+        });
+
+        vcx.simulate_mouse_move(pos, None, Modifiers::none());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.list.logical_scroll_top() == before_scroll, want_wheel, "{case}: wheel_stopped");
+            if case == "diagram-viewer" && before_viewer.as_deref() != Some("loading") {
+                assert_ne!(e.viewer_state(w), before_viewer, "{case}: viewer takes wheel");
+            }
+        });
+
+        if want_note {
             vcx.update(|w, cx| {
-                shell.update(cx, |s, cx| {
-                    let before_active = s.active;
-                    s.cycle(false, w, cx);
-                    assert_eq!(s.active == before_active, want_keys, "{case}: shortcuts_stopped");
+                ed.update(cx, |e, cx| {
+                    let fh = e.focus.clone();
+                    w.focus(&fh, cx);
+                    e.replace_text_in_range(None, "Z", w, cx);
+                    assert_eq!(e.note_text(), before_text, "{case}: typing blocked");
                 });
             });
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let before_active = s.active;
+                s.cycle(false, w, cx);
+                assert_eq!(s.active == before_active, want_keys, "{case}: shortcuts_stopped");
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1155,7 +1155,7 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
 
 #[test]
 fn footnote_table_inline_footnote_gets_own_number_in_window() {
-    crate::rawdraw::clear_inline_cache();
+    crate::blockdraw::painted::take();
     crate::rawdraw::table::clear_cache();
     let note = concat!(
         "Body^[same] and ref[^a].\n\n",
@@ -1185,8 +1185,10 @@ fn footnote_table_inline_footnote_gets_own_number_in_window() {
             table_nums.iter().any(|(row, nums)| *row == 1 && nums == &[Some(3)]),
             "expected footnote 2 table row 1 to show fn 3: {table_nums:?}"
         );
-        let cell_links = crate::rawdraw::inline_cache_links_for("Cell");
-        assert_eq!(cell_links, vec!["#fn3".to_string()]);
+        let painted = crate::blockdraw::painted::take();
+        let cell = painted.values().find(|t| t.lay.flat.text.starts_with("Cell")).expect("the cell is painted");
+        let cell_links: Vec<&str> = cell.lay.links.iter().map(|(_, m)| m.dest.as_str()).collect();
+        assert_eq!(cell_links, vec!["#fn3"]);
     });
 }
 
@@ -1220,14 +1222,11 @@ fn plain_typing_spares_footnote_arc_and_pre_render_jump_syncs_footnotes() {
     vcx.update(|w, cx| {
         ed.update(cx, |e, cx| {
             e.apply_document_text("Plain paragraph.\n\nWith ref^[one] and^[two].\n".into(), false, cx);
+            let status = e.status.clone();
             e.scroll_to_heading("fn2", w, cx);
             assert_eq!(e.footnotes_rev, e.doc_rev());
             assert_eq!(e.footnotes.entries.len(), 2);
-            assert!(
-                e.status.is_empty(),
-                "pre-render jump must sync footnotes: {}",
-                e.status
-            );
+            assert_eq!(e.status, status, "a jump that finds nothing says so in the status line");
         });
     });
 }

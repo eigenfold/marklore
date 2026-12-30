@@ -96,15 +96,8 @@ fn build_body_places(
                                 .or_insert_with(|| TextPath::top(first));
                         }
                         Block::Raw { kind: RawKind::Quote, source, .. } => {
-                            let inner = crate::quote::quote_inner(source, 0);
-                            if !inner.trim().is_empty() {
-                                let places = crate::quote::quote_places(source, &inner, from);
-                                let (_, mut cl) = crate::read::parse_blocks_with_locs(&inner);
-                                LocNode::map_offsets(&mut cl, |off| {
-                                    places.get(off).copied().unwrap_or(from)
-                                });
-                                LocNode::collect_into(vec![LocNode::Quote(cl)], first, line_of, &mut out);
-                            }
+                            let quote = crate::read::raw_loc(RawKind::Quote, source, |off| from + off);
+                            LocNode::collect_into(vec![quote], first, line_of, &mut out);
                         }
                         _ => {
                             if let Some(slice) = full_src.get(from..to) {

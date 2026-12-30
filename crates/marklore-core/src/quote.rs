@@ -167,49 +167,7 @@ pub(crate) fn parse_quote_children_with_spans(
                     folds.push(crate::read::FoldNode::raw(reader, kind, text, next_depth, map));
                 }
                 if want_locs {
-                    let loc = match kind {
-                        RawKind::Table => crate::read::LocNode::Leaf(
-                            map_off(s.from),
-                            crate::read::BlockRefKind::Table,
-                        ),
-                        RawKind::Html => {
-                            if crate::columns::parse(text).is_some()
-                                && let Some(bodies) = crate::columns::Containers::new(text).whole()
-                            {
-                                let col_locs = bodies
-                                    .into_iter()
-                                    .map(|b| {
-                                        let (_, mut bl) = crate::read::parse_blocks_with_locs(&text[b.clone()]);
-                                        crate::read::LocNode::map_offsets(&mut bl, |off| {
-                                            map_off(s.from + b.start + off)
-                                        });
-                                        bl
-                                    })
-                                    .collect();
-                                crate::read::LocNode::Columns(col_locs)
-                            } else {
-                                crate::read::LocNode::Leaf(
-                                    map_off(s.from),
-                                    crate::read::BlockRefKind::RawHtml,
-                                )
-                            }
-                        }
-                        RawKind::Quote if text.contains("[^") || text.contains("^[") => {
-                            let qinner = quote_inner(text, 0);
-                            if qinner.trim().is_empty() {
-                                crate::read::LocNode::None
-                            } else {
-                                let qplaces = quote_places(text, &qinner, s.from);
-                                let (_, mut cl) = crate::read::parse_blocks_with_locs(&qinner);
-                                crate::read::LocNode::map_offsets(&mut cl, |off| {
-                                    map_off(qplaces.get(off).copied().unwrap_or(s.from))
-                                });
-                                crate::read::LocNode::Quote(cl)
-                            }
-                        }
-                        _ => crate::read::LocNode::None,
-                    };
-                    locs.push(loc);
+                    locs.push(crate::read::raw_loc(kind, text, |off| map_off(s.from + off)));
                 }
                 out.push(Block::raw(text, kind));
             }

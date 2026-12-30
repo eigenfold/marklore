@@ -981,34 +981,11 @@ fn parse_blocks_depth_inner(
     fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
     loc_nodes: Option<&mut Vec<LocNode>>,
 ) -> Vec<Block> {
-    if let Some((cols, cspans)) = if heading_spans.is_some() {
-        crate::columns::parse_block_with_heading_spans(text)
-    } else {
-        crate::columns::parse_block(text).map(|b| (b, Vec::new()))
-    } {
-        if let Some(spans) = heading_spans.as_deref_mut() {
-            spans.extend(cspans);
-        }
-        let bodies = if fold_nodes.is_some() || loc_nodes.is_some() {
-            crate::columns::Containers::new(text).whole().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if let Some((reader, folds)) = fold_nodes {
-            folds.push(column_folds(text, bodies.clone(), reader.in_columns(quote_depth)));
-        }
-        if let Some(locs) = loc_nodes {
-            let col_locs = bodies
-                .into_iter()
-                .map(|body| {
-                    let (_, mut bl) = parse_blocks_with_locs(&text[body.clone()]);
-                    LocNode::map_offsets(&mut bl, |off| body.start + off);
-                    bl
-                })
-                .collect();
-            locs.push(LocNode::Columns(col_locs));
-        }
-        return vec![cols];
+    if let Some(cols) = parse_columns(text, heading_spans.is_some()) {
+        let mut out = Vec::new();
+        let bodies = || crate::columns::Containers::new(text).whole();
+        push_columns(text, 0, cols, bodies, quote_depth, &mut out, heading_spans, fold_nodes, loc_nodes);
+        return out;
     }
     with_events(text, |events| {
         let containers = crate::columns::Containers::new(text);
@@ -1369,6 +1346,8 @@ fn has_blank_line_between(text: &str, from: usize, to: usize) -> bool {
 }
 
 /// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
+/// Lists nest by calling this again for every level, so what does not lead to a list
+/// is read in functions of its own: their variables would take stack at every level.
 #[allow(clippy::too_many_arguments)]
 fn read_block_into(
     text: &str,
@@ -1378,277 +1357,336 @@ fn read_block_into(
     list_indent: usize,
     cx: &BlockCx<'_, '_>,
     out: &mut Vec<Block>,
-    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
     fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
-    mut loc_nodes: Option<&mut Vec<LocNode>>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
 ) -> usize {
     let (event, range) = &events[i];
     let next = skip(events, i);
     match event {
-        Event::Start(Tag::Paragraph) => {
-            let inner = &events[i + 1..next - 1];
-            if let [(Event::DisplayMath(_), dm_range)] = inner {
-                if let Some(tok) = math_token_at(dm_range.start) {
-                    if tok.kind == MathTokenKind::Display {
-                        out.push(Block::MathDisplay { tex: unmask_pipe(&tok.tex) });
-                        if let Some(locs) = loc_nodes {
-                            locs.push(LocNode::None);
-                        }
-                        return next;
-                    }
-                } else if let Some(tex) = display_math(&text[dm_range.clone()]) {
-                    out.push(Block::MathDisplay { tex });
-                    if let Some(locs) = loc_nodes {
-                        locs.push(LocNode::None);
-                    }
-                    return next;
-                }
-            }
-            push_paragraph(text, inner, false, out, loc_nodes);
-            next
-        }
+        Event::Start(Tag::Paragraph) => read_paragraph(text, &events[i + 1..next - 1], out, loc_nodes),
         Event::Start(Tag::Heading { level, .. }) => {
-            let mut content = read_inlines(text, &events[i + 1..next - 1]);
-            normalise_inlines(&mut content);
-            out.push(Block::Heading { level: *level as u8, content });
-            if let Some(spans) = heading_spans {
-                let from = range.start.min(text.len());
-                let to = trim_breaks(text, from, range.end.min(text.len()));
-                spans.push(Some(from..to));
-            }
-            if let Some(locs) = loc_nodes {
-                locs.push(LocNode::Leaf(range.start.min(text.len()), BlockRefKind::Heading));
-            }
-            next
+            read_heading(text, range, *level as u8, &events[i + 1..next - 1], out, heading_spans, loc_nodes);
         }
         Event::Start(Tag::List(start)) => {
-            let mut items = Vec::new();
-            let mut item_folds = Vec::new();
-            let mut item_locs = Vec::new();
-            let want_f = fold_nodes.as_ref().map(|(reader, _)| *reader);
-            let want_l = loc_nodes.is_some();
-            let mut tight = true;
-            let mut prev_empty: Option<usize> = None;
-            let mut j = i + 1;
-            while j < next - 1 {
-                if matches!(events[j].0, Event::Start(Tag::Item)) {
-                    let end = skip(events, j);
-                    let item_start = events[j].1.start.min(text.len());
-                    if let Some(prev) = prev_empty
-                        && has_blank_line_between(text, prev, item_start)
-                    {
-                        tight = false;
-                    }
-                    prev_empty = (j + 1 == end - 1).then_some(item_start);
-                    let task_start = match events.get(j + 1) {
-                        Some((Event::TaskListMarker(_), r)) => Some(r.start),
-                        Some((Event::Start(Tag::Paragraph), _)) => match events.get(j + 2) {
-                            Some((Event::TaskListMarker(_), r)) => Some(r.start),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let item_indent = list_item_indent(text, events[j].1.start, task_start);
-                    let (item, loose, ifolds, ilocs) = read_item(
-                        text,
-                        &events[j + 1..end - 1],
-                        quote_depth,
-                        item_indent,
-                        cx.containers,
-                        heading_spans.as_deref_mut(),
-                        want_f,
-                        want_l,
-                    );
-                    tight &= !loose;
-                    items.push(item);
-                    if want_f.is_some() {
-                        item_folds.push(ifolds);
-                    }
-                    if want_l {
-                        item_locs.push(ilocs);
-                    }
-                    j = end;
-                } else {
-                    j += 1;
-                }
-            }
-            let marker = list_marker(&text[range.start.min(text.len())..], start.is_some());
-            if let Some((_, fn_out)) = fold_nodes {
-                fn_out.push(FoldNode::List(item_folds));
-            }
-            if let Some(ln_out) = loc_nodes {
-                ln_out.push(LocNode::List(item_locs));
-            }
-            out.push(Block::List { start: *start, marker, tight, items });
-            next
+            let list = &events[i..next];
+            read_list(text, list, *start, quote_depth, cx.containers, out, heading_spans, fold_nodes, loc_nodes);
         }
         Event::Start(Tag::BlockQuote(_)) if quote_depth < crate::quote::MAX_QUOTE_DEPTH => {
-            let start = range.start.min(text.len());
-            let line_start = text[..start].rfind(['\n', '\r']).map_or(0, |k| k + 1);
-            let col_indent = start.saturating_sub(line_start);
-            let to = trim_breaks(text, start, range.end.min(text.len()));
-            let want_h = heading_spans.is_some();
-            let want_f = fold_nodes.as_ref().map(|(reader, _)| *reader);
-            let want_l = loc_nodes.is_some();
-            let (children, hspans, mut cf, mut cl) = crate::quote::parse_quote_children_with_spans(
-                &text[start..to],
-                col_indent,
-                quote_depth + 1,
-                want_h,
-                want_f,
-                want_l,
-            );
-            if let Some((_, fn_out)) = fold_nodes {
-                for f in &mut cf {
-                    f.map_ranges(&|r| start + r.start..start + r.end);
-                }
-                fn_out.push(FoldNode::Quote(cf));
-            }
-            if let Some(ln_out) = loc_nodes {
-                LocNode::map_offsets(&mut cl, |off| start + off);
-                ln_out.push(LocNode::Quote(cl));
-            }
-            if let Some(spans) = heading_spans {
-                spans.extend(
-                    hspans
-                        .into_iter()
-                        .map(|opt| opt.map(|r| start + r.start..start + r.end)),
-                );
-            }
-            out.push(Block::Quote(children));
-            next
+            read_quote(text, range, quote_depth, out, heading_spans, fold_nodes, loc_nodes);
         }
         Event::Start(Tag::HtmlBlock) => {
-            let start = range.start.min(text.len());
-            if let Some((end, after)) = cx.container_at(text, events, i)
-                && let Some((cols, cspans)) = if heading_spans.is_some() {
-                    crate::columns::parse_block_with_heading_spans(&text[start..end])
-                } else {
-                    crate::columns::parse_block(&text[start..end]).map(|b| (b, Vec::new()))
-                }
-            {
-                if let Some(spans) = heading_spans {
-                    spans.extend(
-                        cspans
-                            .into_iter()
-                            .map(|opt| opt.map(|r| start + r.start..start + r.end)),
-                    );
-                }
-                let bodies = if fold_nodes.is_some() || loc_nodes.is_some() {
-                    cx.containers.bodies_at(start).map(|(b, _)| b).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                if let Some((reader, fn_out)) = fold_nodes {
-                    fn_out.push(column_folds(text, bodies.clone(), reader.in_columns(quote_depth)));
-                }
-                if let Some(ln_out) = loc_nodes {
-                    let col_locs = bodies
-                        .into_iter()
-                        .map(|body| {
-                            let (_, mut bl) = parse_blocks_with_locs(&text[body.clone()]);
-                            LocNode::map_offsets(&mut bl, |off| body.start + off);
-                            bl
-                        })
-                        .collect();
-                    ln_out.push(LocNode::Columns(col_locs));
-                }
-                out.push(cols);
-                return after;
-            }
-            let source = html_block_source(text, range, &events[i + 1..next - 1]);
-            let to = trim_breaks(text, start, range.end.min(text.len()));
-            if let Some((reader, fn_out)) = fold_nodes {
-                let outer = &text[start..to];
-                let places = crate::quote::quote_places(outer, &source, start);
-                let map_span = |r| crate::quote::quote_range(&places, r).unwrap_or(start..start);
-                if crate::details::match_open(&source).is_some()
-                    && let Some(len) = crate::details::open_tag_len(&source)
-                {
-                    let raw_tags =
-                        reader.raw_tags(RawKind::Html, &source, quote_depth).into_iter().map(map_span).collect();
-                    fn_out.push(FoldNode::HtmlOpen { open_tag: map_span(0..len), raw_tags });
-                } else {
-                    fn_out.push(FoldNode::raw(reader, RawKind::Html, &source, quote_depth, map_span));
-                }
-            }
-            if let Some(ln_out) = loc_nodes {
-                if crate::columns::parse(&source).is_some()
-                    && let Some(bodies) = crate::columns::Containers::new(&source).whole()
-                {
-                    let outer = &text[start..to];
-                    let places = crate::quote::quote_places(outer, &source, start);
-                    let col_locs = bodies
-                        .into_iter()
-                        .map(|b| {
-                            let (_, mut bl) = parse_blocks_with_locs(&source[b.clone()]);
-                            LocNode::map_offsets(&mut bl, |off| {
-                                places.get(b.start + off).copied().unwrap_or(start)
-                            });
-                            bl
-                        })
-                        .collect();
-                    ln_out.push(LocNode::Columns(col_locs));
-                } else {
-                    ln_out.push(LocNode::Leaf(start, BlockRefKind::RawHtml));
-                }
-            }
-            out.push(Block::raw(source, RawKind::Html));
-            next
+            return read_html(text, events, i, quote_depth, cx, out, heading_spans, fold_nodes, loc_nodes);
         }
         Event::Start(Tag::CodeBlock(_)) => {
-            out.push(Block::raw(
-                code_block_source(text, range, list_indent),
-                RawKind::Code,
-            ));
-            next
+            out.push(Block::raw(code_block_source(text, range, list_indent), RawKind::Code));
         }
         Event::Start(Tag::Table(_)) => {
             if let Some(locs) = loc_nodes {
                 locs.push(LocNode::Leaf(range.start.min(text.len()), BlockRefKind::Table));
             }
-            out.push(Block::raw(
-                code_block_source(text, range, list_indent),
-                RawKind::Table,
-            ));
-            next
+            out.push(Block::raw(code_block_source(text, range, list_indent), RawKind::Table));
         }
-        Event::Start(tag) => {
-            let kind = raw_kind(tag);
-            let blk = raw_block(text, range, kind);
-            let start = range.start.min(text.len());
-            if let Some((reader, fn_out)) = fold_nodes
-                && kind == RawKind::Quote
-                && let Block::Raw { source, .. } = &blk
-            {
-                fn_out.push(FoldNode::raw(reader, kind, source, quote_depth, |r| start + r.start..start + r.end));
+        Event::Start(tag) => read_raw(text, range, raw_kind(tag), quote_depth, out, fold_nodes, loc_nodes),
+        Event::Rule => out.push(raw_block(text, range, RawKind::Rule)),
+        Event::End(_) => return i + 1,
+        _ => out.push(raw_block(text, range, RawKind::Other)),
+    }
+    next
+}
+
+/// A paragraph, or the display formula it is all of.
+fn read_paragraph(
+    text: &str,
+    inner: &[(Event, Range<usize>)],
+    out: &mut Vec<Block>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    if let [(Event::DisplayMath(_), range)] = inner {
+        let tex = match math_token_at(range.start) {
+            Some(tok) => (tok.kind == MathTokenKind::Display).then(|| unmask_pipe(&tok.tex)),
+            None => display_math(&text[range.clone()]),
+        };
+        if let Some(tex) = tex {
+            out.push(Block::MathDisplay { tex });
+            if let Some(locs) = loc_nodes {
+                locs.push(LocNode::None);
             }
-            if let Some(ln_out) = loc_nodes.as_deref_mut()
-                && kind == RawKind::Quote
-                && let Block::Raw { source, .. } = &blk
-                && (source.contains("[^") || source.contains("^["))
-            {
-                let inner = crate::quote::quote_inner(source, 0);
-                if !inner.trim().is_empty() {
-                    let places = crate::quote::quote_places(source, &inner, start);
-                    let (_, mut cl) = parse_blocks_with_locs(&inner);
-                    LocNode::map_offsets(&mut cl, |off| places.get(off).copied().unwrap_or(start));
-                    ln_out.push(LocNode::Quote(cl));
-                }
-            }
-            out.push(blk);
-            next
-        }
-        Event::Rule => {
-            out.push(raw_block(text, range, RawKind::Rule));
-            next
-        }
-        Event::End(_) => i + 1,
-        _ => {
-            out.push(raw_block(text, range, RawKind::Other));
-            next
+            return;
         }
     }
+    push_paragraph(text, inner, false, out, loc_nodes);
+}
+
+fn read_heading(
+    text: &str,
+    range: &Range<usize>,
+    level: u8,
+    inner: &[(Event, Range<usize>)],
+    out: &mut Vec<Block>,
+    heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    let mut content = read_inlines(text, inner);
+    normalise_inlines(&mut content);
+    out.push(Block::Heading { level, content });
+    let from = range.start.min(text.len());
+    if let Some(spans) = heading_spans {
+        let to = trim_breaks(text, from, range.end.min(text.len()));
+        spans.push(Some(from..to));
+    }
+    if let Some(locs) = loc_nodes {
+        locs.push(LocNode::Leaf(from, BlockRefKind::Heading));
+    }
+}
+
+/// The list of `events`, its start and end among them.
+#[allow(clippy::too_many_arguments)]
+fn read_list(
+    text: &str,
+    events: &[(Event, Range<usize>)],
+    start: Option<u64>,
+    quote_depth: usize,
+    containers: &crate::columns::Containers<'_>,
+    out: &mut Vec<Block>,
+    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    let mut items = Vec::new();
+    let mut item_folds = Vec::new();
+    let mut item_locs = Vec::new();
+    let folds_of = fold_nodes.as_ref().map(|(reader, _)| *reader);
+    let mut tight = true;
+    let mut prev_empty: Option<usize> = None;
+    let mut j = 1;
+    while j < events.len() - 1 {
+        if !matches!(events[j].0, Event::Start(Tag::Item)) {
+            j += 1;
+            continue;
+        }
+        let end = skip(events, j);
+        let item_start = events[j].1.start.min(text.len());
+        if prev_empty.is_some_and(|prev| has_blank_line_between(text, prev, item_start)) {
+            tight = false;
+        }
+        prev_empty = (j + 1 == end - 1).then_some(item_start);
+        let (item, loose, folds, locs) = read_item(
+            text,
+            &events[j + 1..end - 1],
+            quote_depth,
+            item_indent(text, &events[j..]),
+            containers,
+            heading_spans.as_deref_mut(),
+            folds_of,
+            loc_nodes.is_some(),
+        );
+        tight &= !loose;
+        items.push(item);
+        item_folds.push(folds);
+        item_locs.push(locs);
+        j = end;
+    }
+    let marker = list_marker(&text[events[0].1.start.min(text.len())..], start.is_some());
+    if let Some((_, nodes)) = fold_nodes {
+        nodes.push(FoldNode::List(item_folds));
+    }
+    if let Some(locs) = loc_nodes {
+        locs.push(LocNode::List(item_locs));
+    }
+    out.push(Block::List { start, marker, tight, items });
+}
+
+/// The column the content of the item that `events` begins with stands at.
+fn item_indent(text: &str, events: &[(Event, Range<usize>)]) -> usize {
+    let task = match events.get(1) {
+        Some((Event::Start(Tag::Paragraph), _)) => events.get(2),
+        first => first,
+    };
+    let task_start = match task {
+        Some((Event::TaskListMarker(_), r)) => Some(r.start),
+        _ => None,
+    };
+    list_item_indent(text, events[0].1.start, task_start)
+}
+
+fn read_quote(
+    text: &str,
+    range: &Range<usize>,
+    quote_depth: usize,
+    out: &mut Vec<Block>,
+    heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    let start = range.start.min(text.len());
+    let line_start = text[..start].rfind(['\n', '\r']).map_or(0, |k| k + 1);
+    let to = trim_breaks(text, start, range.end.min(text.len()));
+    let (children, spans, mut folds, mut locs) = crate::quote::parse_quote_children_with_spans(
+        &text[start..to],
+        start.saturating_sub(line_start),
+        quote_depth + 1,
+        heading_spans.is_some(),
+        fold_nodes.as_ref().map(|(reader, _)| *reader),
+        loc_nodes.is_some(),
+    );
+    if let Some((_, nodes)) = fold_nodes {
+        for f in &mut folds {
+            f.map_ranges(&|r| start + r.start..start + r.end);
+        }
+        nodes.push(FoldNode::Quote(folds));
+    }
+    if let Some(out) = loc_nodes {
+        LocNode::map_offsets(&mut locs, |off| start + off);
+        out.push(LocNode::Quote(locs));
+    }
+    if let Some(out) = heading_spans {
+        out.extend(spans.into_iter().map(|opt| opt.map(|r| start + r.start..start + r.end)));
+    }
+    out.push(Block::Quote(children));
+}
+
+/// The column block `source`, with the places of its headings when they are wanted.
+fn parse_columns(source: &str, want_headings: bool) -> Option<(Block, Vec<Option<Range<usize>>>)> {
+    if want_headings {
+        crate::columns::parse_block_with_heading_spans(source)
+    } else {
+        crate::columns::parse_block(source).map(|cols| (cols, Vec::new()))
+    }
+}
+
+/// Pushes the column block read at `start` of `text`, whose bodies stand at `bodies`.
+#[allow(clippy::too_many_arguments)]
+fn push_columns(
+    text: &str,
+    start: usize,
+    (cols, spans): (Block, Vec<Option<Range<usize>>>),
+    bodies: impl FnOnce() -> Option<Vec<Range<usize>>>,
+    quote_depth: usize,
+    out: &mut Vec<Block>,
+    heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    if let Some(out) = heading_spans {
+        out.extend(spans.into_iter().map(|opt| opt.map(|r| start + r.start..start + r.end)));
+    }
+    if fold_nodes.is_some() || loc_nodes.is_some() {
+        let bodies = bodies().unwrap_or_default();
+        if let Some(locs) = loc_nodes {
+            locs.push(column_locs(text, &bodies, |off| off));
+        }
+        if let Some((reader, nodes)) = fold_nodes {
+            nodes.push(column_folds(text, bodies, reader.in_columns(quote_depth)));
+        }
+    }
+    out.push(cols);
+}
+
+/// The column block or the HTML block starting at event `i`; the index of the event after it.
+#[allow(clippy::too_many_arguments)]
+fn read_html(
+    text: &str,
+    events: &[(Event, Range<usize>)],
+    i: usize,
+    quote_depth: usize,
+    cx: &BlockCx<'_, '_>,
+    out: &mut Vec<Block>,
+    heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) -> usize {
+    let range = &events[i].1;
+    let start = range.start.min(text.len());
+    if let Some((end, after)) = cx.container_at(text, events, i)
+        && let Some(cols) = parse_columns(&text[start..end], heading_spans.is_some())
+    {
+        let bodies = || cx.containers.bodies_at(start).map(|(b, _)| b);
+        push_columns(text, start, cols, bodies, quote_depth, out, heading_spans, fold_nodes, loc_nodes);
+        return after;
+    }
+    let next = skip(events, i);
+    let source = html_block_source(text, range, &events[i + 1..next - 1]);
+    if fold_nodes.is_some() || loc_nodes.is_some() {
+        let to = trim_breaks(text, start, range.end.min(text.len()));
+        let places = crate::quote::quote_places(&text[start..to], &source, start);
+        if let Some((reader, nodes)) = fold_nodes {
+            let map_span = |r| crate::quote::quote_range(&places, r).unwrap_or(start..start);
+            if crate::details::match_open(&source).is_some()
+                && let Some(len) = crate::details::open_tag_len(&source)
+            {
+                let raw_tags = reader.raw_tags(RawKind::Html, &source, quote_depth).into_iter().map(map_span).collect();
+                nodes.push(FoldNode::HtmlOpen { open_tag: map_span(0..len), raw_tags });
+            } else {
+                nodes.push(FoldNode::raw(reader, RawKind::Html, &source, quote_depth, map_span));
+            }
+        }
+        if let Some(locs) = loc_nodes {
+            locs.push(raw_loc(RawKind::Html, &source, |off| places.get(off).copied().unwrap_or(start)));
+        }
+    }
+    out.push(Block::raw(source, RawKind::Html));
+    next
+}
+
+/// A block kept as its source: a quote deeper than quotes are read, or anything unknown.
+fn read_raw(
+    text: &str,
+    range: &Range<usize>,
+    kind: RawKind,
+    quote_depth: usize,
+    out: &mut Vec<Block>,
+    fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>,
+    loc_nodes: Option<&mut Vec<LocNode>>,
+) {
+    let block = raw_block(text, range, kind);
+    let start = range.start.min(text.len());
+    if kind == RawKind::Quote
+        && let Block::Raw { source, .. } = &block
+    {
+        if let Some((reader, nodes)) = fold_nodes {
+            nodes.push(FoldNode::raw(reader, kind, source, quote_depth, |r| start + r.start..start + r.end));
+        }
+        if let Some(locs) = loc_nodes {
+            locs.push(raw_loc(kind, source, |off| start + off));
+        }
+    }
+    out.push(block);
+}
+
+/// Where the texts of the raw block `source` stand; `at` gives the place of an offset in it.
+pub(crate) fn raw_loc(kind: RawKind, source: &str, at: impl Fn(usize) -> usize) -> LocNode {
+    match kind {
+        RawKind::Table => LocNode::Leaf(at(0), BlockRefKind::Table),
+        RawKind::Html => {
+            let bodies = crate::columns::parse(source).and_then(|_| crate::columns::Containers::new(source).whole());
+            match bodies {
+                Some(bodies) => column_locs(source, &bodies, at),
+                None => LocNode::Leaf(at(0), BlockRefKind::RawHtml),
+            }
+        }
+        RawKind::Quote if source.contains("[^") || source.contains("^[") => {
+            let inner = crate::quote::quote_inner(source, 0);
+            if inner.trim().is_empty() {
+                return LocNode::None;
+            }
+            let places = crate::quote::quote_places(source, &inner, 0);
+            let (_, mut locs) = parse_blocks_with_locs(&inner);
+            LocNode::map_offsets(&mut locs, |off| at(places.get(off).copied().unwrap_or(0)));
+            LocNode::Quote(locs)
+        }
+        _ => LocNode::None,
+    }
+}
+
+/// The places in each column of `text`, whose bodies stand at `bodies`.
+fn column_locs(text: &str, bodies: &[Range<usize>], at: impl Fn(usize) -> usize) -> LocNode {
+    let locs = |body: &Range<usize>| {
+        let (_, mut locs) = parse_blocks_with_locs(&text[body.clone()]);
+        LocNode::map_offsets(&mut locs, |off| at(body.start + off));
+        locs
+    };
+    LocNode::Columns(bodies.iter().map(locs).collect())
 }
 
 /// `$$…$$` written as a paragraph of its own: the TeX inside.
@@ -1958,6 +1996,15 @@ fn read_item(
             run.clear();
         }
     };
+    // One node for each block read so far.
+    let fill = |len: usize, nodes: &mut Vec<FoldNode>, locs: &mut Vec<LocNode>| {
+        if want_folds {
+            nodes.resize_with(len, || FoldNode::None);
+        }
+        if want_locs {
+            locs.resize_with(len, || LocNode::None);
+        }
+    };
     let mut j = 0;
     while j < events.len() {
         match &events[j].0 {
@@ -1967,12 +2014,7 @@ fn read_item(
             }
             Event::Start(tag) if is_block_tag(tag) => {
                 flush(&mut inline_run, &mut blocks, &mut locs);
-                if want_folds {
-                    nodes.resize_with(blocks.len(), || FoldNode::None);
-                }
-                if want_locs {
-                    locs.resize_with(blocks.len(), || LocNode::None);
-                }
+                fill(blocks.len(), &mut nodes, &mut locs);
                 if matches!(tag, Tag::Paragraph) {
                     loose = true;
                     if j == 0 && task.is_none() && blocks.is_empty() {
@@ -1980,12 +2022,7 @@ fn read_item(
                             task = Some(*checked);
                             let end = skip(events, j);
                             push_paragraph(text, &events[j + 2..end - 1], false, &mut blocks, want_locs.then_some(&mut locs));
-                            if want_folds {
-                                nodes.resize_with(blocks.len(), || FoldNode::None);
-                            }
-                            if want_locs {
-                                locs.resize_with(blocks.len(), || LocNode::None);
-                            }
+                            fill(blocks.len(), &mut nodes, &mut locs);
                             j = end;
                             continue;
                         }
@@ -2005,23 +2042,13 @@ fn read_item(
                     node_out,
                     loc_out,
                 );
-                if want_folds {
-                    nodes.resize_with(blocks.len(), || FoldNode::None);
-                }
-                if want_locs {
-                    locs.resize_with(blocks.len(), || LocNode::None);
-                }
+                fill(blocks.len(), &mut nodes, &mut locs);
             }
             // A block without a tag of its own.
             Event::Rule => {
                 flush(&mut inline_run, &mut blocks, &mut locs);
                 blocks.push(raw_block(text, &events[j].1, RawKind::Rule));
-                if want_folds {
-                    nodes.resize_with(blocks.len(), || FoldNode::None);
-                }
-                if want_locs {
-                    locs.resize_with(blocks.len(), || LocNode::None);
-                }
+                fill(blocks.len(), &mut nodes, &mut locs);
                 j += 1;
             }
             _ => {
@@ -2032,12 +2059,7 @@ fn read_item(
         }
     }
     flush(&mut inline_run, &mut blocks, &mut locs);
-    if want_folds {
-        nodes.resize_with(blocks.len(), || FoldNode::None);
-    }
-    if want_locs {
-        locs.resize_with(blocks.len(), || LocNode::None);
-    }
+    fill(blocks.len(), &mut nodes, &mut locs);
     let (mut blocks, mut out_nodes, mut out_locs) = if want_folds || want_locs {
         crate::details::fold_blocks_with_folds(
             blocks,

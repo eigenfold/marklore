@@ -907,22 +907,6 @@ pub(crate) fn inlines_to_runs(
     (text, runs)
 }
 
-#[cfg(all(test, feature = "shot"))]
-pub(super) fn clear_inline_cache() {
-    INLINE_CACHE.with(|c| c.borrow_mut().clear());
-}
-
-#[cfg(all(test, feature = "shot"))]
-pub(super) fn inline_cache_links_for(needle: &str) -> Vec<String> {
-    INLINE_CACHE.with(|c| {
-        c.borrow()
-            .values()
-            .filter(|entry| entry.flat.text.contains(needle))
-            .flat_map(|entry| entry.lay.links.iter().map(|(_, meta)| meta.dest.clone()))
-            .collect()
-    })
-}
-
 fn styled_text_from_runs(
     text: SharedString,
     runs: Vec<TextRun>,
