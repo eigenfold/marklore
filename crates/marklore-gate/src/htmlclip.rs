@@ -17,6 +17,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Formats an HTML fragment into a Windows `CF_HTML` (Version:0.9) payload with
 /// 10-digit UTF-8 byte offsets.
+#[cfg(any(windows, test))]
 pub fn format_cf_html(fragment: &str) -> String {
     const PREFIX: &str = "<html><body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body></html>";
@@ -61,10 +62,12 @@ pub(crate) const MARKLORE_MD_MARKER: &str = r#"data-marklore-md="1""#;
 /// `StartFragment`/`EndFragment` byte offsets, or `<!--StartFragment-->` markers
 /// when no fragment offset headers are present). Returns `None` if header offsets
 /// are malformed, out of bounds, reversed, or not on UTF-8 char boundaries.
+#[cfg(any(windows, test))]
 pub fn extract_cf_html_fragment(raw: &str) -> Option<&str> {
     extract_cf_html_fragment_inner(raw, false)
 }
 
+#[cfg(any(windows, test))]
 fn extract_cf_html_fragment_inner(raw: &str, require_headers: bool) -> Option<&str> {
     let parse_offset = |rest: &str| -> Result<usize, ()> {
         let trimmed = rest.trim();
@@ -118,6 +121,7 @@ fn extract_cf_html_fragment_inner(raw: &str, require_headers: bool) -> Option<&s
 /// Parses a `CF_HTML` clipboard memory block bounded by `GlobalSize`, trimming at
 /// the first NUL byte inside the block and tolerating non-UTF-8 slack bytes after
 /// `</html>` when header offsets lie inside the valid UTF-8 prefix.
+#[cfg(any(windows, test))]
 pub fn parse_cf_html_bytes(bytes: &[u8]) -> Option<String> {
     let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let slice = &bytes[..nul];

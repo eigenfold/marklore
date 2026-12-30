@@ -62,10 +62,12 @@ pub struct ImageInsertState {
 }
 
 impl ImageInsertState {
+    #[cfg(any(feature = "shot", test))]
     pub(crate) fn pending_count(&self) -> usize {
         self.queue.len()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn status_text(&self) -> Option<&str> {
         self.status.as_deref()
     }

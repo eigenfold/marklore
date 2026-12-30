@@ -77,10 +77,6 @@ impl RawInner {
             .is_none_or(|ids| ids.folds.is_empty() && ids.codes.is_empty())
     }
 
-    pub(crate) fn is_some(&self) -> bool {
-        self.0.is_some()
-    }
-
     pub(crate) fn fold_id(&self, index: usize) -> Option<BlockId> {
         self.0.as_ref()?.folds.get(&index).copied()
     }

@@ -37,13 +37,15 @@ use crate::find::SearchEvent;
 use crate::shell::Shell;
 
 pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) use tests::suite::tree_write_test_guard;
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use queue::remap_tabs_for_moves;
 pub(crate) use queue::{
     AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten,
     PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
     enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor,
-    reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves,
+    reload_clean_editor, remap_queued_paths, sync_ai_moves,
 };
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
@@ -495,7 +497,7 @@ pub(super) fn is_menu_entry_enabled(entry: &TreeMenuEntry) -> bool {
     matches!(entry, TreeMenuEntry::Item { disabled: false, .. })
 }
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub fn find_tree_menu_entry(entries: &[TreeMenuEntry], name: &str) -> Option<usize> {
     let needle = name.trim();
     let lower = needle.to_ascii_lowercase();
@@ -695,7 +697,7 @@ impl PickFolderFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Input => "input",
@@ -726,7 +728,7 @@ impl AskLinksFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Children => "children",
@@ -762,7 +764,7 @@ impl AskUnifyFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Deep => "deep",
@@ -783,7 +785,7 @@ impl PickIndexIssueFocus {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Cancel => "cancel",
@@ -816,7 +818,7 @@ impl AskIndexRepairFocus {
         )
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Remove => "remove",
@@ -1736,7 +1738,7 @@ impl Shell {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn enqueue_save_as_to(
         &mut self,
         ix: usize,

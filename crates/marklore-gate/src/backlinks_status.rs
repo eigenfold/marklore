@@ -129,7 +129,7 @@ pub(crate) fn store_link_status(store: &Store, from: &Path, href: &str) -> LinkS
 /// Status of a link from `from`, in two parts: the index is read here (memory
 /// only, under a short lock), and the returned job probes the disk, to run on
 /// the background executor; a scan batch never waits on the disk.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub(super) fn link_status_job(store: &RwLock<Store>, from: &Path, href: &str) -> impl FnOnce() -> LinkStatus + Send + use<> {
     let probe = link_probe(&store_read(store), from, href);
     move || probe.map_or(LinkStatus::Ok, |p| p.status())

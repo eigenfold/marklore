@@ -931,7 +931,7 @@ impl LibraryIndex {
 
     /// UI thread, memory only: reads the index; the returned job probes the disk
     /// and runs on the background executor (`backlinks_status.rs`).
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn link_status_job(&self, from: &Path, href: &str) -> impl FnOnce() -> LinkStatus + Send + use<> {
         status::link_status_job(&self.core.store, from, href)
     }

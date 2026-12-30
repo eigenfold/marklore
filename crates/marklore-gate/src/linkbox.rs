@@ -222,7 +222,7 @@ impl Editor {
         self.link_box.as_ref().and_then(|b| b.bounds.get())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn linkbox_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.link_box.is_some() && self.link_input.read(cx).is_focused(window)
     }
@@ -345,7 +345,6 @@ impl Editor {
         cx.notify();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn remove_link_from_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.link_box.take() else {
             return false;

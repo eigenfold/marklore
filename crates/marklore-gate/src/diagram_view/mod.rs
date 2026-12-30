@@ -12,10 +12,10 @@ pub use viewer::{Viewer, bind_keys};
 #[cfg(feature = "shot")]
 pub(crate) use viewer::viewer_shot_bounds;
 #[cfg(feature = "shot")]
-pub(crate) use zoom::{diagram_ctrl_wheel_step, set_inline_zoom};
+pub(crate) use zoom::diagram_ctrl_wheel_step;
 pub(crate) use zoom::{diagram_takes_scroll, error_height, inline_zoom, with_error};
-#[cfg(test)]
-pub(crate) use zoom::inline_scroll_x;
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use zoom::{inline_scroll_x, set_inline_zoom};
 
 use std::cell::RefCell;
 #[cfg(any(feature = "shot", test))]
@@ -29,8 +29,10 @@ use std::time::Instant;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, DevicePixels, Entity, EntityId, MouseButton,
-    Pixels, Point, RenderImage, SharedString, SvgSize, WeakEntity, Window, px, size,
+    Pixels, RenderImage, SharedString, SvgSize, WeakEntity, Window, px, size,
 };
+#[cfg(feature = "shot")]
+use gpui::Point;
 use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Caret, TextPath};
 use marklore_core::{Block, BlockId, RawKind};
@@ -102,6 +104,7 @@ pub struct Stats {
     pub rasters_done: u64,
     pub raster_us: u64,
     pub raster_hits: u64,
+    #[cfg(feature = "shot")]
     pub thrash: u64,
 }
 
@@ -212,7 +215,7 @@ impl FadeTracker {
         !self.entries.is_empty()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     fn has_active_for(&mut self, pictures: &[DiagramPicture], now: Instant, dur: std::time::Duration) -> bool {
         self.prune(now, dur);
         pictures.iter().any(|pic| self.entries.contains_key(pic))
@@ -274,6 +277,7 @@ pub(super) struct Store {
     screen_epoch: u64,
     last_screen_sig: u64,
     compile_clock: u64,
+    #[cfg(feature = "shot")]
     compile_over_logged: bool,
     row_doc_rev: HashMap<EntityId, u64>,
     row_diagrams: HashMap<(EntityId, bool, usize), Vec<(CompileKey, RasterPicture, RasterKey)>>,
@@ -304,6 +308,7 @@ impl Default for Store {
             screen_epoch: 0,
             last_screen_sig: 0,
             compile_clock: 0,
+            #[cfg(feature = "shot")]
             compile_over_logged: false,
             row_doc_rev: HashMap::new(),
             row_diagrams: HashMap::new(),
@@ -405,15 +410,13 @@ impl Store {
             #[cfg(any(feature = "shot", test))]
             self.evicted_compiles.insert(k, (self.paint_frame, self.screen_epoch));
         }
-        if self.compiled.len() > COMPILE_ENTRIES {
-            #[cfg(feature = "shot")]
-            if !self.compile_over_logged {
-                self.compile_over_logged = true;
-                crate::log(&format!(
-                    "cache budget exceeded by on-screen entries: compiled_diagrams used={} cap={COMPILE_ENTRIES}",
-                    self.compiled.len()
-                ));
-            }
+        #[cfg(feature = "shot")]
+        if self.compiled.len() > COMPILE_ENTRIES && !self.compile_over_logged {
+            self.compile_over_logged = true;
+            crate::log(&format!(
+                "cache budget exceeded by on-screen entries: compiled_diagrams used={} cap={COMPILE_ENTRIES}",
+                self.compiled.len()
+            ));
         }
     }
 
@@ -512,6 +515,7 @@ impl Store {
 /// The outcome of `raw` under `key` when it is already known (a source over
 /// the length limit fails at once), or the diagram text to compile; `None`
 /// when `raw` is no diagram.
+#[cfg(any(feature = "shot", test))]
 fn known_or_text(key: CompileKey, raw: &str) -> Option<Result<Outcome, String>> {
     if let Some(hit) = STORE.with(|s| s.borrow_mut().hit(&key, raw)) {
         return Some(Ok(match hit {
@@ -559,11 +563,8 @@ struct DiagramPaint {
     visible: bool,
     painted: bool,
     exact: bool,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     displayed_dev: (i32, i32),
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     bitmap_px: Option<(i32, i32)>,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     picture: Option<DiagramPicture>,
 }
 
@@ -619,7 +620,7 @@ impl PaintTracker {
         self.editors.len()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     fn prune_invisible(&mut self, editor_id: EntityId, doc_rev: u64) {
         if let Some(state) = self.editors.get_mut(&editor_id) {
             if state.doc_rev != doc_rev {
@@ -689,7 +690,6 @@ impl PaintTracker {
         out
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     fn resolution_snapshot(
         &self,
         editor_id: EntityId,
@@ -710,7 +710,6 @@ impl PaintTracker {
         out
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     fn pictures_for(&self, editor_id: EntityId, doc_rev: u64, paths: &BTreeSet<TextPath>) -> Vec<DiagramPicture> {
         let Some(state) = self.state(editor_id, doc_rev) else {
             return Vec::new();
@@ -721,7 +720,7 @@ impl PaintTracker {
             .collect()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     fn clear_all(&mut self) {
         self.editors.clear();
     }
@@ -734,14 +733,12 @@ thread_local! {
     static PAINT_STATE: RefCell<PaintTracker> = RefCell::new(PaintTracker::default());
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn begin_row_render(editor_id: EntityId, doc_rev: u64, block: usize) {
     PAINT_STATE.with(|s| s.borrow_mut().begin_row_render(editor_id, doc_rev, block));
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn prune_invisible_paint_state(editor_id: EntityId, doc_rev: u64) {
     PAINT_STATE.with(|s| s.borrow_mut().prune_invisible(editor_id, doc_rev));
 }
@@ -751,20 +748,17 @@ pub(crate) fn invalidate_paint_path(editor_id: EntityId, doc_rev: u64, path: &Te
     PAINT_STATE.with(|s| s.borrow_mut().invalidate_path(editor_id, doc_rev, path));
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn clear_editor_paint_state(editor_id: EntityId) {
     PAINT_STATE.with(|s| s.borrow_mut().clear_editor(editor_id));
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn tracked_editor_count() -> usize {
     PAINT_STATE.with(|s| s.borrow().editor_count())
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn sync_paint_state(editor_id: EntityId, doc_rev: u64, list: &gpui::ListState) {
     let viewport = list.viewport_bounds();
     let scroll_top = list.logical_scroll_top();
@@ -774,22 +768,19 @@ pub(crate) fn sync_paint_state(editor_id: EntityId, doc_rev: u64, list: &gpui::L
     });
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn frame_bounds(editor_id: EntityId, doc_rev: u64, path: &TextPath) -> Option<Bounds<Pixels>> {
     PAINT_STATE.with(|s| s.borrow().bounds(editor_id, doc_rev, path))
 }
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub fn stats() -> Stats {
     STORE.with(|s| {
         let s = s.borrow();
-        let mut out = s.stats;
-        #[cfg(any(feature = "shot", test))]
-        {
-            out.thrash = s.compile_thrash + s.bitmaps.thrash_count();
+        Stats {
+            #[cfg(feature = "shot")]
+            thrash: s.compile_thrash + s.bitmaps.thrash_count(),
+            ..s.stats
         }
-        out
     })
 }
 
@@ -911,8 +902,7 @@ pub(crate) fn clear_active_fades() {
     STORE.with(|s| s.borrow_mut().fades.entries.clear());
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn is_fading_paths(editor_id: EntityId, doc_rev: u64, paths: &BTreeSet<TextPath>) -> bool {
     let pics = PAINT_STATE.with(|s| s.borrow().pictures_for(editor_id, doc_rev, paths));
     if pics.is_empty() {
@@ -925,14 +915,12 @@ pub(crate) fn is_fading_paths(editor_id: EntityId, doc_rev: u64, paths: &BTreeSe
     })
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn clear_paint_state() {
     PAINT_STATE.with(|s| s.borrow_mut().clear_all());
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn paint_frame_snapshot(
     editor_id: EntityId,
     doc_rev: u64,
@@ -940,8 +928,7 @@ pub(crate) fn paint_frame_snapshot(
     PAINT_STATE.with(|s| s.borrow().frame_snapshot(editor_id, doc_rev))
 }
 
-#[cfg(any(feature = "shot", test))]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn paint_resolution_snapshot(
     editor_id: EntityId,
     doc_rev: u64,
@@ -991,11 +978,11 @@ pub(super) fn record_paint_state(
     _picture: Option<DiagramPicture>,
 ) {}
 
-pub(super) enum Lookup {
+#[cfg(test)]
+enum Lookup {
     NotDiagram,
     Ready(Outcome),
     Pending {
-        key: CompileKey,
         text: String,
         known_size: Option<(f32, f32)>,
     },
@@ -1015,7 +1002,8 @@ struct CompileJobResult {
 }
 
 /// Non-blocking cache lookup for layout: never runs the Ondine compiler on the UI thread.
-pub(super) fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup {
+#[cfg(test)]
+fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup {
     let key = CompileKey::new(raw, crate::theme::current(), font_px, max_width);
     let text = match known_or_text(key, raw) {
         None => return Lookup::NotDiagram,
@@ -1023,7 +1011,7 @@ pub(super) fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup
         Some(Err(text)) => text,
     };
     let known_size = STORE.with(|s| s.borrow().last_sizes.peek(&(key.source, key.len)));
-    Lookup::Pending { key, text, known_size }
+    Lookup::Pending { text, known_size }
 }
 
 /// Non-blocking in-memory lookup for the full-window viewer. Prefers an exact
@@ -1802,7 +1790,7 @@ impl Editor {
 
     /// Diagram blocks in document order, including blocks nested in lists,
     /// quotes, and unfolded details (`diagram-info 1` is the first).
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn diagram_paths(&self) -> Vec<TextPath> {
         collect_diagram_paths(&self.doc.blocks)
     }
@@ -1837,12 +1825,11 @@ impl Editor {
         viewer::open_diagram_viewer_compiled(self, compiled, window, cx);
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn open_diagram_viewer(&mut self, path: &TextPath, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         viewer::open_diagram_viewer(self, path, window, cx)
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn viewer_is_loading(&self) -> bool {
         self.diagram_viewer.as_ref().is_some_and(|v| v.state.borrow().compiled().is_none())
     }
@@ -1852,17 +1839,19 @@ impl Editor {
     }
 
     /// The viewer's zoom (natural size = 1), its fit, and the bitmap width.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn viewer_state(&self, window: &Window) -> Option<String> {
         viewer::viewer_state(self, window)
     }
 
     /// Zoom to `z` (natural = 1), keeping the diagram point under `around`
     /// (window coordinates; `None`: the view's centre) where it is.
+    #[cfg(feature = "shot")]
     pub(crate) fn viewer_zoom_to(&mut self, z: f32, around: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
         viewer::viewer_zoom_to(self, z, around, window, cx);
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn viewer_reset(&mut self, window: &Window, cx: &mut Context<Self>) {
         viewer::viewer_reset(self, window, cx);
     }
@@ -1982,6 +1971,7 @@ fn open_viewer_from_preview(target: &PreviewTarget, compiled: &Rc<Compiled>, win
     }
 }
 
+#[cfg(any(feature = "shot", test))]
 fn collect_diagram_paths(entries: &[marklore_core::doc::Entry]) -> Vec<TextPath> {
     let mut out = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -1990,6 +1980,7 @@ fn collect_diagram_paths(entries: &[marklore_core::doc::Entry]) -> Vec<TextPath>
     out
 }
 
+#[cfg(any(feature = "shot", test))]
 fn collect_block_diagrams(block: &Block, path: &TextPath, out: &mut Vec<TextPath>) {
     match block {
         Block::Raw { kind: RawKind::Code, source, .. }
@@ -2027,7 +2018,7 @@ fn collect_block_diagrams(block: &Block, path: &TextPath, out: &mut Vec<TextPath
 /// Ondine's own SVG for a raw block at `font_px`, with Electron's options
 /// (no size options, as `src/diagrams.js` passes them), and the same SVG
 /// with the theme written in: for comparing with Electron's output.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn electron_svgs(raw: &str, font_px: f32) -> Result<(String, String), String> {
     let text = diagram::mermaid_source(raw).ok_or("not a diagram")?;
     let options = format!("{{\"autoDirection\":false,\"idPrefix\":\"p-\",\"limit\":50000,\"fontSize\":{font_px},\"padding\":8}}");
@@ -2136,6 +2127,7 @@ mod tests {
             DiagramPaint { bounds: b_b, row_top: None, visible: true, painted: true, exact: false, displayed_dev: (0, 0), bitmap_px: None, picture: None },
         );
         assert_eq!(tracker.snapshot(e1, 1).len(), 0);
+        assert_eq!(tracker.resolution_snapshot(e1, 2), vec![(p_top.clone(), true, false, (0, 0), None)]);
         assert_eq!(tracker.snapshot(e1, 2), vec![(p_top, true, false, b_b)]);
     }
 
@@ -2239,6 +2231,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&src), 2);
         assert!(tracker.snapshot(e1, 1).is_empty());
         assert_eq!(tracker.snapshot(e2, 1).len(), 1);
+        let shown = BTreeSet::from([TextPath::top(0)]);
+        assert!(tracker.pictures_for(e1, 1, &shown).is_empty());
+        assert_eq!(tracker.pictures_for(e2, 1, &shown).len(), 1);
     }
 
     #[test]
@@ -2365,6 +2360,7 @@ mod tests {
 
         let reused = lookup_any_compiled(raw, font_px, 654.0).expect("should reuse narrower inline diagram");
         assert_eq!(reused.id, compiled.id);
+        assert!(matches!(lookup_compiled(raw, font_px, 580.0), Lookup::Ready(Outcome::Drawn(_))));
         let after_stats = stats();
         assert_eq!(after_stats.compiles, before_stats.compiles);
 
@@ -2433,7 +2429,7 @@ mod tests {
         // Simulate restart with a cold in-memory store: unseeded lookup falls back to estimate.
         STORE.with(|s| *s.borrow_mut() = Store::default());
         let cold = match lookup_compiled(raw, font_px, inner_w) {
-            Lookup::Pending { known_size, text, .. } => {
+            Lookup::Pending { known_size, text } => {
                 assert_eq!(known_size, None);
                 let est = diagram::reserved_size(known_size, &text, inner_w, viewport_h, font_px);
                 assert!(reserved_size_differs(est, compiled_dims, fit_inputs));
@@ -2446,7 +2442,7 @@ mod tests {
         // Seeding from session snapshot restores the exact placeholder size before first frame.
         seed_known_sizes(&snap);
         match lookup_compiled(raw, font_px, inner_w) {
-            Lookup::Pending { known_size, text, .. } => {
+            Lookup::Pending { known_size, text } => {
                 assert_eq!(known_size, Some(compiled_dims));
                 let warm = diagram::reserved_size(known_size, &text, inner_w, viewport_h, font_px);
                 assert!(!reserved_size_differs(warm, compiled_dims, fit_inputs));

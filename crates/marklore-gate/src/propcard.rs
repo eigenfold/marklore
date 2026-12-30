@@ -16,10 +16,12 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler, FocusHandle,
-    Focusable, Hsla, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, Pixels, SharedString,
-    Stateful, Window, actions, canvas, div, point, px, relative,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, KeyBinding,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, SharedString, Stateful, Window, actions,
+    canvas, div, point, px, relative,
 };
+#[cfg(feature = "shot")]
+use gpui::EntityInputHandler;
 use marklore_core::Document;
 use marklore_core::edit::{Caret, FM_TITLE_SLOT, Flat, TextPath};
 use marklore_core::properties::{
@@ -76,7 +78,7 @@ pub(crate) enum PropFocusTarget {
 }
 
 impl PropFocusTarget {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn id_str(&self) -> String {
         match self {
             Self::Title => "title".to_string(),
@@ -90,7 +92,7 @@ impl PropFocusTarget {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         match s {
@@ -343,7 +345,7 @@ impl Editor {
                 || self.prop_value_input.read(cx).is_focused(window))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn prop_type_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.prop_key_input.read(cx).is_focused(window) {
             self.prop_key_input
@@ -356,7 +358,7 @@ impl Editor {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn prop_compose_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.prop_key_input.read(cx).is_focused(window) {
             self.prop_key_input
@@ -1090,7 +1092,6 @@ impl Editor {
         focus_order(&items, block_ix, self.editable, state.editing.as_ref())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn focus_prop_card(
         &mut self,
         target: Option<PropFocusTarget>,

@@ -13,9 +13,11 @@ use marklore_core::BlockId;
 use marklore_core::edit::TextPath;
 
 use super::{
-    Compiled, FitInputs, HOST_PAD, Lookup, Outcome, STORE, Waiter, inline_crop, lookup_compiled,
-    paint_diagram, record_host_width, record_paint_state, request_compile,
+    Compiled, FitInputs, HOST_PAD, STORE, Waiter, inline_crop, paint_diagram, record_host_width,
+    record_paint_state, request_compile,
 };
+#[cfg(feature = "shot")]
+use super::{Outcome, known_or_text};
 use crate::diagram::{self, CompileKey, Fit};
 use crate::editor::Editor;
 use crate::icons::Icon;
@@ -59,7 +61,7 @@ fn inline_scroll_handle(editor_id: EntityId, id: BlockId) -> gpui::ScrollHandle 
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn inline_scroll_x(editor_id: EntityId, id: BlockId) -> Pixels {
     -inline_scroll_handle(editor_id, id).offset().x
 }
@@ -429,7 +431,17 @@ pub(super) fn host_card(
             });
         });
     }
-    crate::rawdraw::render_code_card(id, editor, path, Some("mermaid"), copy_source, zoom, body.into_any_element(), style)
+    crate::rawdraw::render_code_card(
+        id,
+        editor,
+        #[cfg(feature = "shot")]
+        path,
+        Some("mermaid"),
+        copy_source,
+        zoom,
+        body.into_any_element(),
+        style,
+    )
 }
 
 /// The figure's card that lifts under the pointer and shows its buttons
@@ -575,9 +587,12 @@ pub(crate) fn diagram_ctrl_wheel_step(
     let takes_plain = diagram_takes_scroll(&bodies, body_b.center(), false);
     let fit_scale = ent.read(cx).diagram_info_inputs(n)
         .ok()
-        .and_then(|(src, fpx, iw, vh, _)| match lookup_compiled(&src, fpx, iw) {
-            Lookup::Ready(Outcome::Drawn(c)) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
-            _ => None,
+        .and_then(|(src, fpx, iw, vh, _)| {
+            let key = CompileKey::new(&src, crate::theme::current(), fpx, iw);
+            match known_or_text(key, &src) {
+                Some(Ok(Outcome::Drawn(c))) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
+                _ => None,
+            }
         })
         .unwrap_or(1.0);
     inline_zoom_step(ent, path, fit_scale, dir, cx);

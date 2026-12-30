@@ -736,7 +736,6 @@ impl Editor {
             .map(|s| live_shown(s, &self.list, self.style.dpr))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn shown_images(&self) -> Vec<ShownImage> {
         self.img_edit
             .shown
@@ -2176,7 +2175,7 @@ impl Editor {
     }
 
     /// For the step runner: the image layout state.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn image_layout_state(&self) -> String {
         let sel = self.selected_image();
         let bar = self.img_edit.bar.get();
@@ -2192,7 +2191,7 @@ impl Editor {
     }
 
     /// For the step runner: the bar of the selected image, as last drawn.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn img_edit_bar(&self) -> Option<Bounds<Pixels>> {
         match (self.img_edit.bar.get(), self.img_edit.layout_bar.get()) {
             (Some(outer), Some(lr)) => Some(Bounds::new(
@@ -2266,7 +2265,7 @@ impl Editor {
     }
 
     /// For the step runner: where a handle of the selected image is.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn image_handle_center(&self, right: bool) -> Option<Point<Pixels>> {
         let sel = self.selected_image()?;
         Some(handles(sel.bounds)[usize::from(right)].center())
@@ -2377,6 +2376,7 @@ fn near_image_side(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<bool> {
         None
     }
 }
+#[cfg(feature = "shot")]
 fn fmt_bounds(b: Bounds<Pixels>) -> String {
     format!("{:.0},{:.0},{:.0}x{:.0}", f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height))
 }

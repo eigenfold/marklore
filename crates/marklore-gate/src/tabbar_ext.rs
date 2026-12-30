@@ -395,11 +395,12 @@ pub fn build_group_menu_entries(group: &TabGroup) -> Vec<TabMenuEntry> {
 
 pub struct TabMenuState {
     pub target: TabMenuTarget,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub target_name: String,
     pub items: Vec<TabMenuEntry>,
     pub focus: FocusHandle,
     prev_focus: Option<FocusHandle>,
+    #[cfg(feature = "shot")]
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) view: Entity<tab_overlays::TabMenuView>,
     _subs: Vec<Subscription>,
@@ -556,7 +557,7 @@ pub struct TabStripGlide {
 }
 
 impl TabStripGlide {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn is_animating(&self) -> bool {
         self.inner.borrow().target.is_some()
     }
@@ -749,8 +750,11 @@ pub struct TabExtraState {
     pub new_tab_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub group_focuses: RefCell<HashMap<String, FocusHandle>>,
     pub topbar_focuses: RefCell<HashMap<&'static str, FocusHandle>>,
+    #[cfg(feature = "shot")]
     pub preview_shown: Rc<Cell<Option<TabId>>>,
+    #[cfg(feature = "shot")]
     pub preview_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "shot")]
     pub preview_has_page: Rc<Cell<bool>>,
     pub menu: Option<TabMenuState>,
     pub drag: Rc<RefCell<Option<TabDragState>>>,
@@ -783,8 +787,11 @@ impl TabExtraState {
             new_tab_bounds: Default::default(),
             group_focuses: Default::default(),
             topbar_focuses: Default::default(),
+            #[cfg(feature = "shot")]
             preview_shown,
+            #[cfg(feature = "shot")]
             preview_bounds,
+            #[cfg(feature = "shot")]
             preview_has_page,
             menu: None,
             drag: Default::default(),
@@ -843,57 +850,6 @@ pub(crate) fn tab_menu_size(entries: &[TabMenuEntry]) -> Size<Pixels> {
         };
     }
     size(px(css::MENU_W), px(h))
-}
-
-/// Legacy helper kept for existing tests and ungrouped drop computation.
-#[allow(dead_code)]
-pub fn compute_drop_index(
-    dragged_id: TabId,
-    cursor_x: Pixels,
-    tabs: &[Tab],
-    recorded: &[(TabId, Bounds<Pixels>)],
-) -> usize {
-    let mut others: Vec<(usize, f32)> = Vec::new();
-    for (ix, tab) in tabs.iter().enumerate() {
-        let id = tab.id;
-        if id == dragged_id {
-            continue;
-        }
-        if let Some((_, b)) = recorded.iter().find(|(tid, _)| *tid == id) {
-            others.push((ix, f32::from(b.center().x)));
-        }
-    }
-    let cx = f32::from(cursor_x);
-    for (pos, &(_orig_ix, mid)) in others.iter().enumerate() {
-        if cx < mid {
-            return pos;
-        }
-    }
-    others.len()
-}
-
-/// Legacy helper kept for ungrouped reorder tests.
-#[allow(dead_code)]
-pub fn reorder_tabs_vec(
-    tabs: &mut Vec<Tab>,
-    active: &mut Option<usize>,
-    from_ix: usize,
-    drop_pos: usize,
-) -> bool {
-    if from_ix >= tabs.len() {
-        return false;
-    }
-    let clamped_target = drop_pos.min(tabs.len().saturating_sub(1));
-    if clamped_target == from_ix {
-        return false;
-    }
-    let active_id = active.and_then(|i| tabs.get(i)).map(|t| t.id);
-    let tab = tabs.remove(from_ix);
-    tabs.insert(clamped_target, tab);
-    if let Some(aid) = active_id {
-        *active = tabs.iter().position(|t| t.id == aid);
-    }
-    true
 }
 
 impl Shell {
@@ -1401,8 +1357,19 @@ impl Shell {
             return;
         };
         let items = build_tab_menu_entries(&self.tabs[ix], ix, self.tabs.len(), &self.tab_groups, cx);
+        #[cfg(feature = "shot")]
         let name = tab_display_name(&self.tabs[ix]);
-        self.open_menu_with(TabMenuTarget::Tab(id), name, items, pos, Some(id), select_first, window, cx);
+        self.open_menu_with(
+            TabMenuTarget::Tab(id),
+            #[cfg(feature = "shot")]
+            name,
+            items,
+            pos,
+            Some(id),
+            select_first,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn open_group_menu(
@@ -1440,9 +1407,11 @@ impl Shell {
             return;
         };
         let items = build_group_menu_entries(g);
+        #[cfg(feature = "shot")]
         let name = g.name.clone();
         self.open_menu_with(
             TabMenuTarget::Group(gid.to_string()),
+            #[cfg(feature = "shot")]
             name,
             items,
             pos,
@@ -1456,7 +1425,7 @@ impl Shell {
     fn open_menu_with(
         &mut self,
         target: TabMenuTarget,
-        target_name: String,
+        #[cfg(feature = "shot")] target_name: String,
         items: Vec<TabMenuEntry>,
         pos: Point<Pixels>,
         quiet: Option<TabId>,
@@ -1498,10 +1467,12 @@ impl Shell {
         );
         let menu = TabMenuState {
             target,
+            #[cfg(feature = "shot")]
             target_name,
             items,
             focus,
             prev_focus,
+            #[cfg(feature = "shot")]
             bounds,
             view,
             _subs: vec![blur_sub, act_sub],

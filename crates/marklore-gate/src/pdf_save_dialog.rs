@@ -15,12 +15,10 @@ use marklore_core::i18n::{t, tf};
 #[cfg(windows)]
 static SAVE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct DialogOpenGuard {
     flag: &'static AtomicBool,
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl DialogOpenGuard {
     fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -35,12 +33,10 @@ impl Drop for DialogOpenGuard {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct ComStaGuard<U: FnOnce()> {
     uninit: Option<U>,
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl<U: FnOnce()> ComStaGuard<U> {
     fn init(init_fn: impl FnOnce() -> Result<(), String>, uninit_fn: U) -> Result<Self, String> {
         init_fn()?;
@@ -58,13 +54,11 @@ impl<U: FnOnce()> Drop for ComStaGuard<U> {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct StaSlot<T> {
     result: Option<Result<T, String>>,
     waker: Option<Waker>,
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) struct StaResultFuture<T>(Arc<Mutex<StaSlot<T>>>);
 
 impl<T> Future for StaResultFuture<T> {
@@ -81,7 +75,6 @@ impl<T> Future for StaResultFuture<T> {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn resolve_slot<T>(slot: &Mutex<StaSlot<T>>, res: Result<T, String>) {
     let waker = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -93,7 +86,6 @@ fn resolve_slot<T>(slot: &Mutex<StaSlot<T>>, res: Result<T, String>) {
     }
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn run_on_sta_thread_with<T, Init, Uninit, Body>(
     guard_flag: &'static AtomicBool,
     init_sta: Init,

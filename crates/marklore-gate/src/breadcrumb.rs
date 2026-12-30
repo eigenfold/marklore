@@ -399,7 +399,6 @@ impl BreadcrumbState {
             .clone()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn focused_seg(&self, window: &Window) -> Option<usize> {
         self.seg_focus
             .borrow()
@@ -407,7 +406,6 @@ impl BreadcrumbState {
             .find_map(|(&ix, fh)| fh.is_focused(window).then_some(ix))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn focused_sep(&self, window: &Window) -> Option<usize> {
         self.sep_focus
             .borrow()
@@ -415,7 +413,6 @@ impl BreadcrumbState {
             .find_map(|(&ix, fh)| fh.is_focused(window).then_some(ix))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn is_menu_focused(&self, window: &Window) -> bool {
         self.menu_focus
             .borrow()
@@ -859,7 +856,7 @@ impl Editor {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn toggle_breadcrumb_menu(&mut self, seg_ix: usize, cx: &mut Context<Self>) {
         self.breadcrumb.close_timer = None;
         if self.breadcrumb.open_menu == Some(seg_ix) {
@@ -2089,7 +2086,7 @@ mod tests {
         let alpha_c = alpha.clone();
         let beta_c = beta.clone();
         let other_c = other_dir.clone();
-        vcx.update(|w, cx| {
+        vcx.update(|_, cx| {
             ed.update(cx, |e, cx| {
                 let data = BreadcrumbData {
                     root_name: "Vault".into(),

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EntityInputHandler, FocusHandle, Hsla, KeyBinding,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EntityInputHandler, FocusHandle, KeyBinding,
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, Window, actions, canvas, div, list, px,
 };
 use marklore_core::edit::{ATOM, Caret, Flat, Landing, Step, TextPath};
@@ -1638,7 +1638,6 @@ impl Editor {
     }
 
     /// Puts the caret somewhere (scripts; `select`: the selection extended).
-    #[allow(dead_code)]
     pub fn place(&mut self, caret: Caret, select: bool, cx: &mut Context<Self>) {
         self.finish_composition(cx);
         self.move_to(caret, select, cx);
@@ -1792,6 +1791,7 @@ impl Editor {
     }
 
     /// The word at a caret (a double-click), or its whole block (triple).
+    #[cfg(feature = "shot")]
     pub fn select_unit(&mut self, caret: Caret, word: bool, cx: &mut Context<Self>) {
         let caret = self.sanitize_caret_cached(caret);
         let text = self.flat_cached(&caret.path).map(|f| f.text).unwrap_or_default();
@@ -2401,6 +2401,7 @@ impl Editor {
         cx.notify();
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             self.undo.clear();

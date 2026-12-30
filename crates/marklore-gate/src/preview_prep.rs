@@ -139,6 +139,7 @@ pub(super) struct PreparedPreview {
 
 impl PreparedPreview {
     /// The size or line height may have changed while this was prepared: laid out for what it is shown at.
+    #[cfg(test)]
     pub(super) fn at_size(self, preview_px: f32, line_height: f32) -> Self {
         let col_w = self.bundle.col_w;
         self.for_window(preview_px, line_height, col_w, 0.0, None, None)

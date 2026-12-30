@@ -476,7 +476,7 @@ impl Editor {
     fn toolbar_row_height(ui: crate::shell_style::UiScale) -> f32 {
         ui.row_h + 3.0 * space::INSET_HAIR
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn toolbar_style_button_top(&self) -> Option<f32> {
         self.toolbar.bounds.style.get().map(|b| f32::from(b.origin.y))
     }
@@ -772,7 +772,7 @@ impl Editor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn has_toolbar_popup(&self) -> bool {
         self.toolbar.style_menu.is_some() || self.toolbar.table_picker.is_some()
     }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Every check a branch passes before it is merged:
-#   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint,
+#   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint and as released,
 #   the architecture checks (and their self-test), the design lint, and the shrink-only baselines.
 # Usage: bash scripts/check.sh [--only build|check|quick|scripts|unix] [BASE]
-#   --only build: only the checks that compile (test, shot, windows);
+#   --only build: only the checks that compile (test, shot, windows, windows-release, windows-mcp);
 #   --only quick: like build, but the gate is compiled for tests once (with shot) and only type-checked
 #     without it; for fix rounds on a temporary branch, never instead of a full run before a merge;
 #   --only check: every compile error of every crate at once, tests included, and nothing run; for code
@@ -111,6 +111,7 @@ fi
 if [ "$only" = check ]; then
     cargo check --locked --keep-going --workspace --lib --bins --tests --examples || fail=$((fail + 1))
     cargo check --locked --keep-going -p marklore-gate --bins --tests --features shot || fail=$((fail + 1))
+    "${win_cargo[@]}" check --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-gate || fail=$((fail + 1))
     echo "RESULT fail=$fail"
     [ "$fail" -eq 0 ]
     exit
@@ -126,6 +127,8 @@ if [ "$only" != scripts ]; then
     step shot bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods -D clippy::await_holding_lock
+    # The program people get: without `shot`, what only the scripts call must be gone.
+    step windows-release "${win_cargo[@]}" check -q --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-gate
     step windows-mcp "${win_cargo[@]}" build -q --locked --profile gate --target x86_64-pc-windows-msvc \
         -p marklore-ai --bin marklore-mcp
 fi

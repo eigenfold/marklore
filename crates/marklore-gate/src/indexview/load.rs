@@ -2310,6 +2310,7 @@ pub(super) fn seed_visible_status_checks_sync(
     seed_visible_status_checks_with_roots(library_root, &roots, scan, info);
 }
 
+#[cfg(test)]
 pub(super) fn seed_visible_status_checks_with_roots(
     library_root: Option<&Path>,
     watch_roots: &[PathBuf],

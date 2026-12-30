@@ -178,7 +178,7 @@ impl BubbleAction {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim() {
             "bold" | "粗体" | "加粗" => Some(BubbleAction::Bold), // i18n-ignore

@@ -2955,7 +2955,7 @@ impl Editor {
         self.clear_all_hit_geometry();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn visible_tables(&self) -> Vec<(TextPath, crate::rawdraw::TableBoxes)> {
         let vis = self.list.laid_out_item_range();
         let mut tables = self.table_hits.tables();

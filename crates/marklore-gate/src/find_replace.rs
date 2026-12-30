@@ -738,7 +738,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
 }
 
 /// Searches `doc` using `index`, returning `(matches, capped)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn search_document(
     doc: &marklore_core::Document,
     doc_rev: u64,

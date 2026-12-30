@@ -195,7 +195,7 @@ pub fn mark_hidden(path: &Path) -> io::Result<()> {
         const FILE_BASIC_INFO_CLASS: u32 = 0;
 
         #[repr(C)]
-        #[allow(non_snake_case)]
+        #[expect(non_snake_case, reason = "the field names of `FILE_BASIC_INFO` in the Windows headers")]
         struct FileBasicInfo {
             CreationTime: i64,
             LastAccessTime: i64,

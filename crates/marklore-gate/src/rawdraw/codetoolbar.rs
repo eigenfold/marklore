@@ -1952,7 +1952,7 @@ fn build_diagram_zoom_button(
     };
     let focused_vis = enabled && focus.is_focused(window) && window.last_input_was_keyboard();
     let fh = focus.tab_stop(enabled).tab_index(0);
-    let mut btn = div()
+    let btn = div()
         .id(btn_id)
         .relative()
         .track_focus(&fh)
@@ -1993,13 +1993,11 @@ fn build_diagram_zoom_button(
         })
         .child(content);
     #[cfg(feature = "shot")]
-    {
-        btn = btn.child(
-            canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
-                .absolute()
-                .inset_0(),
-        );
-    }
+    let btn = btn.child(
+        canvas(move |b, _, _| bounds_cell.set(Some(b)), |_, _, _, _| {})
+            .absolute()
+            .inset_0(),
+    );
     btn.into_any_element()
 }
 
@@ -2007,7 +2005,7 @@ fn build_diagram_zoom_button(
 struct DiagramCodeCard {
     id: ElementId,
     editor: Option<Entity<Editor>>,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     path: Option<TextPath>,
     lang: String,
     copy_source: Option<String>,
@@ -2208,7 +2206,7 @@ impl RenderOnce for DiagramCodeCard {
 pub(crate) fn render_code_card(
     id: ElementId,
     editor: Option<Entity<Editor>>,
-    path: Option<TextPath>,
+    #[cfg(feature = "shot")] path: Option<TextPath>,
     lang: Option<&str>,
     copy_source: Option<String>,
     zoom: Option<DiagramZoomControls>,
@@ -2218,6 +2216,7 @@ pub(crate) fn render_code_card(
     DiagramCodeCard {
         id,
         editor,
+        #[cfg(feature = "shot")]
         path,
         lang: lang.unwrap_or("text").to_string(),
         copy_source,

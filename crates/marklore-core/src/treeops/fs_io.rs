@@ -761,7 +761,7 @@ impl Drop for WinHandle {
 
 #[cfg(windows)]
 #[repr(C)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "the field names of `FILETIME` in the Windows headers")]
 pub(super) struct WinFileTime {
     dwLowDateTime: u32,
     dwHighDateTime: u32,
@@ -769,7 +769,7 @@ pub(super) struct WinFileTime {
 
 #[cfg(windows)]
 #[repr(C)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "the field names of `BY_HANDLE_FILE_INFORMATION` in the Windows headers")]
 pub(super) struct WinByHandleFileInfo {
     pub(super) dwFileAttributes: u32,
     ftCreationTime: WinFileTime,
@@ -951,7 +951,7 @@ fn move_handle_no_replace_once(
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
     #[repr(C)]
-    #[allow(non_snake_case)]
+    #[expect(non_snake_case, reason = "the field names of `FILE_RENAME_INFO` in the Windows headers")]
     struct FileRenameInfoHeader {
         ReplaceOrFlags: u32,
         RootDirectory: *mut std::ffi::c_void,
@@ -1691,7 +1691,6 @@ fn handle_still_linked(file: &File) -> bool {
 fn handle_still_linked(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
-    #[allow(dead_code)]
     struct FileStandardInfo {
         allocation_size: i64,
         end_of_file: i64,

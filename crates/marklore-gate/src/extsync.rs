@@ -805,7 +805,7 @@ impl Shell {
         .detach();
     }
     /// Leaves a test's batches as the only news from the disk.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn stop_disk_watch(&mut self) {
         self.disk.watcher = None;
         self.disk._task = None;

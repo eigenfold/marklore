@@ -1445,14 +1445,13 @@ impl EntityInputHandler for Editor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 mod tests {
     use super::*;
 
     /// Shift+Right, Left, Backspace and Delete each take a whole emoji with
     /// its skin tone.
     #[test]
-    #[cfg(feature = "shot")]
     fn arrows_backspace_and_delete_take_one_visible_character() {
         let thumbs = "\u{1F44D}\u{1F3FD}";
         let n = thumbs.len();
@@ -1483,7 +1482,6 @@ mod tests {
     /// Left over an emoji of two characters stops at the edge of the code
     /// before it, still outside the code; Right the same from the other side.
     #[test]
-    #[cfg(feature = "shot")]
     fn a_step_to_the_edge_of_inline_code_takes_one_visible_character() {
         let heart = "\u{2764}\u{FE0F}";
         let source = format!("{heart}`code`{heart}\n");
@@ -1509,7 +1507,6 @@ mod tests {
     /// The column Up and Down keep ends when the text column moves: after
     /// the window got narrower, Down goes on from where the caret stands.
     #[test]
-    #[cfg(feature = "shot")]
     fn the_kept_column_ends_when_the_text_column_moves() {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
@@ -1532,7 +1529,6 @@ mod tests {
     /// Up and Down, with Shift too, keep the column the first press started
     /// from over a shorter block between; a move to the side ends it.
     #[test]
-    #[cfg(feature = "shot")]
     fn up_and_down_keep_the_column_over_a_short_block() {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {

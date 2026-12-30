@@ -2,10 +2,10 @@
 //! note into top-level blocks, the editable tree, byte-exact writing and
 //! merging (L1, L2, L7).
 
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "asks Windows whether a folder tells upper and lower case apart"))]
 pub mod breadcrumb;
 pub mod backlinks;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "asks Windows whether the process of a lock still runs"))]
 pub mod backups;
 pub mod block_edit;
 pub mod cell;
@@ -16,7 +16,7 @@ pub mod collate;
 pub mod columns;
 mod collate_data;
 pub mod ctxanchor;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "known folders and the pipe are asked of Win32"))]
 pub mod data_dir;
 pub mod details;
 pub mod diffview;
@@ -34,18 +34,18 @@ pub mod footnotes;
 pub mod formula;
 pub mod htmlmark;
 pub mod htmltarget;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "WinHTTP on Windows, `poll` on the `curl` pipe elsewhere")]
 pub mod http;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "the interface language is asked of Win32"))]
 pub mod i18n;
 pub mod images;
 pub mod imglayout;
 pub mod imginsert;
 pub mod index_list;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "`CompareStringEx` sorts names as Electron did"))]
 pub mod library;
 pub mod linktarget;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the time zone is asked of the C library or Win32")]
 pub mod localtime;
 pub mod mathblock;
 pub mod mathdelim;
@@ -53,7 +53,7 @@ pub mod merge;
 pub mod model;
 pub mod note_images;
 pub mod outline;
-#[cfg_attr(any(windows, target_os = "macos"), allow(unsafe_code))]
+#[cfg_attr(any(windows, target_os = "macos"), expect(unsafe_code, reason = "files are opened and named by handle through system calls"))]
 pub mod paths;
 pub mod preview_scan;
 pub mod properties;
@@ -71,7 +71,7 @@ pub mod system_fonts;
 pub mod table;
 pub mod tablesort;
 pub mod tablewidths;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "files are moved and named by handle through system calls")]
 pub mod treeops;
 pub mod utf16;
 pub mod write;

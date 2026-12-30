@@ -122,7 +122,7 @@ pub(crate) enum PanelFocus {
 }
 
 impl PanelFocus {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Close => "close".into(),
@@ -163,7 +163,7 @@ pub(crate) enum ReviewFocus {
 }
 
 impl ReviewFocus {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::PrevProposal => "prev-proposal",
