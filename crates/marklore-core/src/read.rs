@@ -1549,7 +1549,7 @@ fn normalize_math_tex(s: &str, trim_nl: bool) -> String {
     if trim_nl { body.trim_matches('\n') } else { body }.to_string()
 }
 
-/// Whether `r` stands on lines of its own: only indent (or quote marks) before
+/// Whether `r` stands on lines of its own: only white space (or quote marks) before
 /// it on its first line (or it opens the block's text: `opens`), nothing after
 /// it on its last.
 pub(crate) fn on_own_lines(text: &str, r: &Range<usize>, opens: bool) -> bool {
@@ -1558,8 +1558,8 @@ pub(crate) fn on_own_lines(text: &str, r: &Range<usize>, opens: bool) -> bool {
     let line_end = text[to..].find('\n').map_or(text.len(), |k| to + k);
     let before_ok = opens
         || text[line_start..from]
-            .bytes()
-            .all(|b| matches!(b, b' ' | b'\t' | b'>'));
+            .chars()
+            .all(|c| c.is_whitespace() || c == '>');
     before_ok && text[to..line_end].trim().is_empty()
 }
 
