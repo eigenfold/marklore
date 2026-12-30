@@ -3,7 +3,6 @@
 //! `desktop/slug.mjs` (JS `\p{L}\p{N}\s`) for every character.
 
 use fancy_regex::Regex;
-use marklore_core::htmltarget::old_name;
 use marklore_core::slug::{SLUG_CASES, heading_slug};
 use marklore_index::parse::parse_note;
 
@@ -32,9 +31,39 @@ fn index_matches_html_anchors_rule_table() {
             parsed.anchors.iter().filter(|a| !a.heading_kind).map(|a| (a.id.as_str(), a.line)).collect();
         assert_eq!(got, want, "{}", cols[0]);
         assert!(want.iter().all(|(id, _)| parsed.has_anchor(id)), "{}", cols[0]);
-        // A link copied with the character references of the HTML still leads there.
-        let copied = old_name(cols[4]).is_some_and(|name| want.iter().any(|(id, _)| *id == name));
-        assert_eq!(parsed.has_anchor(cols[4]), copied, "{}", cols[0]);
+        if cols[4] != "-" {
+            assert!(!parsed.has_anchor(cols[4]), "{}: unexpected {}", cols[0], cols[4]);
+        }
+        // Hand-written legacy entity spelling must resolve to its element.
+        if cols[6] != "-" {
+            assert!(parsed.has_anchor(cols[6]), "{}: missing old {}", cols[0], cols[6]);
+        }
+    }
+}
+
+#[test]
+fn index_matches_html_places_rule_table() {
+    let table = include_str!("../../marklore-core/tests/fixtures/rules/html-places.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let (what, md, entries_raw) = (cols[0], cols[1].replace("␊", "\n"), cols[4]);
+        let parsed = parse_note(&md, "n.md");
+        let got: Vec<String> = parsed
+            .anchors
+            .iter()
+            .filter(|a| !a.heading_kind)
+            .map(|a| {
+                format!(
+                    "{}@{}|{}|{}",
+                    a.id,
+                    a.line,
+                    a.heading.as_deref().unwrap_or(""),
+                    String::from_utf16_lossy(&a.label)
+                )
+            })
+            .collect();
+        let want: Vec<&str> = entries_raw.split(';').collect();
+        assert_eq!(got, want, "{what}");
     }
 }
 
