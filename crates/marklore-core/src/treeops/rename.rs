@@ -1473,6 +1473,7 @@ impl RenameHooks<fn(), fn(&Path), fn(&Path), fn(), fn(usize, &Path)> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn execute_library_rename_with_hooks(
     root: Option<&Path>,
     scope: LinkScope<'_>,
