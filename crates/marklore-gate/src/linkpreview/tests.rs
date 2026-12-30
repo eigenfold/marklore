@@ -2291,14 +2291,12 @@ mod suite {
             "preview jumped to fake anchor inside inline code instead of ## Topic"
         );
 
-        // A raw HTML hit inside the first heading cannot stand in for the second heading.
+        // A target inside the first heading comes before the second heading of
+        // the same name, in the slice as in the whole note.
         let p5 = dir.join("inline-tag-in-heading.md");
         let long_filler = "A plain paragraph.\n\n".repeat(5_120);
-        std::fs::write(
-            &p5,
-            format!("## Topic <a title=\"x > y\" id = \"topic-1\"></a>\n\n{long_filler}## Topic\n"),
-        )
-        .unwrap();
+        let whole = format!("## Topic <a title=\"x > y\" id = \"topic-1\"></a>\n\n{long_filler}## Topic\n");
+        std::fs::write(&p5, &whole).unwrap();
         let res5 = prepare_disk_preview_fast(
             p5,
             None,
@@ -2313,10 +2311,11 @@ mod suite {
             true,
         )
         .unwrap();
-        assert!(res5.pending_upgrade.is_none(), "expected full parse for an unverified HTML anchor");
+        assert!(res5.pending_upgrade.is_some(), "the slice holds the target");
         let tp5 = res5.prepared.target_path.expect("target path for #topic-1");
-        assert_eq!(tp5.block, res5.prepared.bundle.doc.blocks.len() - 1);
-        assert_eq!(res5.prepared.bundle.doc.flat(&tp5).unwrap().text, "Topic");
+        assert_eq!(tp5.block, 0);
+        let in_whole = crate::links::find_anchor_path(&Document::open(&whole), "topic-1");
+        assert_eq!(in_whole.map(|(path, _)| path), Some(tp5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

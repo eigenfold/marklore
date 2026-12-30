@@ -10,6 +10,7 @@ use std::ops::Range;
 
 use crate::doc::Document;
 use crate::model::{Block, Inline, RawKind};
+use crate::quote::MAX_QUOTE_DEPTH;
 use crate::rawview::{self, RawView};
 use crate::slug::{walk_block, walk_blocks};
 
@@ -164,6 +165,12 @@ fn for_each_inline_target(inlines: &[Inline], f: &mut dyn FnMut(HtmlTarget)) {
 /// Calls `f` with each target `block` itself writes, in reading order. The
 /// blocks it holds ([`walk_block`] gives them) answer for their own.
 pub fn for_each_block_target(block: &Block, f: &mut dyn FnMut(HtmlTarget)) {
+    block_targets(block, 0, f);
+}
+
+/// `depth` counts the quotes kept as source around `block`: past
+/// [`MAX_QUOTE_DEPTH`] they are shown as source and hold no element.
+fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
     let source = match block {
         Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
             return for_each_inline_target(inlines, f);
@@ -177,10 +184,10 @@ pub fn for_each_block_target(block: &Block, f: &mut dyn FnMut(HtmlTarget)) {
                         for_each_inline_target(cell, f);
                     }
                 }
-                RawView::Quote(blocks) => {
+                RawView::Quote(blocks) if depth < MAX_QUOTE_DEPTH => {
                     for block in &blocks {
                         walk_block(block, 0, |_, inner, _| {
-                            for_each_block_target(inner, f);
+                            block_targets(inner, depth + 1, f);
                             None::<()>
                         });
                     }

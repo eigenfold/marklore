@@ -1351,7 +1351,7 @@ fn note_title() {
         // The title of the front matter shows only above a text that does not begin with one.
         if !md.starts_with("---") {
             let html = exported(&format!("---\ntitle: Front\n---\n\n{md}\n"));
-            assert_eq!(html.contains("class=\"prop-title\""), begins == "no", "{what}: title of the front matter in {html}");
+            assert_eq!(html.contains("class=\"fm-title\""), begins == "no", "{what}: title of the front matter in {html}");
         }
 
         // In one page with others a note has one title, its own or one made for it.
