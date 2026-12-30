@@ -3189,6 +3189,7 @@ mod suite {
 
         // 5. Point 2: SmoothWheel panel swallows every Ctrl+wheel/touchpad event (never scrolls).
         {
+            use gpui::{div, prelude::*};
             struct PanelView(gpui::ScrollHandle);
             impl gpui::Render for PanelView {
                 fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
@@ -3294,7 +3295,7 @@ mod suite {
             let ds = dlg_scroll.clone();
             vcx.update(|_, cx| {
                 ed.update(cx, |e, cx| {
-                    e.backlinks.repair_dialog = Some(crate::repair_dialog::RepairDialogState {
+                    e.backlinks.repair_dialog = Some(crate::backlinks::RepairDialogState {
                         note_path: std::path::PathBuf::from("repair.md"),
                         href: "missing.md".into(),
                         opts: marklore_core::backlinks::RepairOptions {
@@ -3308,7 +3309,7 @@ mod suite {
                         selected: Some(0),
                         scroll: ds,
                         searching: false,
-                        kb_focus: crate::repair_dialog::RepairDialogFocus::Relocate,
+                        kb_focus: crate::backlinks::RepairDialogFocus::Relocate,
                         bounds: Default::default(),
                         row_bounds: Default::default(),
                     });
@@ -3342,6 +3343,7 @@ mod suite {
 
         // Before #2: tooltip ignores Ctrl+touchpad and upward wheel at top, closes on real scroll.
         {
+            use gpui::{div, prelude::*};
             struct TipView(gpui::ScrollHandle);
             impl gpui::Render for TipView {
                 fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {

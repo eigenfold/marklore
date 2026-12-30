@@ -95,6 +95,7 @@ impl Drag {
         canvas(|_, _, _| (), move |bounds, _, window, cx| {
             let focus = input.focus_handle(cx);
             window.handle_input(&focus, ElementInputHandler::new(bounds, input.clone()), cx);
+            let esc_focus = focus.clone();
             let mover = input.downgrade();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if !is_capture(phase) || !focus.is_focused(window) {
@@ -118,7 +119,6 @@ impl Drag {
                 }
             });
             let esc = input.downgrade();
-            let esc_focus = focus.clone();
             window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Capture
                     && ev.keystroke.key == "escape"
@@ -1228,15 +1228,15 @@ mod tests {
                 });
                 cx.simulate_resize(size(px(1000.0), px(700.0)));
                 cx.update(|w, cx| {
-                    if trigger == "deactivate" {
-                        w.activate_window();
-                    }
+                    // A window in the back is told nothing about its focus.
+                    w.activate_window();
                     ed.update(cx, |e, cx| {
                         e.set_mode(mode, w, cx);
                         if trigger == "escape" {
                             e.open_find(w, cx);
                             if mode == Mode::Source {
-                                w.focus(&e.modes.source.as_ref().unwrap().read(cx).focus, cx);
+                                let pane = e.modes.source.as_ref().unwrap().read(cx).focus.clone();
+                                w.focus(&pane, cx);
                             } else {
                                 w.focus(&e.focus, cx);
                             }
@@ -1292,6 +1292,8 @@ mod tests {
                     }),
                     _ => cx.simulate_keystrokes("escape"),
                 }
+                cx.run_until_parked();
+                cx.update(|w, cx| w.draw(cx).clear(cx));
                 cx.run_until_parked();
                 let stopped = cx.update(|_, cx| {
                     let e = ed.read(cx);
