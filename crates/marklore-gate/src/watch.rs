@@ -39,6 +39,10 @@ pub enum Action {
     Added,
     Removed,
     Modified,
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only the Windows watcher reports the two halves of a rename")
+    )]
     RenamedFrom,
     RenamedTo,
 }
@@ -85,10 +89,10 @@ pub(crate) fn has_open_note_rename(batch: &Batch, open: &[PathBuf]) -> bool {
 
 enum Raw {
     Change(Change),
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     Events(Vec<Change>, Vec<(PathBuf, PathBuf)>),
-    // The system lost changes (Windows only).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // The system lost changes.
+    #[cfg(windows)]
     Rescan,
     // A folder was armed too late to have seen them all; what the others saw still holds.
     Recheck,
@@ -96,7 +100,7 @@ enum Raw {
 
 /// Pairs `RenamedFrom`/`RenamedTo` records within a single watcher stream so
 /// concurrent watchers cannot cross-pair renames after merging (#T368).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn pair_watcher_renames(
     changes: Vec<Change>,
     pending_from: &mut Option<PathBuf>,
@@ -154,6 +158,7 @@ impl Coalescer {
         self.batch.changes.push(c);
     }
 
+    #[cfg(any(windows, test))]
     pub fn push_events(&mut self, changes: Vec<Change>, renames: Vec<(PathBuf, PathBuf)>, now: Instant) {
         if changes.is_empty() && renames.is_empty() {
             return;
@@ -208,6 +213,7 @@ impl Coalescer {
 /// the events alone, so a real rename before or after the save is kept, and a
 /// folder that cannot be reached holds nothing up. Except that a file which
 /// is one of the `open` notes is no save's new file: it was really renamed.
+#[cfg(test)]
 pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
     let _ = filter_replace_save_renames(batch, open);
 }
@@ -619,6 +625,7 @@ pub enum TargetRule {
 pub type TargetSample = (Option<bool>, bool);
 
 /// Evaluates `path` under `rule` using the owner's authoritative status check.
+#[cfg(test)]
 pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
     sample_target_in(&mut marklore_core::treeops::Listings::default(), path, rule, false)
 }
@@ -885,7 +892,7 @@ impl Watcher {
         cfg!(windows) && !self.dirs.iter().any(|d| d.start.compared.load(Ordering::Relaxed))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn watched(&self) -> Vec<(PathBuf, bool)> {
         self.dirs.iter().map(|d| d.key.clone()).collect()
     }
@@ -1052,7 +1059,9 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
         };
         match msg {
             Some(Raw::Change(c)) => co.push_change(c, Instant::now()),
+            #[cfg(windows)]
             Some(Raw::Events(cs, rs)) => co.push_events(cs, rs, Instant::now()),
+            #[cfg(windows)]
             Some(Raw::Rescan) => co.push_rescan(Instant::now()),
             Some(Raw::Recheck) => co.push_recheck(Instant::now()),
             None => {

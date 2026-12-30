@@ -13,9 +13,11 @@ use marklore_core::BlockId;
 use marklore_core::edit::TextPath;
 
 use super::{
-    Compiled, FitInputs, HOST_PAD, Lookup, Outcome, STORE, Waiter, inline_crop, lookup_compiled,
-    paint_diagram, record_host_width, record_paint_state, request_compile,
+    Compiled, FitInputs, HOST_PAD, STORE, Waiter, inline_crop, paint_diagram, record_host_width,
+    record_paint_state, request_compile,
 };
+#[cfg(feature = "shot")]
+use super::{Lookup, Outcome, lookup_compiled};
 use crate::diagram::{self, CompileKey, Fit};
 use crate::editor::Editor;
 use crate::icons::Icon;
@@ -59,7 +61,7 @@ fn inline_scroll_handle(editor_id: EntityId, id: BlockId) -> gpui::ScrollHandle 
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn inline_scroll_x(editor_id: EntityId, id: BlockId) -> Pixels {
     -inline_scroll_handle(editor_id, id).offset().x
 }
@@ -429,7 +431,17 @@ pub(super) fn host_card(
             });
         });
     }
-    crate::rawdraw::render_code_card(id, editor, path, Some("mermaid"), copy_source, zoom, body.into_any_element(), style)
+    crate::rawdraw::render_code_card(
+        id,
+        editor,
+        #[cfg(feature = "shot")]
+        path,
+        Some("mermaid"),
+        copy_source,
+        zoom,
+        body.into_any_element(),
+        style,
+    )
 }
 
 /// The figure's card that lifts under the pointer and shows its buttons

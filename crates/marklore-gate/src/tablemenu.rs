@@ -53,7 +53,7 @@ impl TableAction {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn alias(self) -> &'static str {
         self.names().2
     }

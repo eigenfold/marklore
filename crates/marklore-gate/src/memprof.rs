@@ -1,26 +1,11 @@
 //! Shot-only tagged counting allocator, OS memory query, and subsystem
 //! memory breakdown for diagnosing footprint (`mem-stats` / `mem-assert-*`).
 
-#[allow(dead_code)]
-pub const TAG_OTHER: u8 = 0;
-#[allow(dead_code)]
+// Places in `TAG_NAMES`; 0 counts everything outside a scope.
 pub const TAG_FONTS: u8 = 1;
-#[allow(dead_code)]
 pub const TAG_IMAGES: u8 = 2;
-#[allow(dead_code)]
-pub const TAG_DIAGRAMS: u8 = 3;
-#[allow(dead_code)]
-pub const TAG_MATH: u8 = 4;
-#[allow(dead_code)]
-pub const TAG_LAYOUT: u8 = 5;
-#[allow(dead_code)]
-pub const TAG_DOCS_UNDO: u8 = 6;
-#[allow(dead_code)]
 pub const TAG_INDEX: u8 = 7;
-#[allow(dead_code)]
 pub const TAG_PREVIEW: u8 = 8;
-#[allow(dead_code)]
-pub const TAG_GPUI: u8 = 9;
 
 #[cfg(feature = "shot")]
 mod inner {

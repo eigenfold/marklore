@@ -12,7 +12,6 @@ pub const COMPACT_GLYPH: f32 = 12.0;
 pub const STANDARD_GLYPH: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub enum Icon {
     InlineMath,
     MathBlock,
@@ -98,7 +97,6 @@ macro_rules! svg_icon {
 }
 
 impl Icon {
-    #[allow(dead_code)]
     pub const ALL: [Self; 70] = [
         Self::InlineMath,
         Self::MathBlock,
@@ -172,7 +170,6 @@ impl Icon {
         Self::ResizeCorner,
     ];
 
-    #[allow(dead_code)]
     pub const fn name(self) -> &'static str {
         match self {
             Self::InlineMath => "inlineMath",
@@ -325,7 +322,6 @@ impl Icon {
 }
 
 /// Renders a single icon from the unified 24x24 set at `size` logical pixels.
-#[allow(dead_code)]
 pub fn icon(name: Icon, size: f32, color: Hsla) -> Svg {
     svg().data(name.svg_bytes()).size(px(size)).text_color(color)
 }
@@ -368,7 +364,6 @@ fn hit_box(id: impl Into<ElementId>, box_size: f32) -> Stateful<Div> {
 }
 
 /// Compact `24x24` hit box with a `12 px` glyph (`DESIGN.md` §8).
-#[allow(dead_code)]
 pub fn compact_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> Stateful<Div> {
     hit_box(id, COMPACT_BOX).child(icon(name, COMPACT_GLYPH, color))
 }
@@ -392,7 +387,6 @@ pub fn standard_hit_box_for(
 }
 
 /// Standard hit box reading the current interface scale (`28x28` at 12, `DESIGN.md` §8).
-#[allow(dead_code)]
 pub fn standard_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> Stateful<Div> {
     standard_icon_box_for(id, name, color, crate::shell_style::ui_scale())
 }

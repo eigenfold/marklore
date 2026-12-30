@@ -21,7 +21,6 @@ use marklore_core::font_catalog::{
     FileDownloadState, PackStatus, SERIF_CJK_CANDIDATES, SERIF_LATIN_CANDIDATES, feed_url,
     font_file, font_pack, pack_state,
 };
-use marklore_core::font_sfnt::prepare_downloaded_font;
 use marklore_core::system_fonts::{SystemFontFamily, font_folders, scan_system_fonts};
 
 use crate::shell::Shell;
@@ -65,7 +64,6 @@ pub fn fonts_dir() -> PathBuf {
     crate::desktop::data_path("fonts")
 }
 
-#[allow(dead_code)]
 pub fn revision() -> u64 {
     FONT_REV.load(Ordering::Acquire)
 }
@@ -84,7 +82,6 @@ pub fn registered_count() -> usize {
     SNAPSHOT.read().unwrap().registered.len()
 }
 
-#[allow(dead_code)]
 pub fn file_path(file_name: &str) -> Option<PathBuf> {
     let snap = SNAPSHOT.read().unwrap();
     let spec = FONT_FILES.iter().find(|f| f.file == file_name)?;
@@ -92,7 +89,6 @@ pub fn file_path(file_name: &str) -> Option<PathBuf> {
         .then(|| snap.dir.join(spec.file))
 }
 
-#[allow(dead_code)]
 pub fn pack_status(pack_id: &str) -> PackStatus {
     let Some(pack) = FONT_PACKS.iter().find(|p| p.id == pack_id) else {
         return PackStatus::Absent;
@@ -101,12 +97,10 @@ pub fn pack_status(pack_id: &str) -> PackStatus {
     pack_state(pack, &snap.files)
 }
 
-#[allow(dead_code)]
 pub fn is_offline() -> bool {
     SNAPSHOT.read().unwrap().offline
 }
 
-#[allow(dead_code)]
 pub fn system_families() -> Option<Vec<SystemFontFamily>> {
     SNAPSHOT.read().unwrap().system_families.clone()
 }
@@ -135,13 +129,12 @@ struct ActiveDownload {
 }
 
 impl FontStore {
-    #[allow(dead_code)]
+    #[cfg(feature = "shot")]
     pub(crate) fn is_scanning(&self) -> bool {
         self.system_scan.is_some()
     }
 
     /// Scans installed system font families once per session off the UI thread.
-    #[allow(dead_code)]
     pub(crate) fn ensure_system_fonts(&mut self, cx: &mut Context<Shell>) {
         if system_families().is_some() || self.system_scan.is_some() {
             return;
@@ -162,7 +155,6 @@ impl FontStore {
         }));
     }
 
-    #[allow(dead_code)]
     pub(crate) fn start_download(
         &mut self,
         pack_id: &str,
@@ -330,7 +322,6 @@ impl FontStore {
         );
     }
 
-    #[allow(dead_code)]
     pub(crate) fn cancel_download(&mut self, pack_id: &str, cx: &mut Context<Shell>) {
         if let Some(active) = self.active.remove(pack_id) {
             active.cancel.store(true, Ordering::Release);
@@ -349,7 +340,6 @@ impl FontStore {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn remove_pack(
         &mut self,
         pack_id: &str,
@@ -387,25 +377,10 @@ impl FontStore {
         cx.notify();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn has_active(&self) -> bool {
         !self.active.is_empty()
     }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn seed_ready_for_test(ids: &[&str]) {
-    let mut snap = SNAPSHOT.write().unwrap();
-    for spec in FONT_FILES {
-        let st = if ids.contains(&spec.id) {
-            FileDownloadState::Ready
-        } else {
-            FileDownloadState::Absent
-        };
-        snap.files.insert(spec.id.to_string(), st);
-    }
-    FONT_REV.fetch_add(1, Ordering::AcqRel);
 }
 
 fn decompress_font(name: &str, compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
@@ -609,17 +584,6 @@ pub fn ensure_registered_for_settings(settings: &crate::settings::Settings, cx: 
         snap.registered.insert(id);
     }
     FONT_REV.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Loads a newly verified font file into GPUI on the UI thread.
-#[allow(dead_code)]
-pub(crate) fn register_verified_file(id: &str, bytes: Vec<u8>, cx: &App) -> Result<(), String> {
-    let prepared = prepare_downloaded_font(id, &bytes);
-    cx.text_system()
-        .add_fonts(vec![Cow::Owned(prepared)])
-        .map_err(|e| format!("add_fonts failed: {e}"))?;
-    update_file_state(id, FileDownloadState::Ready, Some(false));
-    Ok(())
 }
 
 /// Resolves `(primary, fallbacks, cjk)` for `Typeface::Serif`, preferring the

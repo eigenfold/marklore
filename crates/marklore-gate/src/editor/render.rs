@@ -858,7 +858,7 @@ impl Editor {
         self.focus_origin_subs = Some((handles, subs));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn has_autoscroll_task(&self) -> bool {
         self.autoscroll.is_some() && self.autoscroll_frame
     }

@@ -30,8 +30,7 @@ use crate::settings::{
 };
 use crate::theme::Theme;
 
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the page to print: a disk-write channel of ARCHITECTURE.md")]
 #[path = "pdf_print.rs"]
 pub(crate) mod pdf_print;
 #[path = "export_fonts.rs"]

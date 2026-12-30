@@ -100,7 +100,6 @@ fn summarize(kind: &str, samples: &[Sample]) -> String {
     )
 }
 
-#[cfg(windows)]
 async fn measure_one(
     cx: &mut AsyncApp,
     label: &str,
@@ -206,7 +205,6 @@ fn editor_drag_points(handle: &ActiveWindow, min_points: usize, cx: &App) -> Res
     Ok(pts)
 }
 
-#[cfg(windows)]
 async fn wait_scroll_settled(handle: &ActiveWindow, cx: &mut AsyncApp) {
     let deadline = Instant::now() + Duration::from_millis(SAMPLE_TIMEOUT_MS * 2);
     while Instant::now() < deadline {
@@ -218,7 +216,6 @@ async fn wait_scroll_settled(handle: &ActiveWindow, cx: &mut AsyncApp) {
     }
 }
 
-#[cfg(windows)]
 pub(super) async fn measure(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,
@@ -244,7 +241,6 @@ pub(super) async fn measure(
 }
 
 /// What a measured drag goes over.
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragOver {
     Text,
@@ -255,13 +251,11 @@ enum DragOver {
     WrappedText,
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
     Within, Across, Down, Turns, Rows, RowTurns, Empty,
 }
 
-#[cfg(windows)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Head {
     Text(marklore_core::edit::Caret),
@@ -269,7 +263,6 @@ pub(crate) enum Head {
     Source(usize),
 }
 
-#[cfg(windows)]
 struct Paint {
     time: i64,
     head: Head,
@@ -277,7 +270,6 @@ struct Paint {
     selected: bool,
 }
 
-#[cfg(windows)]
 struct DragProbe {
     owner: gpui::EntityId,
     applied: Vec<(i64, Point<Pixels>)>,
@@ -287,7 +279,6 @@ struct DragProbe {
 
 // Identical offsets occur on both legs of a turn and throughout a short
 // cell's empty space. Keep the input actually consumed, even on a no-op.
-#[cfg(windows)]
 pub(crate) fn drag_applied(owner: gpui::EntityId, pos: Point<Pixels>) {
     PROBE.with_borrow_mut(|slot| {
         if let Some(probe) = slot && probe.owner == owner {
@@ -296,14 +287,12 @@ pub(crate) fn drag_applied(owner: gpui::EntityId, pos: Point<Pixels>) {
     });
 }
 
-#[cfg(windows)]
 thread_local! {
     static PROBE: std::cell::RefCell<Option<DragProbe>> = const { std::cell::RefCell::new(None) };
 }
 
 // A present can reuse a scene. Record what the painter used, then join by
 // QPC, carrying the last paint across those presents, even after a reversal.
-#[cfg(windows)]
 pub(crate) fn painted_head(owner: gpui::EntityId, sample: impl FnOnce() -> (Head, gpui::Bounds<Pixels>, bool)) {
     PROBE.with_borrow_mut(|slot| {
         if let Some(probe) = slot && probe.owner == owner {
@@ -313,7 +302,6 @@ pub(crate) fn painted_head(owner: gpui::EntityId, sample: impl FnOnce() -> (Head
     });
 }
 
-#[cfg(windows)]
 pub(crate) fn table_drawn(rows: usize) {
     PROBE.with_borrow_mut(|slot| {
         if let Some(probe) = slot {
@@ -324,7 +312,6 @@ pub(crate) fn table_drawn(rows: usize) {
 
 // Resolve all dispatched points outside the timed loop, on the stationary
 // layout before release. A crossing counts even between two presentations.
-#[cfg(windows)]
 fn expected_heads(ed: &crate::editor::Editor, over: DragOver, points: &[Point<Pixels>], cx: &App) -> Vec<Option<Head>> {
     use crate::quoteedit::{DragTarget, PointerTarget};
     let mut crossed = false;
@@ -345,7 +332,6 @@ fn expected_heads(ed: &crate::editor::Editor, over: DragOver, points: &[Point<Pi
 
 // Re-read after each release. The wrapped comparisons travel exactly the
 // same vector in window coordinates, independent of the table's line height.
-#[cfg(windows)]
 fn drag_span(handle: ActiveWindow, over: DragOver, path: Path, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
     let ed = handle.read(cx)?;
     if matches!(over, DragOver::WrappedTable | DragOver::WrappedText) {
@@ -428,7 +414,6 @@ fn drag_span(handle: ActiveWindow, over: DragOver, path: Path, cx: &App) -> Resu
     Ok((spans[0].1, spans[if path == Path::Across { spans.len() - 1 } else { 0 }].2))
 }
 
-#[cfg(windows)]
 async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragOver, cx: &mut AsyncApp) -> Result<String, String> {
     use gpui_fast_windows::present_stats::{qpc_now, qpc_to_ms, take_timings};
 
@@ -609,18 +594,6 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragO
     Ok("continuous drag complete".into())
 }
 
-#[cfg(not(windows))]
-pub(super) async fn measure(
-    _root: WindowHandle<Shell>,
-    _handle: ActiveWindow,
-    _any: AnyWindowHandle,
-    _arg: &str,
-    _cx: &mut AsyncApp,
-) -> Result<String, String> {
-    Err("latency-measure requires windows".into())
-}
-
-#[cfg(windows)]
 async fn measure_all(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,

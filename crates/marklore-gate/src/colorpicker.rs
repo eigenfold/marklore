@@ -199,7 +199,7 @@ impl Editor {
         self.color_picker.open.as_ref().and_then(|o| o.bounds.get())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn color_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.color_picker.open.is_some() && self.color_input.read(cx).is_focused(window)
     }

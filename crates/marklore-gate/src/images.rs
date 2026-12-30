@@ -27,7 +27,7 @@ use crate::textblock::TextStyle;
 #[path = "imggrants.rs"]
 pub(crate) mod imggrants;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the picture cache")]
 #[path = "raster_cache.rs"]
 pub(crate) mod raster_cache;
 mod cache;
@@ -1466,7 +1466,7 @@ impl ImageStore {
             .any(|e| matches!(e, Entry::Loading { .. }))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn stats(&self) -> (usize, usize, usize, usize, usize) {
         let c = self.cache.borrow();
         let (mut loaded, mut loading, mut evicted, mut failed) = (0, 0, 0, 0);

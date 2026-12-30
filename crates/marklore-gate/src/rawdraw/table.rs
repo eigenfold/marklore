@@ -432,7 +432,6 @@ pub(super) fn cached_footnote_numbers(owner: Option<usize>) -> Vec<(usize, Vec<O
 
 /// The work done for tables, for tests to count.
 #[cfg(test)]
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub(crate) mod table_work {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub(crate) struct Work {
@@ -458,6 +457,7 @@ pub(crate) mod table_work {
     }
 
     /// The work since the last call.
+    #[cfg(feature = "shot")]
     pub(crate) fn take() -> Work {
         WORK.with(|w| w.take())
     }
@@ -1599,8 +1599,7 @@ impl TableHits {
             .any(|sb| f32::from(sb.handle.offset().x - sb.painted_x).abs() >= 0.5)
     }
 
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn scroll_box_bounds(&self, path: &TextPath) -> Option<Bounds<Pixels>> {
         self.scroll_boxes
             .borrow()
@@ -1609,8 +1608,7 @@ impl TableHits {
     }
 
     /// Scrolls the box around `path` sideways by `dx`, as a wheel over it does.
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn scroll_box_sideways(&self, path: &TextPath, dx: Pixels) {
         let boxes = self.scroll_boxes.borrow();
         let handle = &boxes.get(path).expect("scroll box").handle;
@@ -1719,22 +1717,20 @@ impl TableHits {
     }
 
     /// The drawn tables in reading order.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn tables(&self) -> Vec<(TextPath, TableBoxes)> {
         self.boxes.borrow().iter().map(|(p, b)| (p.clone(), b.clone())).collect()
     }
 
     /// The rows of `table` last drawn, by where they are shown (0: the
     /// header), each with the bounds it was laid out in.
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn drawn_rows(&self, table: &TextPath) -> Vec<(usize, Bounds<Pixels>)> {
         self.virtuals.borrow().bands.get(table).map(|b| b.drawn.clone()).unwrap_or_default()
     }
 }
 
 /// The middle of cell `(row, col)`.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub fn table_cell_center(b: &TableBoxes, row: usize, col: usize) -> Option<gpui::Point<Pixels>> {
     let r = b.row_bounds(row)?;
     let left: Pixels = b.cols.iter().take(col).copied().fold(r.left(), |a, w| a + w);

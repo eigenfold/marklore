@@ -48,7 +48,7 @@ pub(crate) enum FocusTarget {
 }
 
 impl FocusTarget {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn id_str(&self) -> String {
         match self {
             Self::Close => "close".to_string(),

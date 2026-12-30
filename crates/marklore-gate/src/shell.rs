@@ -1024,6 +1024,7 @@ impl Shell {
         self.tabs.iter().filter(|t| t.is_note_tab()).map(|t| t.path.clone()).collect()
     }
 
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn has_pending_confirm(&self) -> bool {
         self.pending.is_some() || self.multi_export.is_some() || self.disk.quit_prompt.is_some()
     }
@@ -1658,7 +1659,7 @@ impl Shell {
         &mut self.fonts
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "shot")]
     pub(crate) fn fonts_store_ref(&self) -> &crate::fonts::FontStore {
         &self.fonts
     }

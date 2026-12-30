@@ -564,6 +564,7 @@ pub fn enclosing_details_paths(path: &TextPath) -> Vec<TextPath> {
 
 /// Finds the top-level block index and display label matching `anchor`
 /// (heading slug with Electron's deduplication, or an explicit `<a id="...">`).
+#[cfg(test)]
 pub fn find_heading_block(doc: &Document, anchor: &str) -> Option<(usize, String)> {
     AnchorLookup::new(doc).block(anchor)
 }
@@ -630,12 +631,12 @@ impl LinkHoverState {
         self.hovered.is_some() || self.visible || self.pending.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_visible(&self) -> bool {
         self.visible
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -1916,7 +1917,7 @@ impl Editor {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn tooltip_debug_state(&self) -> String {
         if !self.link_hover.visible {
             return "hidden".to_string();

@@ -716,7 +716,7 @@ impl Editor {
     }
 
     /// Where the open size form puts its table.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn table_form_spot(&self) -> Option<marklore_core::edit::TextPath> {
         self.toolbar.form.as_ref().and_then(|f| f.table_spot.clone())
     }

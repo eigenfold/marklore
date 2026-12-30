@@ -93,7 +93,7 @@ impl TextStyle {
         s
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn summary_for_cfg(&self, cfg: &crate::settings::Settings) -> TextStyle {
         let mut s = self.clone();
         if cfg.typeface.is_serif_pairing() {
@@ -285,19 +285,10 @@ pub(crate) struct ShownNotes {
 }
 
 impl ShownNotes {
-    /// Looks up the footnotes of `flat` at `path`; `occ_offsets` counts the inline footnotes
-    /// of the same source that come before this text there.
-    pub(crate) fn of(
-        flat: &Flat,
-        footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-        path: Option<&TextPath>,
-        occ_offsets: &[(String, usize)],
-    ) -> Self {
-        Self::of_in(flat, footnotes, path, None, occ_offsets)
-    }
-
     /// Looks up the footnotes of `flat` at `path`, strictly by `RefPlace`
-    /// (`InFootnote` when `in_footnote` is `Some(owner)`, else `Body`).
+    /// (`InFootnote` when `in_footnote` is `Some(owner)`, else `Body`);
+    /// `occ_offsets` counts the inline footnotes of the same source that come
+    /// before this text there.
     pub(crate) fn of_in(
         flat: &Flat,
         footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
@@ -1500,7 +1491,7 @@ impl BlockLayout {
 
     /// Where the images of the block are drawn, in order, from `origin`
     /// (a block of left-aligned text: `imgedit.rs`).
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn image_rects(&self, origin: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         self.image_boxes(origin).into_iter().map(|(_, b)| b).collect()
     }

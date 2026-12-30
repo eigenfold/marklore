@@ -1,13 +1,22 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod common;
-use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex};
+use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex, unescape_str};
 
 const BASELINE_REL: &str = "scripts/arch-audit-baseline.txt";
 const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time", "index-names", "note-names", "wheel"];
+
+impl Tok {
+    fn char_val<'a>(self, src: &'a str) -> Option<Cow<'a, str>> {
+        if self.kind != K_CHAR { return None; }
+        let s = self.slice(src);
+        Some(if s.contains('\\') { Cow::Owned(unescape_str(s)) } else { Cow::Borrowed(s) })
+    }
+}
 
 fn parse_int(raw: &str) -> Option<u64> {
     let mut s = raw.replace('_', "");
@@ -174,6 +183,7 @@ struct FileScan {
     file_cfg_test: bool,
     ext_mods: Vec<(String, bool)>,
     allow: usize,
+    bad_marks: usize,
     win_prefix: usize,
     lock_retry: usize,
     frontmatter: usize,
@@ -331,12 +341,18 @@ fn is_crate_root(rel: &str) -> bool {
         && matches!(parts.next(), Some("lib.rs" | "main.rs")) && parts.next().is_none()
 }
 
+/// The lints on unused code, which `[workspace.lints.rust]` denies.
+const UNUSED_CODE_LINTS: &[&str] = &["dead_code", "unused_imports", "unused_variables", "unused_mut", "unreachable_code"];
+
 /// Counts the suppressions of guarded lints; `warn` lowers a denied lint too. A crate root may allow
 /// `unsafe_code` on a module file it declares at its top level; nothing else may allow it. A build script
 /// writes what it generates, so there `clippy::disallowed_methods` alone does not count. When `only_unsafe`
 /// is set (for integration tests under `crates/*/tests`), only `unsafe_code` suppressions count.
-fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script: bool, only_unsafe: bool) -> usize {
-    let (mut total, mut i, mut depth, n) = (0, 0, 0usize, toks.len());
+///
+/// The second number counts the marks of any lint that do not say why: those without a `reason`, and those
+/// that keep unused code quiet with a level the compiler never checks again (`allow`, `warn`) instead of `expect`.
+fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script: bool, only_unsafe: bool) -> (usize, usize) {
+    let (mut total, mut bad_marks, mut i, mut depth, n) = (0, 0, 0, 0usize, toks.len());
     while i + 1 < n {
         match toks[i].kind {
             b'#' => {}
@@ -353,13 +369,18 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script:
         while k + 1 < br_end {
             fn strip_r(s: &str) -> &str { s.strip_prefix("r#").unwrap_or(s) }
             if toks[k].kind == K_IDENT && toks[k + 1].kind == b'(' && matches!(strip_r(toks[k].slice(src)), "allow" | "expect" | "warn") {
-                let warns = strip_r(toks[k].slice(src)) == "warn";
+                let level = strip_r(toks[k].slice(src));
+                let warns = level == "warn";
                 let p_end = match_delim(toks, k + 1, b'(', b')').min(br_end);
-                let mut m = k + 2;
+                let (mut m, mut has_reason, mut hides_unused) = (k + 2, false, false);
                 while m < p_end {
                     if toks[m].kind == K_IDENT {
                         let id = strip_r(toks[m].slice(src));
                         let prev_colons = m >= 2 && adj2(toks, m - 2, b':', b':');
+                        // `unused` is the group that holds those lints.
+                        hides_unused |= !prev_colons && level != "expect" && (id == "unused" || UNUSED_CODE_LINTS.contains(&id));
+                        has_reason |= id == "reason" && toks.get(m + 1).is_some_and(|t| t.kind == b'=')
+                            && toks.get(m + 2).and_then(|t| t.str_val(src)).is_some_and(|s| !s.trim().is_empty());
                         if !prev_colons && id == "unsafe_code" && unsafe_ok && !warns {
                         } else if !prev_colons && (id == "unsafe_code" || (!only_unsafe && matches!(id, "deprecated" | "warnings"))) {
                             total += 1;
@@ -372,6 +393,7 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script:
                     }
                     m += 1;
                 }
+                if hides_unused || !has_reason { bad_marks += 1; }
                 k = p_end + 1;
             } else {
                 k += 1;
@@ -379,7 +401,7 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script:
         }
         i = br_end + 1;
     }
-    total
+    (total, bad_marks)
 }
 
 fn is_comparison_or_match_span(src: &str, toks: &[Tok], mut s: usize, mut e: usize) -> bool {
@@ -760,11 +782,13 @@ fn scan_file(
     let mut sc = FileScan::default();
     lex(src, raw_buf);
     check_balanced_delims(rel, src, raw_buf)?;
+    // Test code says why too, so this reads the file before the test modules are taken out.
+    sc.bad_marks = count_guarded_allows(src, raw_buf, false, false, false).1;
     strip_cfg_test_mods(rel, src, raw_buf, stripped_buf, all_files, cargo_roots, &mut sc);
     if sc.file_cfg_test { return Ok(sc); }
     let toks = &stripped_buf[..];
     let build_script = cargo_roots.contains(rel) && rel.split('/').count() == 3 && rel.ends_with("/build.rs");
-    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel), build_script, false);
+    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel), build_script, false).0;
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
@@ -1399,6 +1423,9 @@ fn collect_cargo_roots(
     }
 }
 
+/// The key of the marks that do not say why. It takes no baseline: a baseline line with it is refused.
+const MARK_KEY: &str = "mark:";
+
 fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> {
     let owners = parse_owners(root)?;
     let entries = fs::read_dir(root.join("crates")).map_err(|e| vec![format!("crates/: {e}")])?;
@@ -1483,6 +1510,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
 
     let mut m = BTreeMap::new();
     for (rel, sc) in &scans {
+        if sc.bad_marks > 0 { m.insert(format!("{MARK_KEY}{rel}"), sc.bad_marks); }
         if !prod.contains(rel) { continue; }
         if sc.allow > 0 { m.insert(format!("allow:{rel}"), sc.allow); }
         if sc.win_prefix > 0 && !owners["win-prefix"].contains(rel) { m.insert(format!("pat:win-prefix:{rel}"), sc.win_prefix); }
@@ -1500,8 +1528,9 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         let src = fs::read_to_string(root.join(rel)).map_err(|e| vec![format!("read {rel}: {e}")])?;
         lex(&src, &mut test_toks);
         check_balanced_delims(rel, &src, &test_toks).map_err(|e| vec![e])?;
-        let allow = count_guarded_allows(&src, &test_toks, false, false, true);
+        let (allow, bad_marks) = count_guarded_allows(&src, &test_toks, false, false, true);
         if allow > 0 { m.insert(format!("allow:{rel}"), allow); }
+        if bad_marks > 0 { m.insert(format!("{MARK_KEY}{rel}"), bad_marks); }
     }
     Ok(m)
 }
@@ -1523,7 +1552,7 @@ fn parse_baseline(path: &Path, text: &str) -> Result<BTreeMap<String, usize>, St
 }
 
 fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
-    let current = collect_metrics(root)?;
+    let (marks, current): (BTreeMap<_, _>, BTreeMap<_, _>) = collect_metrics(root)?.into_iter().partition(|(k, _)| k.starts_with(MARK_KEY));
     let base_path = root.join(BASELINE_REL);
     if update {
         let next = if base_path.is_file() {
@@ -1539,7 +1568,9 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
         return Ok(());
     }
     let base = parse_baseline(&base_path, &fs::read_to_string(&base_path).map_err(|e| vec![format!("missing baseline {}: {e}", base_path.display())])?).map_err(|e| vec![e])?;
-    let mut errs = Vec::new();
+    let mut errs: Vec<String> = marks.iter().map(|(k, v)| format!(
+        "ARCH AUDIT FAIL: {k} = {v} (no baseline). Give each #[allow]/#[expect]/#[warn] a `reason = \"...\"` that states a fact about this place; unused code goes, or takes #[expect], never #[allow] or #[warn]."
+    )).collect();
     for k in current.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
         let [cv, bv] = [&current, &base].map(|m| m.get(k).copied().unwrap_or(0));
         if cv < bv {
@@ -1578,7 +1609,11 @@ fn arch_audit_repository() {
 fn every_crate_takes_the_workspace_lints() {
     let root = workspace_root();
     let manifest = |p: PathBuf| fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).replace("\r\n", "\n");
-    assert!(manifest(root.join("Cargo.toml")).contains("[workspace.lints.rust]\nunsafe_code = \"deny\"\n"));
+    let workspace = manifest(root.join("Cargo.toml"));
+    assert!(workspace.contains("[workspace.lints.rust]\nunsafe_code = \"deny\"\n"));
+    for lint in UNUSED_CODE_LINTS.iter().chain(&["unfulfilled_lint_expectations"]) {
+        assert!(workspace.contains(&format!("\n{lint} = \"deny\"\n")), "Cargo.toml does not deny {lint}");
+    }
     for krate in fs::read_dir(root.join("crates")).unwrap().flatten().filter(|e| e.path().is_dir()) {
         let path = krate.path().join("Cargo.toml");
         assert!(manifest(path.clone()).contains("\n[lints]\nworkspace = true\n"), "{} does not take the workspace lints", path.display());
@@ -1653,8 +1688,8 @@ mod fixture_tests {
             ("AGENTS.md", VALID_AGENTS),
             (BASELINE_REL, "allow:crates/demo/src/main.rs 1\n"),
             ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
-            ("crates/demo/src/main.rs", "#[allow(clippy::disallowed_methods)]\nfn main() {}\n"),
-            ("crates/demo/src/leaf.rs", "#[allow(dead_code)]\npub fn helper() {}\n"),
+            ("crates/demo/src/main.rs", "#[allow(clippy::disallowed_methods, reason = \"why\")]\nfn main() {}\n"),
+            ("crates/demo/src/leaf.rs", "#[expect(dead_code, reason = \"why\")]\npub fn helper() {}\n"),
         ]);
         assert!(run_arch_audit(&clean.0, false).is_ok());
 
@@ -1670,8 +1705,70 @@ mod fixture_tests {
     }
 
     #[test]
+    fn fixture_marks_say_why_and_unused_code_is_never_allowed() {
+        let audit = |rel: &str, body: &str, base: &str| {
+            let repo = ScratchRepo::new("marks", &[
+                ("AGENTS.md", VALID_AGENTS),
+                (BASELINE_REL, base),
+                ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+                (rel, body),
+            ]);
+            let res = run_arch_audit(&repo.0, false);
+            (res.map_err(|errs| errs.join("\n")), repo)
+        };
+        const LEAF: &str = "crates/demo/src/leaf.rs";
+        for good in [
+            "#[expect(dead_code, reason = \"why\")]\nfn f() {}\n",
+            "#[expect(dead_code, unused_mut, reason = \"why\",)]\nfn f() {}\n",
+            "#![allow(clippy::too_many_arguments, reason = \"why\")]\n",
+            "#[allow(non_snake_case, reason = r\"why\")]\nfn F() {}\n",
+            "#[cfg_attr(not(windows), expect(dead_code, reason = \"why\"), allow(clippy::unused, reason = \"why\"))]\nfn f() {}\n",
+            "#[deny(dead_code)]\n#[forbid(unused_mut)]\nfn f() {}\n",
+            "const S: &str = \"#[allow(dead_code)]\";\nconst R: &str = r\"#![allow(unused)]\";\n// #[allow(dead_code)]\n",
+            "fn f() { allow(dead_code); g[expect(1)]; }\n",
+        ] {
+            assert_eq!(audit(LEAF, good, "# e\n").0, Ok(()), "{good}");
+        }
+        for (bad, n) in [
+            ("#[allow(non_snake_case)]\nfn F() {}\n", 1),
+            ("#[expect(dead_code)]\nfn f() {}\n", 1),
+            ("#[expect(dead_code, reason = \"\")]\nfn f() {}\n", 1),
+            ("#[expect(dead_code, reason = \" \\t\")]\nfn f() {}\n", 1),
+            ("#[allow(non_snake_case, non_camel_case_types)]\nfn F() {}\n", 1),
+            ("#[allow(non_snake_case, unused_mut, reason = \"why\")]\nfn F() {}\n", 1),
+            ("#[allow(dead_code, reason = \"why\")]\n#[warn(unused_imports, reason = \"why\")]\nfn f() {}\n", 2),
+            ("#[allow(unused_variables, reason = \"why\")]\nfn f(x: u8) {}\n#[allow(unreachable_code, reason = \"why\")]\nfn g() {}\n", 2),
+            ("#[cfg_attr(not(windows), allow(dead_code, reason = \"why\"), expect(unused_mut, reason = \"why\"), warn(non_snake_case))]\nfn f() {}\n", 2),
+            ("#![allow(unused, reason = \"why\")]\n", 1),
+            ("#![cfg_attr(windows, allow(non_snake_case))]\n", 1),
+            ("#[r#allow(dead_code, reason = \"why\")]\nfn f() {}\n#[allow(r#unused_mut, reason = \"why\")]\nfn g() {}\n", 2),
+            ("fn f() {\n    #[allow(non_snake_case)]\n    let X = 1;\n}\n", 1),
+            ("#[cfg(test)]\nmod tests {\n    #[allow(non_snake_case)]\n    fn F() {}\n}\n", 1),
+            ("#![cfg(test)]\n#[allow(non_snake_case)]\nfn F() {}\n", 1),
+        ] {
+            let errs = audit(LEAF, bad, "# e\n").0.expect_err(bad);
+            assert!(errs.contains(&format!("mark:{LEAF} = {n} (no baseline)")), "{bad}\n{errs}");
+        }
+        for rel in ["crates/demo/build.rs", "crates/demo/tests/it.rs", "crates/demo/tests/common/mod.rs"] {
+            let errs = audit(rel, "#[allow(non_snake_case)]\nfn F() {}\n", "# e\n").0.expect_err(rel);
+            assert!(errs.contains(&format!("mark:{rel} = 1 (no baseline)")), "{errs}");
+        }
+
+        // A baseline does not excuse a mark, and the update never writes one.
+        let bare = "#[expect(dead_code)]\nfn f() {}\n";
+        let (res, repo) = audit(LEAF, bare, &format!("mark:{LEAF} 1\n"));
+        let errs = res.expect_err("a baseline line for a mark");
+        assert!(errs.contains(&format!("mark:{LEAF} = 1 (no baseline)")) && errs.contains("delete that line"), "{errs}");
+        assert_eq!(run_arch_audit(&repo.0, true), Ok(()));
+        assert!(!fs::read_to_string(repo.0.join(BASELINE_REL)).unwrap().contains(MARK_KEY));
+        fs::remove_file(repo.0.join(BASELINE_REL)).unwrap();
+        assert_eq!(run_arch_audit(&repo.0, true), Ok(()));
+        assert!(!fs::read_to_string(repo.0.join(BASELINE_REL)).unwrap().contains(MARK_KEY));
+    }
+
+    #[test]
     fn fixture_unsafe_is_allowed_only_on_modules_a_crate_root_declares() {
-        let root = "#[cfg(windows)]\n#[allow(unsafe_code)]\npub mod owners;\n#[allow(unsafe_code)]\n#[cfg_attr(windows, allow(dead_code))]\npub(crate) mod leaf;\n";
+        let root = "#[cfg(windows)]\n#[allow(unsafe_code, reason = \"why\")]\npub mod owners;\n#[expect(unsafe_code, reason = \"why\")]\n#[cfg_attr(windows, expect(dead_code, reason = \"why\"))]\npub(crate) mod leaf;\n";
         let files = |lib: &str, leaf: &str| ScratchRepo::new("unsafe", &[
             ("AGENTS.md", VALID_AGENTS),
             (BASELINE_REL, "# e\n"),
@@ -1728,14 +1825,14 @@ mod fixture_tests {
 
     #[test]
     fn fixture_cfg_test_mod_exclusion_without_filename_skip_or_field_swallow() {
-        let lib_ok = "pub mod owners;\n#[cfg(test)]\nmod tests;\n#[cfg(all(test, not(windows)))]\n#[path = \"extra_tests.rs\"]\nmod extra;\n#[cfg(test)]\nmod inline_tests { #[allow(unsafe_code)] fn t() { let _ = r\"\\\\?\\C:\\x\"; } }\n";
+        let lib_ok = "pub mod owners;\n#[cfg(test)]\nmod tests;\n#[cfg(all(test, not(windows)))]\n#[path = \"extra_tests.rs\"]\nmod extra;\n#[cfg(test)]\nmod inline_tests { #[allow(unsafe_code, reason = \"why\")] fn t() { let _ = r\"\\\\?\\C:\\x\"; } }\n";
         let ok = ScratchRepo::new("cfg-ok", &[
             ("AGENTS.md", VALID_AGENTS),
             (BASELINE_REL, "# e\n"),
             ("crates/demo/src/lib.rs", lib_ok),
             ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
-            ("crates/demo/src/tests.rs", "#[allow(unsafe_code)]\npub fn t() {}\n"),
-            ("crates/demo/src/extra_tests.rs", "#[allow(deprecated)]\npub fn t2() {}\n"),
+            ("crates/demo/src/tests.rs", "#[allow(unsafe_code, reason = \"why\")]\npub fn t() {}\n"),
+            ("crates/demo/src/extra_tests.rs", "#[allow(deprecated, reason = \"why\")]\npub fn t2() {}\n"),
         ]);
         assert!(run_arch_audit(&ok.0, false).is_ok());
 
@@ -2149,7 +2246,7 @@ path = \"tools/extra_bin.rs\"
             ("crates/demo/Cargo.toml", manifest),
             ("crates/demo/src/lib.rs", lib_src),
             ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
-            ("crates/demo/src/tests/helper.rs", "#[allow(unsafe_code)]\npub fn h() {}\n"),
+            ("crates/demo/src/tests/helper.rs", "#[allow(unsafe_code, reason = \"why\")]\npub fn h() {}\n"),
             ("crates/demo/src/bin/tool.rs", "#[allow(deprecated)]\nfn main() {}\n"),
             ("crates/demo/tools/extra_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
             ("crates/demo/build.rs", "#[allow(clippy::disallowed_methods)]\nfn write() {}\n#[allow(unsafe_code)]\nfn main() {}\n"),
@@ -2328,7 +2425,7 @@ tools/ml_bin.rs'''
     fn fixture_macro_rules_bodies_are_scanned_for_allows_and_patterns() {
         let ok_owners = r#"macro_rules! ok_body {
     () => {
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "why")]
         {
             let _ = "---";
         }
@@ -2386,9 +2483,9 @@ pub fn sneaky() {}
 
     #[test]
     fn fixture_integration_tests_forbid_unsafe_code_allows() {
-        let ok_it = r#"#[allow(dead_code)]
-#[allow(deprecated)]
-#[allow(clippy::disallowed_methods)]
+        let ok_it = r#"#[expect(dead_code, reason = "why")]
+#[allow(deprecated, reason = "why")]
+#[allow(clippy::disallowed_methods, reason = "why")]
 #[test]
 fn ok_case() {
     let _ = r"\\?\C:\x";

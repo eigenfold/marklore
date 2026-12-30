@@ -118,7 +118,7 @@ pub struct Place {
     pub indent: f32,
     pub space_above: f32,
     /// A title (the note's single leading `#`), not a section heading.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub title: bool,
     /// Only link targets (`<a id=…></a>`): no height, a small `#` hanging
     /// left of the next block (Electron's `p.anchor-only`).
@@ -518,6 +518,7 @@ fn place_at(i: usize, shapes: &[BlockShape], e: &Entry, margins: &[(f32, f32)], 
     Place {
         indent: 18.0 * e.depth as f32,
         space_above,
+        #[cfg(test)]
         title: matches!(shape, BlockShape::Heading(_)) && e.mt_kind == MtKind::None,
         anchor: e.sig == Sig::Anchor,
         wrap_align: marklore_core::rawview::WrapAlign::default(),

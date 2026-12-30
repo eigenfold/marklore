@@ -82,7 +82,7 @@ pub fn split_from_pointer_f32(x: f32, panes_left: f32, panes_width: f32) -> f32 
 
 /// Pointer X inside `#panes` -> split percentage clamped to 25..=75, matching
 /// Electron `src/split-pane.js` (`Math.round(((e.clientX - r.left) / r.width) * 100)`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn split_from_pointer(x: f32, panes_left: f32, panes_width: f32) -> u16 {
     let pct = split_from_pointer_f32(x, panes_left, panes_width).round() as i32;
     clamp_split(pct)
@@ -929,7 +929,7 @@ impl Editor {
     }
 }
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn locate_state_summary(ed: &Editor, cx: &App) -> String {
     let Some(locate) = ed.locate.as_ref() else {
         return "active=false".to_string();

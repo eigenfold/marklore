@@ -221,7 +221,7 @@ impl Scrollbar {
     }
 
     /// Last computed thumb `(top, height, fraction)` and track center `x`, if overflowing.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn snapshot(&self) -> Option<(Pixels, Pixels, f32, Pixels)> {
         let (top, h, f) = self.last_thumb.get()?;
         Some((top, h, f, self.last_center_x.get()))

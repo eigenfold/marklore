@@ -1839,7 +1839,7 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
     const FOF_NOERRORUI: u16 = 0x0400;
 
     #[repr(C)]
-    #[allow(non_snake_case)]
+    #[expect(non_snake_case, reason = "the field names of `SHFILEOPSTRUCTW` in the Windows headers")]
     struct SHFILEOPSTRUCTW {
         hwnd: *mut c_void,
         wFunc: u32,

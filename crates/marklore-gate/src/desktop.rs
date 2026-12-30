@@ -32,7 +32,7 @@ mod portable;
 pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, resolve_mcp_env_dir};
 pub(crate) use portable::{
     DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, RetryChoice,
-    StartupBlock, documents_dir, exe_dir, info as data_dir_info, init as init_data,
+    documents_dir, exe_dir, info as data_dir_info, init as init_data,
     path as data_path,
 };
 
@@ -992,6 +992,7 @@ pub fn legacy_unregister_ops() -> Vec<RegOp> {
     ops
 }
 
+#[cfg(any(feature = "shot", test))]
 pub fn unregister_ops() -> Vec<RegOp> {
     let mut ops = vec![
         RegOp::DeleteTree {
@@ -1231,9 +1232,10 @@ impl DesktopOs for RecordingOs {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 struct UnsupportedOs;
 
+#[cfg(not(windows))]
 impl DesktopOs for UnsupportedOs {
     fn is_supported(&self) -> bool {
         false
@@ -2506,7 +2508,6 @@ pub struct DesktopState {
     pub status: AssociationStatus,
     last_jump_list: Option<Vec<JumpListItem>>,
     last_jump_list_lang: Option<marklore_core::i18n::Lang>,
-    #[allow(dead_code)]
     pub dry_run: bool,
     #[cfg(windows)]
     native_tray: Option<tray::Tray>,
@@ -2768,6 +2769,7 @@ impl DesktopState {
         Ok(())
     }
 
+    #[cfg(any(feature = "shot", test))]
     pub fn unregister(&mut self) -> Result<(), String> {
         if !self.os.is_supported() {
             return Err(t("仅 Windows 支持文件关联").to_string());
@@ -2846,17 +2848,18 @@ impl DesktopState {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn last_jump_list(&self) -> &[JumpListItem] {
         self.last_jump_list.as_deref().unwrap_or(&[])
     }
 
+    #[cfg(any(feature = "shot", test))]
     pub fn dry_run_log(&self) -> Vec<String> {
         self.os.format_log()
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const TRAY_SETTINGS_LABEL: &str = "系统与更新设置…"; // i18n-key
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -102,6 +102,7 @@ mod film;
 mod findsource;
 mod fonts;
 mod indexview;
+#[cfg(windows)]
 pub(crate) mod latency;
 mod media;
 mod mem;
@@ -583,9 +584,12 @@ pub fn run(root: WindowHandle<Shell>, steps: Vec<String>, cx: &mut App) {
                             }
                             Err(_) => Err(format!("bad sleep duration {arg:?}")),
                         },
+                        #[cfg(windows)]
                         None if cmd == "latency-measure" => {
                             latency::measure(root, handle, any, arg, cx).await
                         }
+                        #[cfg(not(windows))]
+                        None if cmd == "latency-measure" => Err("latency-measure requires windows".into()),
                         None if cmd == "preview-trigger-trace" => {
                             overlays::preview_trigger_trace(&handle, any, arg, cx).await;
                             Ok("ok".to_string())

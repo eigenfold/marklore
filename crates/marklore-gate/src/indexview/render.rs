@@ -134,8 +134,7 @@ fn render_slot_inner(
         IndexSlot::Loading => {
             let p = theme::palette();
             let sm = ui.sm;
-            #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-            let mut el = div()
+            let el = div()
                 .w_full()
                 .max_w(col_w)
                 .py(px(space::S5))
@@ -145,14 +144,14 @@ fn render_slot_inner(
                 .text_color(p.muted)
                 .child(marklore_core::i18n::t("正在加载目录…"));
             #[cfg(feature = "shot")]
-            {
+            let el = {
                 let map = ix.shot_bounds.clone();
-                el = el.relative().child(
+                el.relative().child(
                     canvas(|_, _, _| (), move |b, _, _, _| map.borrow_mut().loading.push(b))
                         .absolute()
                         .inset_0(),
-                );
-            }
+                )
+            };
             el.into_any_element()
         }
         IndexSlot::Empty(msg) => {
@@ -252,7 +251,13 @@ fn render_slot_inner(
             ui,
             in_fold_clip,
         ),
-        IndexSlot::RunFooter { run_idx, .. } => render::render_run_footer(ix, *run_idx, col_w),
+        IndexSlot::RunFooter { #[cfg(feature = "shot")] run_idx, .. } => render::render_run_footer(
+            #[cfg(feature = "shot")]
+            ix,
+            #[cfg(feature = "shot")]
+            *run_idx,
+            col_w,
+        ),
         IndexSlot::UnlistedHeader { count, open } => {
             render::render_unlisted_header(this_ed, this, ix, own_slot, *count, *open, col_w, ui, cx)
         }
@@ -260,7 +265,7 @@ fn render_slot_inner(
             child,
             display,
             can_unify,
-        } => render::render_unlisted_item(this_ed, this, ix, own_slot, child, display, *can_unify, col_w, ui, in_fold_clip, cx),
+        } => render::render_unlisted_item(this_ed, this, ix, own_slot, child, display, *can_unify, col_w, ui, cx),
     }
 }
 
@@ -308,8 +313,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         let p = theme::palette();
         let sm = ui.sm;
         let ed_cta = this.clone();
-        #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-        let mut btn = div()
+        let btn = div()
             .id("ix-create-index")
             .relative()
             .flex_none()
@@ -332,9 +336,9 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             })
             .child(marklore_core::i18n::t("建立 _目录.md"));
         #[cfg(feature = "shot")]
-        {
+        let btn = {
             let map = ix.shot_bounds.clone();
-            btn = btn.child(
+            btn.child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, _, _| {
@@ -343,8 +347,8 @@ pub(super) fn render_index_slot(this_ed: &Editor,
                 )
                 .absolute()
                 .inset_0(),
-            );
-        }
+            )
+        };
         div()
             .w_full()
             .max_w(col_w)
@@ -601,8 +605,7 @@ pub(super) fn render_run_header(
             Some((ix.shot_bounds.clone(), format!("run-fold:{run_idx}"))),
         ));
     }
-    #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-    let mut bar = div()
+    let bar = div()
         .relative()
         .w_full()
         .max_w(col_w)
@@ -628,9 +631,9 @@ pub(super) fn render_run_header(
         )
         .child(tools.h(px(line_h)));
     #[cfg(feature = "shot")]
-    {
+    let bar = {
         let bounds_map = ix.shot_bounds.clone();
-        bar = bar.child(
+        bar.child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, _, _| {
@@ -639,8 +642,8 @@ pub(super) fn render_run_header(
             )
             .absolute()
             .inset_0(),
-        );
-    }
+        )
+    };
     div()
         .w_full()
         .flex()
@@ -652,13 +655,12 @@ pub(super) fn render_run_header(
 /// Closing hairline of a list band; the same in Read and Edit (the new page / new
 /// folder actions live in the run header).
 pub(super) fn render_run_footer(
-    #[cfg_attr(not(feature = "shot"), allow(unused_variables))] ix: &IndexViewState,
-    #[cfg_attr(not(feature = "shot"), allow(unused_variables))] run_idx: usize,
+    #[cfg(feature = "shot")] ix: &IndexViewState,
+    #[cfg(feature = "shot")] run_idx: usize,
     col_w: Pixels,
 ) -> AnyElement {
     let p = theme::palette();
-    #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-    let mut bar = div()
+    let bar = div()
         .relative()
         .w_full()
         .max_w(col_w)
@@ -667,9 +669,9 @@ pub(super) fn render_run_footer(
         .border_color(p.line)
         .mb(px(space::S3));
     #[cfg(feature = "shot")]
-    {
+    let bar = {
         let bounds_map = ix.shot_bounds.clone();
-        bar = bar.child(
+        bar.child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, _, _| {
@@ -678,8 +680,8 @@ pub(super) fn render_run_footer(
             )
             .absolute()
             .inset_0(),
-        );
-    }
+        )
+    };
     div()
         .w_full()
         .flex()
@@ -1524,8 +1526,7 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
     let btn_grp = SharedString::from(format!("{id}-grp"));
-    #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-    let mut el = div()
+    let el = div()
         .id(SharedString::from(id))
         .group(btn_grp.clone())
         .relative()
@@ -1550,18 +1551,21 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
                 .group_hover(btn_grp, move |s| s.text_color(hover_fg)),
         );
     #[cfg(feature = "shot")]
-    if let Some((map, key)) = shot_target {
-        el = el.child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    map.borrow_mut().actions.insert(key.clone(), bounds);
-                },
+    let el = match shot_target {
+        Some((map, key)) => {
+            el.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        map.borrow_mut().actions.insert(key.clone(), bounds);
+                    },
+                )
+                .absolute()
+                .inset_0(),
             )
-            .absolute()
-            .inset_0(),
-        );
-    }
+        }
+        None => el,
+    };
     el.into_any_element()
 }
 
@@ -1730,7 +1734,6 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     can_unify: bool,
     col_w: Pixels,
     ui: crate::shell_style::UiScale,
-    in_fold_clip: bool,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();

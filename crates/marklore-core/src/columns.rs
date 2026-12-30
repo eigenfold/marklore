@@ -344,20 +344,8 @@ impl<'a> Containers<'a> {
 
     /// `parse(&body_src[from..from + len])` locating the container on this
     /// scan's text and slicing each column body from `body_src` (which must
-    /// share byte offsets with the scanned text).
-    pub(crate) fn parse_at(&self, from: usize, body_src: &str) -> Option<Vec<Column>> {
-        let mut scan = self.0.borrow_mut();
-        let (columns, _, _) = scan.container(from)?;
-        columns
-            .into_iter()
-            .map(|(open, close, width)| {
-                let body = body_src.get(scan.body(open, close))?.to_owned();
-                Some(Column { width, body })
-            })
-            .collect()
-    }
-
-    /// `parse_at`, also returning each column body's start byte offset in the scanned text.
+    /// share byte offsets with the scanned text), with each body's start byte
+    /// offset in the scanned text.
     pub(crate) fn parse_at_with_offsets(&self, from: usize, body_src: &str) -> Option<Vec<(Column, usize)>> {
         let mut scan = self.0.borrow_mut();
         let (columns, _, _) = scan.container(from)?;

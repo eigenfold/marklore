@@ -54,7 +54,7 @@ thread_local! {
     static SOURCE_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn source_render_count() -> u64 {
     SOURCE_RENDER_COUNT.get()
 }
@@ -1526,12 +1526,12 @@ impl SourceView {
         was
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_dragging(&self) -> bool {
         self.dragging
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn has_edge_drag(&self) -> bool {
         self.edge_drag.is_some()
     }
@@ -2693,7 +2693,7 @@ impl Editor {
 }
 
 /// 1-based `(line, col)` of the caret in `buf` (character count on the line).
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub fn caret_line_col(buf: &Buffer) -> (usize, usize) {
     let head = buf.text.floor_char_boundary(buf.head);
     let line = buf.line_of(head);
@@ -2704,14 +2704,14 @@ pub fn caret_line_col(buf: &Buffer) -> (usize, usize) {
 
 /// The caret position as Electron keeps it for screen readers (`#editor-position`,
 /// not shown: Electron removes the visible pane caption, `src/editing.js`).
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub fn caption_text(buf: &Buffer) -> String {
     let (line, col) = caret_line_col(buf);
     marklore_core::i18n::tf!("MARKDOWN · 行 {line}, 列 {col}", line => line, col => col)
 }
 
 /// `source-state` in scripts.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn state(v: &SourceView) -> String {
     let sel = v.buf.sel();
     format!(

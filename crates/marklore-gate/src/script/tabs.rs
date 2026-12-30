@@ -349,7 +349,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
         "breadcrumb-click" => {
             let trimmed = arg.trim();
             handle
-                .update(cx, |ed, w, cx| {
+                .update(cx, |ed, _, cx| {
                     let ix = ed
                         .breadcrumb
                         .data

@@ -162,16 +162,6 @@ pub(crate) fn active_footnotes_pair() -> Option<(Arc<FootnoteIndex>, bool)> {
     })
 }
 
-pub(crate) fn active_footnotes_hash() -> u64 {
-    RAW_DOC_CTX.with(|c| {
-        let ctx = c.borrow();
-        match ctx.footnotes.as_ref().filter(|f| !f.is_empty()) {
-            Some(f) => (f.index_hash() << 1) | u64::from(ctx.is_read),
-            None => 0,
-        }
-    })
-}
-
 pub(crate) fn with_active_footnotes<R>(
     f: impl FnOnce(Option<(&FootnoteIndex, bool)>) -> R,
 ) -> R {

@@ -62,6 +62,7 @@ impl AnimBudget {
         self.inner.lock().unwrap().kept_bytes
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn working_bytes(&self) -> usize {
         self.inner.lock().unwrap().working_bytes
     }
@@ -388,7 +389,7 @@ impl DecoderPool {
         Some(Self(queue))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn isolated() -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -1550,7 +1551,7 @@ impl AnimatedImageSource for GifAnimStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 impl GifAnimStream {
     pub(crate) fn on_decode(&self, hook: impl FnMut() + Send + 'static) {
         self.state.lock().unwrap().hook = Some(Box::new(hook));
@@ -1592,11 +1593,17 @@ impl GifAnimStream {
     pub(crate) fn kept_frame_count(&self) -> usize {
         self.state.lock().unwrap().kept.iter().filter(|&&k| k).count()
     }
+}
 
+#[cfg(test)]
+impl GifAnimStream {
     pub(crate) fn repeat(&self) -> ImageRepeat {
         self.state.lock().unwrap().repeat
     }
+}
 
+#[cfg(all(test, feature = "shot"))]
+impl GifAnimStream {
     pub(crate) fn has_cpu_pixels(&self) -> bool {
         self.state.lock().unwrap().current.pixels.is_some()
     }
@@ -1630,7 +1637,10 @@ impl GifAnimStream {
             && p.next.is_none()
             && !p.kept.iter().any(|&k| k)
     }
+}
 
+#[cfg(test)]
+impl GifAnimStream {
     /// Headless helper for verifying a later frame in non-`shot` unit tests.
     pub(crate) fn decode_frame_for_test(&self, index: usize, out_w: u32, out_h: u32) -> Arc<RenderImage> {
         let mut frames = open_gif_frames(self.raw.clone(), self.max_alloc).expect("open gif");

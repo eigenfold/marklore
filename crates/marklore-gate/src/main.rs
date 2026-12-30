@@ -8,7 +8,7 @@ extern crate gpui_fast as gpui;
 extern crate gpui_fast_platform as gpui_platform;
 
 mod ai_runs;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "asks the system whether the process of an AI session still runs")]
 mod ai_settings;
 mod aimarks;
 #[cfg(test)]
@@ -23,9 +23,8 @@ mod codeedit;
 mod colorpicker;
 mod ctxmenu;
 mod ctxprops;
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
-#[cfg_attr(windows, allow(unsafe_code))]
+#[allow(clippy::disallowed_methods, reason = "writes the handoff, association and portable files: a disk-write channel of ARCHITECTURE.md")]
+#[cfg_attr(windows, expect(unsafe_code, reason = "pipes, file associations and the tray are Win32 calls"))]
 mod desktop;
 mod diagram;
 mod diagram_view;
@@ -45,7 +44,7 @@ mod fonts;
 mod formula;
 mod highlight;
 mod history;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "the clipboard is reached through Win32 calls"))]
 mod htmlclip;
 mod htmlstyle;
 mod icons;
@@ -62,25 +61,26 @@ mod linkbox;
 mod linkpicker;
 mod linkpreview;
 mod libsearch;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "`ShellExecuteW` opens a file in its program"))]
 mod links;
 mod mathedit;
 mod mathpop;
-#[cfg_attr(feature = "shot", allow(unsafe_code))]
+#[cfg_attr(feature = "shot", expect(unsafe_code, reason = "the counting allocator writes its header before each block"))]
 mod memprof;
 mod menu_bar;
 mod modes;
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the file dialog is a COM object")]
 mod open_dialog;
 mod outline;
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "`kill` ends the process group of the print browser")]
 mod pdf_print_unix;
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the print browser runs in a Win32 job object")]
 mod pdf_print_windows;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg(any(windows, test))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "the save dialog is a Win32 call"))]
 mod pdf_save_dialog;
 mod pickers;
 mod propcard;
@@ -91,11 +91,9 @@ mod scroll_trace;
 mod scrollbar;
 mod sectionfold;
 mod sections;
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the session of the window: a disk-write channel of ARCHITECTURE.md")]
 mod session;
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the settings file: a disk-write channel of ARCHITECTURE.md")]
 mod settings;
 mod settings_ui;
 mod shell;
@@ -114,10 +112,9 @@ mod tooltip;
 mod tree;
 mod undo;
 mod treedialogs;
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "the test program writes its own files: a disk-write channel of ARCHITECTURE.md")]
 #[cfg(feature = "shot")]
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "the test program reads its own window through Win32 calls"))]
 mod script;
 mod smooth_scroll;
 mod startup_tabs;
@@ -129,11 +126,11 @@ mod sourceedit;
 mod splice_layer_tests;
 mod startcontents;
 mod textblock;
-#[cfg_attr(windows, allow(unsafe_code))]
+#[cfg_attr(windows, expect(unsafe_code, reason = "folder changes are read through Win32 calls"))]
 mod watch;
 mod winchrome;
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the input method is reached through `imm32` calls")]
 mod win_ime;
 mod winresize;
 mod words;
@@ -155,8 +152,7 @@ fn prev_log_path() -> PathBuf {
     desktop::data_path("marklore-gate.prev.log")
 }
 
-// Disk-write channel named in ARCHITECTURE.md ("Side effects": log writer).
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the log: a disk-write channel of ARCHITECTURE.md")]
 fn open_log_file(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true);
@@ -189,8 +185,7 @@ fn log_panic(line: &str) {
     write_log_to(&log_path(), line, true);
 }
 
-// Disk-write channel named in ARCHITECTURE.md ("Side effects": log writer).
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the log: a disk-write channel of ARCHITECTURE.md")]
 fn rotate_log(current: &Path, previous: &Path) {
     if std::fs::symlink_metadata(current).is_ok() && std::fs::rename(current, previous).is_err() {
         let _ = open_log_file(current, true);
@@ -232,7 +227,7 @@ pub(crate) mod trace {
             }
         }
 
-        #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+        #[cfg(feature = "shot")]
         fn summary(&mut self, name: &str) -> String {
             if self.count == 0 {
                 return format!("{name}: n=0");
@@ -309,12 +304,12 @@ pub(crate) mod trace {
         });
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn reset() {
         TRACE.with(|c| *c.borrow_mut() = TraceState::default());
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn counts() -> [u64; 5] {
         TRACE.with(|c| {
             let s = c.borrow();
@@ -339,7 +334,7 @@ pub(crate) mod trace {
         });
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn span_totals_us() -> [u64; 7] {
         TRACE.with(|c| {
             let s = c.borrow();
@@ -355,7 +350,7 @@ pub(crate) mod trace {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn miss_counts() -> [u64; 5] {
         TRACE.with(|c| {
             let s = c.borrow();
@@ -363,7 +358,6 @@ pub(crate) mod trace {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn log_line(line: String) {
         if !enabled() {
             return;
@@ -390,7 +384,7 @@ pub(crate) mod trace {
         TRACE.with(|c| c.borrow_mut().scroll_adjust += 1);
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn flush() {
         if !enabled() {
             return;
@@ -449,7 +443,7 @@ pub(crate) mod startup {
         }
     }
 
-    #[cfg(feature = "shot")]
+    #[cfg(all(feature = "shot", windows))]
     pub fn elapsed_ms() -> f64 {
         START.get().map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0)
     }
@@ -487,6 +481,7 @@ pub(crate) fn last_move_path() -> PathBuf {
 #[cfg(test)]
 pub(crate) use tests::last_move_path;
 
+#[cfg(test)]
 pub(crate) fn load_settings(path: &Path) -> (u16, theme::Theme) {
     let s = settings::Settings::load(path);
     (s.body_size, s.theme)
@@ -498,11 +493,6 @@ pub(crate) fn save_settings(path: &Path, body_size: u16, theme: theme::Theme) ->
     s.theme = theme;
     settings::set(s.clone());
     s.save(path).inspect_err(|e| log(&format!("save settings failed: {e}")))
-}
-
-#[allow(dead_code)]
-pub(crate) fn load_body_size(path: &Path) -> u16 {
-    load_settings(path).0
 }
 
 pub(crate) fn save_body_size(path: &Path, body_size: u16) -> std::io::Result<()> {
