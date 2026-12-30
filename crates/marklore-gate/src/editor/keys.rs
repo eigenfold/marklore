@@ -48,7 +48,7 @@ impl Editor {
         if let Some((ns, ne)) = marklore_core::rules::wrap_inline_math(&mut self.doc, &s, &e) {
             self.undo.isolated(snap);
             if ns.path.cell.is_some() {
-                let len = self.flat_cached(&ns.path).map_or(0, |f| f.text.len());
+                let len = self.doc.flat(&ns.path).map_or(0, |f| f.text.len());
                 self.anchor = None;
                 self.caret = Caret { path: ns.path, at: (s.at + ATOM.len_utf8()).min(len) };
             } else {
@@ -261,7 +261,7 @@ impl Editor {
                 }
                 None => {
                     let path = self.doc.text_paths().into_iter().next().unwrap_or(TextPath::top(0));
-                    if self.flat_cached(&path).is_none() {
+                    if self.doc.flat(&path).is_none() {
                         self.block_gap = Some((path.clone(), true));
                     }
                     self.caret = Caret { path, at: 0 };
