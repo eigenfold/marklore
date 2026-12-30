@@ -2000,7 +2000,8 @@ mod suite {
         drain_anim_tasks(&mut cx);
         assert_eq!(stream.decoded_frame_count(), 3);
         assert_eq!(stream.current_render_image().size(0), size(DevicePixels(400), DevicePixels(100)));
-        for (large, width) in [(false, 80), (true, 400)] {
+        // Test windows have two device pixels to a pixel.
+        for (large, width) in [(false, 160), (true, 400)] {
             let old = stream.current_render_image();
             let (started, release) = hold_decode(&stream);
             window.update(&mut cx, |view, _, cx| {
