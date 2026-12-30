@@ -1220,7 +1220,7 @@ impl Document {
         if next == *source {
             return false;
         }
-        *source = next;
+        crate::edit::replace_source(source, None, &next, None);
         true
     }
 
@@ -1240,7 +1240,7 @@ impl Document {
         if *source == next_source {
             return false;
         }
-        *source = next_source;
+        crate::edit::replace_source(source, None, &next_source, None);
         true
     }
 

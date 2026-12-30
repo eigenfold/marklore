@@ -469,12 +469,11 @@ impl Editor {
             Some(crate::sourceedit::Change { range: head..head, insert: unit.to_string(), anchor: at, head: at })
         };
         let Some(change) = change else { return };
-        let mut text = cb.text;
-        text.replace_range(change.range, &change.insert);
-        let snap = self.snapshot();
-        if !self.doc.set_code_text(&path, &text) {
+        if cb.text.get(change.range.clone()) == Some(change.insert.as_str()) {
             return;
         }
+        let snap = self.snapshot();
+        self.doc.replace_raw_range(&path, change.range.start, change.range.end, &change.insert);
         self.push_undo(snap);
         let block = path.block;
         self.anchor = self.anchor.is_some().then(|| Caret { path: path.clone(), at: change.anchor });

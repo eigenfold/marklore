@@ -388,6 +388,12 @@ impl Editor {
         self.checkpoint(Kind::Other);
         let before = self.caret.path.clone();
         let block = self.caret.path.block;
+        if let Some(r) = self.source_selection() {
+            self.anchor = None;
+            *self.sel_edge_mut() = Default::default();
+            self.caret = self.doc.enter_source(&before, r.start, r.end);
+            return self.edited(block, cx);
+        }
         let span = self.take_selection();
         self.caret = marklore_core::rules::enter_before_heading(&mut self.doc, &self.caret)
             .unwrap_or_else(|| self.doc.enter(&self.caret));
@@ -1174,7 +1180,7 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
-        if self.is_local_raw_block_cached(&path) {
+        if self.is_local_raw_block_cached(&path) || self.doc.is_code(&path) {
             let stored = self.stored_marks.take();
             self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
             self.marked = None;
@@ -1226,13 +1232,10 @@ impl Editor {
         if let Some(m) = self.marked.clone() {
             return (m, (block, block + 1));
         }
-        if let Some((s, e)) = self.sel()
-            && s.path == e.path
-            && self.is_local_raw_block_cached(&s.path)
-        {
+        if let Some(r) = self.source_selection() {
             self.anchor = None;
-            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
-            return (s.at..e.at, (block, block + 1));
+            *self.sel_edge_mut() = Default::default();
+            return (r, (block, block + 1));
         }
         let span = self.take_selection().unwrap_or((block, block + 1));
         (self.caret.at..self.caret.at, span)

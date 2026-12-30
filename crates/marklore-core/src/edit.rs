@@ -837,6 +837,41 @@ pub(crate) fn block_at_mut<'a>(block: &'a mut Block, steps: &[Step]) -> Option<&
     Some(b)
 }
 
+/// A range is input from the editor (normalise its line breaks); a complete
+/// source is already formatted, including any CRLF the writer preserved.
+/// Return the caret in the edited buffer. Match against the old source once.
+pub(crate) fn replace_source(
+    source: &mut String,
+    range: Option<std::ops::Range<usize>>,
+    replacement: &str,
+    tracked: Option<(RawKind, &mut crate::model::RawInner)>,
+) -> usize {
+    let clean;
+    let (range, text) = match range {
+        Some(r) => {
+            clean = replacement.replace("\r\n", "\n").replace('\r', "\n");
+            (crate::utf16::clamp_range(source, r), clean.as_str())
+        }
+        None => {
+            let (before, after) = crate::doc::changed_bytes(source, replacement);
+            (before, &replacement[after])
+        }
+    };
+    let at = range.start + text.len();
+    if &source[range.clone()] == text {
+        return at;
+    }
+    let prior = tracked.and_then(|(kind, inner)| {
+        let ids = inner.take()?;
+        Some((kind, inner, ids, source.clone()))
+    });
+    source.replace_range(range.clone(), text);
+    if let Some((kind, inner, ids, old)) = prior {
+        *inner = crate::doc::remap_single_raw_inner(kind, &old, &ids, source, &ids.ref_defs, Some(range));
+    }
+    at
+}
+
 impl Document {
     /// Every text block, in reading order.
     pub fn text_paths(&self) -> Vec<TextPath> {
@@ -1026,7 +1061,7 @@ impl Document {
             return false;
         };
         if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            *source = closed;
+            replace_source(source, None, &closed, None);
         }
         self.refresh_ref_defs();
         true
@@ -1047,49 +1082,27 @@ impl Document {
         crate::footnotes::indented_def(source)
     }
 
-    fn set_raw_block_source(&mut self, p: &TextPath, source: String) {
-        if !self.is_open_raw_block(p) {
-            return;
-        }
-        let replaced = match self.node_mut(p) {
-            Some(Block::Raw { source: dst, kind, inner, .. }) if *dst != source => {
-                let old_src = std::mem::replace(dst, source);
-                let old_inner = matches!(kind, RawKind::Html | RawKind::Quote)
-                    .then(|| inner.take())
-                    .flatten();
-                Some((*kind, old_src, old_inner))
-            }
-            _ => None,
-        };
-        if replaced.is_none() {
-            return;
-        }
-        self.refresh_ref_defs();
-        if let Some((kind, old_src, Some(old_inner))) = replaced {
-            let new_refs = std::sync::Arc::clone(self.ref_defs_arc());
-            if let Some(Block::Raw { source: cur_src, inner, .. }) = self.node_mut(p) {
-                *inner = crate::doc::remap_single_raw_inner(kind, &old_src, &old_inner, cur_src.as_str(), &new_refs);
-            }
-        }
-    }
-
-    /// Replaces `from..to` inside a raw block's local source editor in one
-    /// atomic `set_flat` call so `RawInner` IDs remap directly from old to new
-    /// source without passing through an empty intermediate string.
+    /// One splice for a local source selection or a code body. The latter
+    /// still goes through the code writer to preserve its original fence.
     pub fn replace_raw_range(&mut self, path: &TextPath, from: usize, to: usize, text: &str) -> Caret {
-        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-        let Some(mut f) = self.flat(path) else {
-            return Caret { path: path.clone(), at: from };
-        };
-        let lo = from.min(f.text.len());
-        let hi = to.min(f.text.len()).max(lo);
-        if lo < hi {
-            f.delete(lo, hi);
+        let mut caret = Caret { path: path.clone(), at: from };
+        if self.is_open_raw_block(path) {
+            if let Some(Block::Raw { kind, source, inner, .. }) = self.node_mut(path) {
+                caret.at = replace_source(source, Some(from..to), text, Some((*kind, inner)));
+                self.refresh_ref_defs();
+            }
+        } else if (self.is_code(path) || self.is_frontmatter(path) || self.is_math_display(path))
+            && let Some(mut flat) = self.flat(path)
+        {
+            caret.at = replace_source(&mut flat.text, Some(from..to), text, None);
+            if self.is_code(path) {
+                self.set_code_text(path, &flat.text);
+            } else {
+                self.set_flat(path, &Flat::from_code(&flat.text));
+            }
         }
-        f.insert(lo, &clean);
-        self.set_flat(path, &f);
-        let at = (lo + clean.len()).min(self.flat(path).map_or(0, |f| f.text.len()));
-        Caret { path: path.clone(), at }
+        caret.at = caret.at.min(self.flat(path).map_or(0, |f| f.text.len()));
+        caret
     }
 
     pub fn is_html_image_line_with(
@@ -1378,7 +1391,12 @@ impl Document {
             return;
         }
         if self.is_open_raw_block(p) {
-            self.set_raw_block_source(p, f.text.clone());
+            if let Some(Block::Raw { kind, source, inner, .. }) = self.node_mut(p)
+                && *source != f.text
+            {
+                replace_source(source, None, &f.text, Some((*kind, inner)));
+                self.refresh_ref_defs();
+            }
             return;
         }
         if self.is_math_display(p) {
@@ -1398,7 +1416,7 @@ impl Document {
             if let Some(slot) = self.node_mut(p) {
                 match (slot, block) {
                     (Block::Raw { source, .. }, Block::Raw { source: next, kind: RawKind::Html, .. }) => {
-                        *source = next;
+                        replace_source(source, None, &next, None);
                     }
                     (slot, block) => *slot = block,
                 }
@@ -1581,14 +1599,20 @@ impl Document {
 
     /// Types `s` at the caret (no line breaks: Enter is `enter`).
     pub fn insert_text(&mut self, caret: &Caret, s: &str) -> Caret {
-        let Some(mut f) = self.flat(&caret.path) else { return caret.clone() };
         let s = s.replace(['\r', '\n'], "");
+        if self.is_code(&caret.path) || self.is_open_raw_block(&caret.path) {
+            return self.replace_raw_range(&caret.path, caret.at, caret.at, &s);
+        }
+        let Some(mut f) = self.flat(&caret.path) else { return caret.clone() };
         f.insert(caret.at, &s);
         self.set_flat(&caret.path, &f);
         Caret { path: caret.path.clone(), at: caret.at + s.len() }
     }
 
     pub fn delete_range(&mut self, path: &TextPath, from: usize, to: usize) -> Caret {
+        if self.is_code(path) || self.is_open_raw_block(path) {
+            return self.replace_raw_range(path, from, to, "");
+        }
         if let Some(mut f) = self.flat(path) {
             f.delete(from, to);
             self.set_flat(path, &f);
@@ -1634,6 +1658,14 @@ impl Document {
         true
     }
 
+    pub fn enter_source(&mut self, path: &TextPath, from: usize, to: usize) -> Caret {
+        let mut line = String::from("\n");
+        if let Some(code) = self.code_at(path) {
+            line.push_str(crate::codeblock::leading_blanks(&code.text, from.min(code.text.len())));
+        }
+        self.replace_raw_range(path, from, to, &line)
+    }
+
     /// Enter at the caret (G1, G2), as the Electron editor's Enter does it
     /// (ProseMirror `splitBlock`, `splitListItem`, then `liftEmptyBlock`).
     pub fn enter(&mut self, caret: &Caret) -> Caret {
@@ -1643,14 +1675,7 @@ impl Document {
             return caret.clone();
         }
         if self.is_code(p) || self.is_frontmatter(p) || self.is_open_raw_block(p) || self.is_math_display(p) {
-            let Some(mut f) = self.flat(p) else { return caret.clone() };
-            let at = caret.at.min(f.text.len());
-            // A new line of code begins with the blanks of the line it leaves.
-            let blanks = if self.is_code(p) { crate::codeblock::leading_blanks(&f.text, at) } else { "" };
-            let line_break = format!("\n{blanks}");
-            f.insert(at, &line_break);
-            self.set_flat(p, &f);
-            return Caret { path: p.clone(), at: at + line_break.len() };
+            return self.enter_source(p, caret.at, caret.at);
         }
         if matches!(p.steps.last(), Some(Step::Quote(_))) {
             return self.enter_in_quote(caret);

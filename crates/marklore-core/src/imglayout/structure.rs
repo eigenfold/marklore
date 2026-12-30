@@ -738,11 +738,18 @@ pub fn set_column_shares(doc: &Document, block: usize, left: usize, shares: [f32
                 selected: None,
             })
         }
-        Block::Raw { id, kind: RawKind::Html, source, .. } => {
-            let block_source = columns::with_shares(source, left, shares)?;
+        Block::Raw { kind: RawKind::Html, source, .. } => {
+            let mut next = e.block.clone();
+            let Block::Raw { source: dst, inner, kind, .. } = &mut next else { return None };
+            for (range, text) in columns::share_edits(source, left, shares)? {
+                crate::edit::replace_source(dst, Some(range), &text, Some((*kind, inner)));
+            }
+            if source.as_str() == dst.as_str() {
+                return None;
+            }
             Some(LayoutEdit {
                 range: block..block + 1,
-                entries: vec![Entry::with_id(e.id, Block::raw_with_id(id.get(), block_source, RawKind::Html), None)],
+                entries: vec![Entry::with_id(e.id, next, None)],
                 selected: None,
             })
         }

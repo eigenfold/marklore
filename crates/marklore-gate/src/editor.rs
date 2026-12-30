@@ -2032,6 +2032,13 @@ impl Editor {
         cx.read_from_clipboard()
     }
 
+    pub(crate) fn source_selection(&self) -> Option<Range<usize>> {
+        let r = self.sel_in_block()?;
+        let path = &self.caret.path;
+        (self.node_selection().is_none() && self.cells.sel.is_none()
+            && (self.doc.is_code(path) || self.is_raw_block_open(path))).then_some(r)
+    }
+
     /// Pastes text, read as Markdown (scripts call this too).
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.paste_text_with_mode(text, crate::settings::current().type_markdown, cx);
@@ -2040,6 +2047,9 @@ impl Editor {
     pub(crate) fn paste_text_with_mode(&mut self, text: &str, markdown: bool, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
+            return;
+        }
+        if self.paste_source_selection(Some(text), cx) {
             return;
         }
         let mut prepared = if markdown {
@@ -2089,17 +2099,6 @@ impl Editor {
                 return;
             }
             self.checkpoint(Kind::Other);
-        }
-        if let Some((s, e)) = self.sel()
-            && s.path == e.path
-            && self.is_local_raw_block_cached(&s.path)
-        {
-            let block = s.path.block;
-            self.anchor = None;
-            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
-            self.caret = self.doc.replace_raw_range(&s.path, s.at, e.at, text);
-            self.edited_span(block, block + 1, cx);
-            return;
         }
         let block = self.caret.path.block;
         let (mut lo, mut hi) = self.take_selection().unwrap_or((block, block + 1));

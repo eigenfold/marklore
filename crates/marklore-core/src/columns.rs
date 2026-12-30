@@ -441,19 +441,19 @@ fn parse_body_inner(
 }
 
 /// Update the two headers while preserving everything else in the container.
-pub(crate) fn with_shares(source: &str, left: usize, shares: [f32; 2]) -> Option<String> {
+pub(crate) fn share_edits(source: &str, left: usize, shares: [f32; 2]) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     let mut scan = Scan::new(source);
     let (cols, _, _) = scan.container(0)?;
     let ls = &scan.lines;
     let pair = cols.get(left..)?.get(..2)?;
-    let mut out = source.to_owned();
+    let mut out = Vec::new();
     for (&(open, _, _), share) in pair.iter().zip(shares).rev() {
         let (at, line) = ls[open];
         let start = at + line.find("<div class=\"column\"")? + "<div class=\"column\"".len();
         let end = at + line.find('>')?;
-        out.replace_range(start..end, &format!(" data-width=\"{}\"", crate::imglayout::percent(share)));
+        out.push((start..end, format!(" data-width=\"{}\"", crate::imglayout::percent(share))));
     }
-    (out != source).then_some(out)
+    Some(out)
 }
 
 pub const MAX_COL_DEPTH: usize = 16;

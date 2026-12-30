@@ -88,13 +88,9 @@ impl UndoLog {
         log
     }
 
-    pub(crate) fn init_shadow(&self, doc: &Document, fresh: bool, doc_rev: u64) {
+    pub(crate) fn init_shadow(&self, doc: &Document, _fresh: bool, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
-        if fresh && doc.slot_count() == doc.blocks.len() {
-            st.1 = (0..doc.blocks.len()).map(SavedBlock::Origin).collect();
-        } else {
-            st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
-        }
+        st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
         st.0 = Some((doc_rev, doc.raw_inner_rev()));
     }
 

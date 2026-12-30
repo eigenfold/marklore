@@ -598,8 +598,8 @@ impl FoldReader {
         match self {
             Self::Note => crate::rawview::raw_texts_cached(kind, source).fold_tags().to_vec(),
             Self::Raw(depth) => crate::rawview::raw_depth(kind, depth + quotes)
-                .map(|depth| crate::rawview::raw_texts(kind, source, depth).fold_tags().to_vec())
-                .unwrap_or_default(),
+                .map(|depth| crate::rawview::raw_texts(kind, source, depth).inner_spans)
+                .unwrap_or_else(|| vec![0..source.len()]),
         }
     }
 
@@ -787,7 +787,8 @@ fn parse_blocks_with_folds(text: &str, reader: FoldReader) -> (Vec<Block>, Vec<F
 }
 
 /// The blocks of a text in a raw block and, for the raw block drawn `depth`
-/// deep, the opening tags of its folds.
+/// deep, the fold openers and code spans in reading order. Only the raw
+/// reader carries both. The note reader still reports just fold openers.
 pub(crate) fn parse_blocks_in_raw(text: &str, depth: Option<usize>) -> (Vec<Block>, Vec<Range<usize>>) {
     let Some(depth) = depth else { return (parse_blocks(text), Vec::new()) };
     let (blocks, folds) = parse_blocks_with_folds(text, FoldReader::Raw(depth));
@@ -1367,6 +1368,9 @@ fn read_block_into(
             next
         }
         Event::Start(Tag::CodeBlock(_)) => {
+            if let Some((FoldReader::Raw(_), nodes)) = fold_nodes {
+                nodes.push(FoldNode::Raw(vec![range.clone()]));
+            }
             out.push(Block::raw(
                 code_block_source(text, range, list_indent),
                 RawKind::Code,
@@ -1374,17 +1378,20 @@ fn read_block_into(
             next
         }
         Event::Start(Tag::Table(_)) => {
-            out.push(Block::raw(
-                code_block_source(text, range, list_indent),
-                RawKind::Table,
-            ));
+            let source = code_block_source(text, range, list_indent);
+            if let Some((FoldReader::Raw(_), nodes)) = fold_nodes
+                && matches!(crate::rawview::parse(RawKind::Table, &source), crate::rawview::RawView::Fallback)
+            {
+                nodes.push(FoldNode::Raw(vec![range.clone()]));
+            }
+            out.push(Block::raw(source, RawKind::Table));
             next
         }
         Event::Start(tag) => {
             let kind = raw_kind(tag);
             let blk = raw_block(text, range, kind);
             if let Some((reader, fn_out)) = fold_nodes
-                && kind == RawKind::Quote
+                && (kind == RawKind::Quote || (kind == RawKind::Other && matches!(reader, FoldReader::Raw(_))))
                 && let Block::Raw { source, .. } = &blk
             {
                 let start = range.start.min(text.len());
@@ -1399,6 +1406,9 @@ fn read_block_into(
         }
         Event::End(_) => i + 1,
         _ => {
+            if let Some((FoldReader::Raw(_), nodes)) = fold_nodes {
+                nodes.push(FoldNode::Raw(vec![range.clone()]));
+            }
             out.push(raw_block(text, range, RawKind::Other));
             next
         }

@@ -117,7 +117,7 @@ pub(crate) fn raw_depth(kind: RawKind, depth: usize) -> Option<usize> {
 }
 
 /// [`parse`] and, for a raw block drawn `depth` deep, the opening tags of the
-/// folds its drawing shows.
+/// folds and spans of code cards in drawing order.
 fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (RawView, Vec<Range<usize>>) {
     match kind {
         RawKind::Table => (parse_table(source).map_or(RawView::Fallback, RawView::Table), Vec::new()),
@@ -487,7 +487,7 @@ fn parse_html_or_table_with_tags(source: &str) -> (RawView, Vec<Range<usize>>) {
     let mut conv = Conv::new(source, &tokens, &spans);
     match conv.html_blocks(None) {
         Some(blocks) if blocks.is_empty() => (RawView::Html(vec![HtmlBlock::CommentOnly]), Vec::new()),
-        Some(blocks) => (RawView::Html(blocks), conv.details_tags),
+        Some(blocks) => (RawView::Html(blocks), conv.inner_spans),
         None => (RawView::Fallback, Vec::new()),
     }
 }
@@ -1538,16 +1538,16 @@ struct Conv<'a> {
     /// Elements open around `pos`.
     open: Vec<String>,
     clipboard: bool,
-    details_tags: Vec<Range<usize>>,
+    inner_spans: Vec<Range<usize>>,
 }
 
 impl<'a> Conv<'a> {
     fn new(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false, details_tags: Vec::new() }
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false, inner_spans: Vec::new() }
     }
 
     fn for_clipboard(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true, details_tags: Vec::new() }
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true, inner_spans: Vec::new() }
     }
 
     /// At the end tag `name`: whether it ends the element being read (taken
@@ -1676,7 +1676,7 @@ impl<'a> Conv<'a> {
             // A closed tag alone is a fold with nothing in it, as in `HtmlParser`.
             "details" => {
                 if let Some(span) = self.spans.get(self.pos - 1) {
-                    self.details_tags.push(span.clone());
+                    self.inner_spans.push(span.clone());
                 }
                 let mut children = vec![Block::empty_paragraph()];
                 if !self_close {
@@ -1736,7 +1736,11 @@ impl<'a> Conv<'a> {
             }
             "ul" | "ol" => out.push(self.list(name, attrs)?),
             "blockquote" => out.push(Block::Quote(self.blocks(Some(name))?)),
-            "pre" => out.push(self.pre()),
+            "pre" => {
+                let start = self.spans[self.pos - 1].start;
+                out.push(self.pre());
+                self.inner_spans.push(start..self.spans[self.pos - 1].end);
+            }
             "table" => out.push(self.table()?),
             _ => out.extend(self.blocks(Some(name))?),
         }
@@ -2024,6 +2028,8 @@ pub struct RawTexts {
     folds: HashMap<TextPath, usize>,
     /// Source byte span of each fold's `<details ...>` opening tag, indexed by fold number.
     fold_tags: Vec<Range<usize>>,
+    /// Fold openers and code card spans, in the same order as the walk.
+    pub(crate) inner_spans: Vec<Range<usize>>,
     /// Image-line alignment when the block is a line of images written as HTML (`imglayout`).
     image_line: Option<Option<crate::images::ImageAlign>>,
 }
@@ -2152,6 +2158,7 @@ struct TextWalk {
     texts: Vec<(HtmlTextSlot, bool)>,
     folds: HashMap<TextPath, usize>,
     fold_tags: Vec<Range<usize>>,
+    inner_spans: Vec<Range<usize>>,
     tag_stream: Option<std::vec::IntoIter<Range<usize>>>,
     details_stack: Vec<(usize, bool)>,
     place: TextPath,
@@ -2193,6 +2200,8 @@ impl TextWalk {
     }
 
     fn code(&mut self, code: &str, lang: Option<String>) {
+        let span = self.tag_stream.as_mut().and_then(Iterator::next).unwrap_or(0..0);
+        self.inner_spans.push(span);
         self.text(Flat::from_code(code), HtmlSlotKind::Code, None, true);
         if let Some((slot, _)) = self.texts.last_mut() {
             slot.lang = lang;
@@ -2208,6 +2217,7 @@ impl TextWalk {
         let fold = (self.folds.len(), open);
         self.folds.insert(self.place.clone(), fold.0);
         let tag = self.tag_stream.as_mut().and_then(Iterator::next).unwrap_or(0..0);
+        self.inner_spans.push(tag.clone());
         self.fold_tags.push(tag);
         if let Some(flat) = summary {
             let at = self.texts.len();
@@ -2317,7 +2327,12 @@ impl TextWalk {
     fn raw(&mut self, kind: RawKind, source: &str, depth: usize) {
         let view = if self.tag_stream.is_none() {
             let (view, tags) = parse_with_fold_tags(kind, source, Some(depth));
-            self.tag_stream = Some(tags.into_iter());
+            let spans = if matches!(view, RawView::Fallback | RawView::Code { .. }) {
+                vec![0..source.len()]
+            } else {
+                tags
+            };
+            self.tag_stream = Some(spans.into_iter());
             view
         } else {
             parse(kind, source)
@@ -2401,6 +2416,7 @@ pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize
                     path.steps.pop();
                 }
             }
+            Block::Raw { kind: RawKind::Code, .. } => { tags.next(); }
             Block::Quote(children) => walk_blocks(children, path, tags, out),
             Block::List { items, .. } => {
                 for (i, item) in items.iter().enumerate() {
@@ -2439,6 +2455,7 @@ pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
         texts: Vec::new(),
         folds: HashMap::new(),
         fold_tags: Vec::new(),
+        inner_spans: Vec::new(),
         tag_stream: None,
         details_stack: Vec::new(),
         place: TextPath::top(0),
@@ -2453,6 +2470,7 @@ pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
     let mut read = RawTexts {
         folds: walk.folds,
         fold_tags: walk.fold_tags,
+        inner_spans: walk.inner_spans,
         image_line,
         ..RawTexts::default()
     };

@@ -594,7 +594,7 @@ impl Document {
         });
         self.remember_tree(&text, node);
         if let Some(Block::Raw { source, .. }) = self.node_mut(table) {
-            *source = text;
+            crate::edit::replace_source(source, None, &text, None);
         }
         self.table_writes += 1;
     }
