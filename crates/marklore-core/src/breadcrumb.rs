@@ -290,6 +290,8 @@ fn dir_is_case_sensitive(dir: &Path) -> bool {
     struct Handle(*mut std::ffi::c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
+            // SAFETY: `Handle` is only constructed for a non-null, non-`INVALID_HANDLE_VALUE` handle
+            // returned by `CreateFileW`, and is closed exactly once on drop.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -298,6 +300,7 @@ fn dir_is_case_sensitive(dir: &Path) -> bool {
 
     let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
     wide.push(0);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string outliving the call; optional pointers are null.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -318,6 +321,8 @@ fn dir_is_case_sensitive(dir: &Path) -> bool {
         information: 0,
     };
     let mut info = FileCaseSensitiveInfo { flags: 0 };
+    // SAFETY: `raw` is kept open by `_guard`; `iosb` and `info` are valid stack structs matching
+    // `IO_STATUS_BLOCK` and `FILE_CASE_SENSITIVE_INFORMATION`, passed with `size_of::<FileCaseSensitiveInfo>()`.
     let status = unsafe {
         NtQueryInformationFile(
             raw,

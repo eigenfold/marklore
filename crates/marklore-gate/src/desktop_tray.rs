@@ -109,8 +109,10 @@ fn wide(text: &str) -> Vec<u16> {
 fn gpui_window() -> Option<Hwnd> {
     unsafe extern "system" fn find(window: Hwnd, data: isize) -> i32 {
         let mut class = [0u16; 32];
+        // SAFETY: `class` holds `class.len()` (32) writable `u16` elements for the call.
         let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
-        if class[..len as usize].iter().copied().eq(GPUI_CLASS.encode_utf16()) {
+        if len > 0 && class[..len as usize].iter().copied().eq(GPUI_CLASS.encode_utf16()) {
+            // SAFETY: `gpui_window` passes `&mut window as *mut Hwnd` as `data`, which stays live for `EnumThreadWindows`.
             unsafe { *(data as *mut Hwnd) = window };
             return 0;
         }
@@ -120,6 +122,7 @@ fn gpui_window() -> Option<Hwnd> {
     // Attach at startup on GPUI's UI thread, when its sole editor window has
     // been created. GPUI's hidden platform window has a different class.
     let mut window = 0;
+    // SAFETY: `GetCurrentThreadId` takes no pointers; `find` matches the callback ABI and `window` outlives the call.
     unsafe { EnumThreadWindows(GetCurrentThreadId(), find, (&mut window as *mut Hwnd) as isize) };
     (window != 0).then_some(window)
 }
@@ -131,8 +134,11 @@ pub(super) fn show_gpui_window() {
 }
 
 fn show_window(window: Hwnd) {
-    let command = if unsafe { IsIconic(window) } != 0 { 9 } else { 5 }; // SW_RESTORE or SW_SHOW
-    unsafe { ShowWindowAsync(window, command) };
+    // SAFETY: Called with an HWND from `gpui_window` or `Tray`; `IsIconic` and `ShowWindowAsync` take no pointers.
+    unsafe {
+        let command = if IsIconic(window) != 0 { 9 } else { 5 }; // SW_RESTORE or SW_SHOW
+        ShowWindowAsync(window, command);
+    }
 }
 
 struct State {
@@ -147,11 +153,14 @@ struct State {
 
 impl State {
     fn add_icon(&self) {
+        // SAFETY: `self.icon` is a `#[repr(C)]` `NOTIFYICONDATAW` with `size == size_of::<IconData>()`
+        // and NUL-terminated fixed arrays, staying alive for the synchronous call.
         self.added.set(unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) } != 0);
     }
 
     fn detach(&self) {
         if self.attached.replace(false) {
+            // SAFETY: `self.icon` is valid for `NIM_DELETE`; `dispatch` and `ICON_ID` match `SetWindowSubclass`.
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &self.icon);
                 RemoveWindowSubclass(self.icon.window, dispatch, ICON_ID as usize);
@@ -163,9 +172,11 @@ impl State {
     fn menu(&self) -> Option<Action> {
         let hwnd = self.icon.window;
         let mut point = Point { x: 0, y: 0 };
+        // SAFETY: `&mut point` is a valid stack `POINT`.
         if unsafe { GetCursorPos(&mut point) } == 0 {
             return None;
         }
+        // SAFETY: `CreatePopupMenu` takes no pointers and returns a menu handle or 0.
         let menu = unsafe { CreatePopupMenu() };
         if menu == 0 {
             return None;
@@ -181,8 +192,11 @@ impl State {
             (0x0800, 0, ""),
             (0, 6, t("退出 Marklore")),
         ] {
+            // SAFETY: `menu` is live; `wide(label)` stays alive for the synchronous `AppendMenuW` call.
             unsafe { AppendMenuW(menu, flags, id, wide(label).as_ptr()) };
         }
+        // SAFETY: `menu` is a live popup menu owned by this function and destroyed once after `TrackPopupMenu`;
+        // `rect` is null.
         let chosen = unsafe {
             SetForegroundWindow(hwnd);
             let chosen = TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, point.x, point.y, 0, hwnd, std::ptr::null());
@@ -209,8 +223,13 @@ unsafe extern "system" fn dispatch(
     // Keep the callback state alive across TrackPopupMenu's nested message
     // loop, where the editor window could be destroyed.
     let ptr = data as *const State;
-    unsafe { Rc::increment_strong_count(ptr) };
-    let state = unsafe { Rc::from_raw(ptr) };
+    // SAFETY: `dispatch` only runs on the UI thread while `Tray`'s `Rc<State>` is alive and the subclass
+    // is attached (detached on `WM_NCDESTROY` and `Tray::drop`). Incrementing before `from_raw` keeps the
+    // refcount balanced across `TrackPopupMenu`'s nested message loop.
+    let state = unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
     if message == WM_NCDESTROY {
         state.detach();
     } else if message != 0 && message == state.taskbar_created {
@@ -226,15 +245,18 @@ unsafe extern "system" fn dispatch(
         }
         return 0;
     }
+    // SAFETY: Forwards unhandled subclass messages with the original window and parameters to `DefSubclassProc`.
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 pub(super) fn load_tray_icon() -> isize {
+    // SAFETY: Null module name returns this executable's HMODULE without taking pointers.
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
     if module != 0 {
-        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+        // SAFETY: `GetSystemMetrics` takes only integer metric indices.
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
         if cx > 0 && cy > 0 {
+            // SAFETY: `APP_ICON_RESOURCE_ID` is an integer resource ID (`MAKEINTRESOURCEW(1)`), not a pointer.
             let icon = unsafe {
                 LoadImageW(
                     module,
@@ -249,6 +271,7 @@ pub(super) fn load_tray_icon() -> isize {
                 return icon;
             }
         }
+        // SAFETY: `APP_ICON_RESOURCE_ID` is an integer resource ID (`MAKEINTRESOURCEW(1)`), not a pointer.
         let icon = unsafe {
             LoadImageW(
                 module,
@@ -263,6 +286,7 @@ pub(super) fn load_tray_icon() -> isize {
             return icon;
         }
     }
+    // SAFETY: `IDI_APPLICATION` is a standard system integer resource ID, not a pointer.
     unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) }
 }
 
@@ -297,6 +321,7 @@ pub(super) fn tray_icon_info() -> Result<String, String> {
     }
 
     let icon = load_tray_icon();
+    // SAFETY: `IDI_APPLICATION` is a standard system integer resource ID, not a pointer.
     let default_app = unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) };
     if icon == 0 || icon == default_app {
         return Err(format!("missing or default tray icon (icon={icon:#x})"));
@@ -308,6 +333,7 @@ pub(super) fn tray_icon_info() -> Result<String, String> {
         hbm_mask: 0,
         hbm_color: 0,
     };
+    // SAFETY: `icon` is a non-zero HICON from `load_tray_icon`; `&mut info` is a valid stack `ICONINFO`.
     if unsafe { GetIconInfo(icon, &mut info) } == 0 {
         return Err(format!("GetIconInfo failed for tray icon {icon:#x}"));
     }
@@ -322,15 +348,19 @@ pub(super) fn tray_icon_info() -> Result<String, String> {
         bm_bits: std::ptr::null_mut(),
     };
     let obj_bytes = if hbm != 0 {
+        // SAFETY: `hbm` is a live HBITMAP owned by `info`; `bmp` matches `BITMAP` with exact byte size.
         unsafe { GetObjectW(hbm, size_of::<Bitmap>() as i32, &mut bmp) }
     } else {
         0
     };
-    if info.hbm_color != 0 {
-        unsafe { DeleteObject(info.hbm_color) };
-    }
-    if info.hbm_mask != 0 {
-        unsafe { DeleteObject(info.hbm_mask) };
+    // SAFETY: `GetIconInfo` returned new HBITMAP handles in `info`; each non-zero handle is deleted once here.
+    unsafe {
+        if info.hbm_color != 0 {
+            DeleteObject(info.hbm_color);
+        }
+        if info.hbm_mask != 0 {
+            DeleteObject(info.hbm_mask);
+        }
     }
     if info.f_icon == 0 || obj_bytes == 0 || bmp.bm_width <= 0 || bmp.bm_height <= 0 {
         return Err(format!(
@@ -349,18 +379,29 @@ pub(super) struct Tray(Rc<State>);
 impl Tray {
     pub(super) fn new(action: impl Fn(Action) + 'static) -> Option<Self> {
         let window = gpui_window()?;
-        let mut icon: IconData = unsafe { std::mem::zeroed() };
-        icon.size = size_of::<IconData>() as u32;
-        icon.window = window;
-        icon.id = ICON_ID;
-        icon.flags = NIF_MESSAGE_ICON_TIP;
-        icon.callback = CALLBACK;
-        icon.icon = load_tray_icon();
+        let mut icon = IconData {
+            size: size_of::<IconData>() as u32,
+            window,
+            id: ICON_ID,
+            flags: NIF_MESSAGE_ICON_TIP,
+            callback: CALLBACK,
+            icon: load_tray_icon(),
+            tip: [0; 128],
+            state: 0,
+            state_mask: 0,
+            info: [0; 256],
+            version_or_timeout: 0,
+            info_title: [0; 64],
+            info_flags: 0,
+            guid: [0; 4],
+            balloon_icon: 0,
+        };
         for (slot, ch) in icon.tip.iter_mut().zip("Marklore".encode_utf16()) {
             *slot = ch;
         }
         let state = Rc::new(State {
             icon,
+            // SAFETY: `wide("TaskbarCreated")` is a NUL-terminated UTF-16 buffer outliving the call.
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             attached: Cell::new(false),
             added: Cell::new(false),
@@ -368,6 +409,8 @@ impl Tray {
             login_checked: Cell::new(false),
             action: Box::new(action),
         });
+        // SAFETY: `window` is the UI thread's GPUI HWND; `dispatch` matches `SUBCLASSPROC`, and `Tray::drop`
+        // detaches the subclass before releasing `state` (which also handles `WM_NCDESTROY`).
         if unsafe { SetWindowSubclass(window, dispatch, ICON_ID as usize, Rc::as_ptr(&state) as usize) } == 0 {
             return None;
         }
@@ -381,6 +424,7 @@ impl Tray {
     }
 
     pub(super) fn hide(&self) -> bool {
+        // SAFETY: `self.0.icon.window` is a valid HWND from `gpui_window`; `ShowWindowAsync` takes no pointers.
         (unsafe { ShowWindowAsync(self.0.icon.window, 0) }) != 0 // SW_HIDE
     }
 

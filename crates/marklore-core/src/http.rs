@@ -90,17 +90,12 @@ mod platform {
         fn WinHttpCloseHandle(handle: Handle) -> i32;
     }
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLastError() -> u32;
-    }
-
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn last_error() -> HttpError {
-        let code = unsafe { GetLastError() };
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
         // 12002 timeout, 12007 DNS, 12029 cannot connect, 12030/12031 reset,
         // 12166/12167/12178 proxy/auto-proxy failure.
         if matches!(code, 12002 | 12007 | 12029 | 12030 | 12031 | 12166 | 12167 | 12178) {
@@ -118,6 +113,7 @@ mod platform {
     impl Drop for HttpResponse {
         fn drop(&mut self) {
             for handle in self.handles.iter().rev().filter(|h| !h.is_null()) {
+                // SAFETY: Each non-null handle is an owned WinHTTP handle closed in reverse dependency order once on drop.
                 unsafe { WinHttpCloseHandle(*handle) };
             }
         }
@@ -127,6 +123,8 @@ mod platform {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let mut read = 0u32;
             let want = buf.len().min(u32::MAX as usize) as u32;
+            // SAFETY: `self.handles[2]` is an open request handle; `buf` is writable for `want` bytes
+            // (`want <= buf.len()`), and `&mut read` is a valid stack `u32`.
             if unsafe { WinHttpReadData(self.handles[2], buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
                 return Err(io::Error::other(last_error().to_string()));
             }
@@ -136,6 +134,8 @@ mod platform {
 
     fn number(request: Handle, level: u32) -> Option<u32> {
         let (mut value, mut len) = (0u32, 4u32);
+        // SAFETY: `request` is an open WinHTTP request handle; `value` is a 4-byte `u32` matching `len == 4`
+        // for `WINHTTP_QUERY_FLAG_NUMBER`, and optional pointers are null.
         let ok = unsafe {
             WinHttpQueryHeaders(request, level | QUERY_FLAG_NUMBER, null(), (&raw mut value).cast(), &mut len, null_mut())
         };
@@ -145,12 +145,18 @@ mod platform {
     pub fn get(url: &str, user_agent: &str, extra_headers: Option<&str>) -> Result<HttpResponse, HttpError> {
         let (secure, host, port, path) = super::split_url(url).ok_or(HttpError::InvalidUrl)?;
         let agent = wide(user_agent);
+        let host = wide(host);
+        let verb = wide("GET");
+        let path = wide(path);
         let headers = extra_headers.map(wide);
         let (headers_ptr, headers_len) = match &headers {
             Some(w) => (w.as_ptr(), u32::MAX),
             None => (null(), 0),
         };
         let mut response = HttpResponse { handles: [null_mut(); 3], length: None };
+        // SAFETY: `agent`, `host`, `verb`, `path`, and optional `headers` are NUL-terminated UTF-16
+        // buffers living until after `get` returns (so no `Drop` runs before `last_error()`); each
+        // non-null WinHTTP handle is stored in `response.handles` to be closed on drop.
         unsafe {
             let session = WinHttpOpen(agent.as_ptr(), ACCESS_AUTOMATIC_PROXY, null(), null(), 0);
             response.handles[0] = session;
@@ -158,13 +164,13 @@ mod platform {
                 return Err(last_error());
             }
             WinHttpSetTimeouts(session, 10_000, 10_000, 30_000, 30_000);
-            let connect = WinHttpConnect(session, wide(host).as_ptr(), port, 0);
+            let connect = WinHttpConnect(session, host.as_ptr(), port, 0);
             response.handles[1] = connect;
             if connect.is_null() {
                 return Err(last_error());
             }
             let flags = if secure { FLAG_SECURE } else { 0 };
-            let request = WinHttpOpenRequest(connect, wide("GET").as_ptr(), wide(path).as_ptr(), null(), null(), null(), flags);
+            let request = WinHttpOpenRequest(connect, verb.as_ptr(), path.as_ptr(), null(), null(), null(), flags);
             response.handles[2] = request;
             if request.is_null()
                 || WinHttpSendRequest(request, headers_ptr, headers_len, null(), 0, 0, 0) == 0
@@ -231,6 +237,8 @@ mod platform {
                 remaining.as_millis().clamp(1, i32::MAX as u128) as i32
             };
             let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+            // SAFETY: `&mut pfd` points to a single valid `#[repr(C)] PollFd` matching `struct pollfd`,
+            // so passing `nfds == 1` stays in bounds for the duration of the call.
             let rc = unsafe { poll(&mut pfd, 1, ms) };
             if rc > 0 {
                 return Ok(true);

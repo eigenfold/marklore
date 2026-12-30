@@ -96,6 +96,8 @@ mod inner {
 
     #[inline]
     unsafe fn write_meta(user_ptr: *mut u8, hdr: usize, tag: usize) {
+        // SAFETY: Caller guarantees `user_ptr` lies `hdr >= META_BYTES` bytes past the start of an
+        // allocation aligned to at least `align_of::<usize>()` (`META_BYTES = 2 * size_of::<usize>()`).
         unsafe {
             let meta = user_ptr.sub(META_BYTES);
             meta.cast::<usize>().write(hdr);
@@ -116,6 +118,8 @@ mod inner {
 
     #[inline]
     unsafe fn read_meta(user_ptr: *const u8) -> (usize, usize) {
+        // SAFETY: Caller guarantees `user_ptr` was returned by `CountingAlloc` with a non-zero layout,
+        // so `META_BYTES` bytes immediately before it hold the initialized `(hdr, tag)` header.
         unsafe {
             let meta = user_ptr.sub(META_BYTES);
             let hdr = meta.cast::<usize>().read();
@@ -124,9 +128,13 @@ mod inner {
         }
     }
 
+    // SAFETY: Non-zero allocations prepend a `hdr`-byte header (`hdr = layout.align().max(META_BYTES)`)
+    // storing `(hdr, tag)` right before the returned pointer, which preserves `layout.align()` because
+    // `hdr` is a power of two >= `layout.align()`. Zero-size allocations pass straight through to `System`.
     unsafe impl GlobalAlloc for CountingAlloc {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             if layout.size() == 0 {
+                // SAFETY: Caller upholds `GlobalAlloc::alloc`'s layout preconditions for `System`.
                 return unsafe { System.alloc(layout) };
             }
             let hdr = header_bytes(layout);
@@ -136,19 +144,25 @@ mod inner {
             let Ok(padded) = Layout::from_size_align(total, hdr) else {
                 return std::ptr::null_mut();
             };
+            // SAFETY: `padded` is validated with non-zero size `total = layout.size() + hdr`.
             let base = unsafe { System.alloc(padded) };
             if base.is_null() {
                 return base;
             }
             let tag = current_tag();
-            let user = unsafe { base.add(hdr) };
-            unsafe { write_meta(user, hdr, tag) };
+            // SAFETY: `base` has at least `hdr + layout.size()` bytes with alignment `hdr >= META_BYTES`.
+            let user = unsafe {
+                let user = base.add(hdr);
+                write_meta(user, hdr, tag);
+                user
+            };
             record_add(tag, layout.size());
             user
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
             if layout.size() == 0 {
+                // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s layout preconditions for `System`.
                 return unsafe { System.alloc_zeroed(layout) };
             }
             let hdr = header_bytes(layout);
@@ -158,41 +172,67 @@ mod inner {
             let Ok(padded) = Layout::from_size_align(total, hdr) else {
                 return std::ptr::null_mut();
             };
+            // SAFETY: `padded` is validated with non-zero size `total = layout.size() + hdr`.
             let base = unsafe { System.alloc_zeroed(padded) };
             if base.is_null() {
                 return base;
             }
             let tag = current_tag();
-            let user = unsafe { base.add(hdr) };
-            unsafe { write_meta(user, hdr, tag) };
+            // SAFETY: `base` has at least `hdr + layout.size()` bytes with alignment `hdr >= META_BYTES`.
+            let user = unsafe {
+                let user = base.add(hdr);
+                write_meta(user, hdr, tag);
+                user
+            };
             record_add(tag, layout.size());
             user
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             if layout.size() == 0 {
+                // SAFETY: Zero-size allocations were forwarded to `System::alloc` without a header.
                 unsafe { System.dealloc(ptr, layout) };
                 return;
             }
             let ptr = untraced(ptr);
-            let (hdr, tag) = unsafe { read_meta(ptr) };
-            let base = unsafe { ptr.sub(hdr) };
-            let padded = unsafe { Layout::from_size_align_unchecked(layout.size() + hdr, hdr) };
+            // SAFETY: `ptr` came from `CountingAlloc` with matching non-zero `layout`, so `read_meta`
+            // recovers the exact `hdr` and `padded` layout passed to `System::alloc`.
+            let (base, padded, tag) = unsafe {
+                let (hdr, tag) = read_meta(ptr);
+                let base = ptr.sub(hdr);
+                let padded = Layout::from_size_align_unchecked(layout.size() + hdr, hdr);
+                (base, padded, tag)
+            };
             record_sub(tag, layout.size());
+            // SAFETY: `base` and `padded` match the original `System::alloc` / `realloc` call.
             unsafe { System.dealloc(base, padded) };
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            if layout.size() == 0 || new_size == 0 {
+            if layout.size() == 0 {
+                // SAFETY: Zero-size allocations were forwarded to `System` without a header.
                 return unsafe { System.realloc(ptr, layout, new_size) };
             }
+            if new_size == 0 {
+                return std::ptr::null_mut();
+            }
             let ptr = untraced(ptr);
-            let (hdr, tag) = unsafe { read_meta(ptr) };
-            let old_base = unsafe { ptr.sub(hdr) };
-            let old_padded = unsafe { Layout::from_size_align_unchecked(layout.size() + hdr, hdr) };
+            // SAFETY: `ptr` came from `CountingAlloc` with matching non-zero `layout`, so `read_meta`
+            // recovers the exact `hdr` and `old_padded` layout passed to `System::alloc`.
+            let (hdr, tag, old_base, old_padded) = unsafe {
+                let (hdr, tag) = read_meta(ptr);
+                let old_base = ptr.sub(hdr);
+                let old_padded = Layout::from_size_align_unchecked(layout.size() + hdr, hdr);
+                (hdr, tag, old_base, old_padded)
+            };
             let Some(new_total) = new_size.checked_add(hdr) else {
                 return std::ptr::null_mut();
             };
+            if Layout::from_size_align(new_total, hdr).is_err() {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: `old_base`/`old_padded` match the original system allocation, and `new_total`
+            // is non-zero and valid for alignment `hdr` (`Layout::from_size_align` succeeded).
             let new_base = unsafe { System.realloc(old_base, old_padded, new_total) };
             if new_base.is_null() {
                 return new_base;
@@ -202,9 +242,12 @@ mod inner {
             } else {
                 record_sub(tag, layout.size() - new_size);
             }
-            let new_user = unsafe { new_base.add(hdr) };
-            unsafe { write_meta(new_user, hdr, tag) };
-            new_user
+            // SAFETY: `new_base` holds at least `hdr + new_size` bytes with alignment `hdr >= META_BYTES`.
+            unsafe {
+                let new_user = new_base.add(hdr);
+                write_meta(new_user, hdr, tag);
+                new_user
+            }
         }
     }
 
@@ -264,6 +307,8 @@ mod inner {
             cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
             ..Default::default()
         };
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process; `pmc` matches
+        // `PROCESS_MEMORY_COUNTERS_EX` with `cb` set to its exact byte size.
         let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
         if ok != 0 {
             OsMemInfo {

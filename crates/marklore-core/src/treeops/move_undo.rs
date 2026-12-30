@@ -1871,6 +1871,8 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
     };
+    // SAFETY: `from_utf16` is double-NUL-terminated UTF-16 outliving the call; `op` matches
+    // 64-bit Windows `SHFILEOPSTRUCTW` (assumes 64-bit MSVC layout; 32-bit x86 uses 1-byte packing).
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 || op.fAnyOperationsAborted != 0 {
         Err(tf!("无法移到回收站 (code={rc})", rc => rc))

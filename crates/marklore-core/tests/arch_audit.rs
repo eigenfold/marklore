@@ -192,6 +192,7 @@ struct FileScan {
     note_names: usize,
     wheel_delta: usize,
     leftover: usize,
+    unsafe_unexplained: usize,
 }
 
 /// Files where these words are something else than the names of notes: the
@@ -771,6 +772,82 @@ fn collect_file_consts<'a>(src: &'a str, toks: &[Tok]) -> (BTreeSet<&'a str>, BT
     (fm, win, lock)
 }
 
+/// Whether a contiguous `//` comment block immediately above the line starting
+/// at `src[to..]` (within `src[from..to]`) contains a `// SAFETY:` line.
+/// Trailing comments on the previous token's line, doc comments (`///`/`//!`),
+/// block comments (`/* ... */`), and comments separated by a blank line do not count.
+fn gap_has_safety_note(src: &str, from: usize, to: usize) -> bool {
+    let gap = &src[from..to];
+    let lines_part = if from > 0 {
+        let Some(first_nl) = gap.find('\n') else { return false };
+        &gap[first_nl + 1..]
+    } else {
+        gap
+    };
+    let Some(last_nl) = lines_part.rfind('\n') else { return false };
+    let above = &lines_part[..last_nl];
+    for line in above.split('\n').rev() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("//") else { return false };
+        if rest.starts_with('!') { return false; }
+        if rest.starts_with('/') && !rest.starts_with("//") { continue; }
+        if rest.trim_start().starts_with("SAFETY:") { return true; }
+    }
+    false
+}
+
+/// First token on the same line/statement as `toks[idx]`, stopping at `;` or a newline.
+fn line_first_tok(src: &str, toks: &[Tok], mut idx: usize) -> usize {
+    while idx > 0 && toks[idx - 1].kind != b';' && !src[toks[idx - 1].end as usize..toks[idx].pos as usize].contains('\n') {
+        idx -= 1;
+    }
+    idx
+}
+
+/// If `toks[close]` closes an outer attribute (`#[...]`), returns the index of `#`.
+fn outer_attr_start(toks: &[Tok], close: usize) -> Option<usize> {
+    if toks[close].kind != b']' { return None; }
+    let mut depth = 0usize;
+    let mut j = close;
+    loop {
+        match toks[j].kind {
+            b']' => depth += 1,
+            b'[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (j >= 1 && toks[j - 1].kind == b'#').then_some(j - 1);
+                }
+            }
+            _ => {}
+        }
+        if j == 0 { return None; }
+        j -= 1;
+    }
+}
+
+/// Whether `toks[i]` (`unsafe` block or `unsafe impl`) has a `// SAFETY:` note above it.
+/// Allows outer attributes (`#[...]`) and a preceding `return` or `=>` between the note and `unsafe`.
+fn safety_noted(src: &str, toks: &[Tok], i: usize) -> bool {
+    let mut cur = line_first_tok(src, toks, i);
+    loop {
+        let from = if cur == 0 { 0 } else { toks[cur - 1].end as usize };
+        if gap_has_safety_note(src, from, toks[cur].pos as usize) {
+            return true;
+        }
+        if cur == 0 { return false; }
+        let prev = cur - 1;
+        if let Some(attr_hash) = outer_attr_start(toks, prev) {
+            cur = line_first_tok(src, toks, attr_hash);
+            continue;
+        }
+        if cur == i && (toks[prev].is_ident(src, "return") || (prev >= 1 && adj2(toks, prev - 1, b'=', b'>'))) {
+            cur = line_first_tok(src, toks, prev);
+            continue;
+        }
+        return false;
+    }
+}
+
 fn scan_file(
     rel: &str,
     src: &str,
@@ -805,7 +882,11 @@ fn scan_file(
             let raw_id = t.slice(src);
             let id = raw_id.strip_prefix("r#").unwrap_or(raw_id);
             let next = toks.get(i + 1).copied();
-            if matches!(id, "dbg" | "todo" | "unimplemented") && next.is_some_and(|t| t.kind == b'!') {
+            if t.slice(src) == "unsafe" {
+                if next.is_some_and(|t| t.kind == b'{' || t.ident(src) == Some("impl")) && !safety_noted(src, toks, i) {
+                    sc.unsafe_unexplained += 1;
+                }
+            } else if matches!(id, "dbg" | "todo" | "unimplemented") && next.is_some_and(|t| t.kind == b'!') {
                 sc.leftover += 1;
             } else if id == "raw_os_error" {
                 let win = &toks[i.saturating_sub(12)..(i + 32).min(toks.len())];
@@ -1521,6 +1602,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.note_names > 0 && !owners["note-names"].contains(rel) && !NOT_NOTE_NAMES.contains(&rel.as_str()) { m.insert(format!("pat:note-names:{rel}"), sc.note_names); }
         if sc.wheel_delta > 0 && !owners["wheel"].contains(rel) { m.insert(format!("pat:wheel-delta:{rel}"), sc.wheel_delta); }
         if sc.leftover > 0 { m.insert(format!("pat:leftover-macro:{rel}"), sc.leftover); }
+        if sc.unsafe_unexplained > 0 { m.insert(format!("unsafe:{rel}"), sc.unsafe_unexplained); }
     }
     let mut test_toks = Vec::with_capacity(4096);
     for rel in &test_files {
@@ -1584,6 +1666,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
                 else if k.starts_with("pat:index-names:") { "Ask AGENTS.md OWNERS 'index-names' (treeops::is_index_name, find_index_name, starter_index_name_for) for the name of an index page." }
                 else if k.starts_with("pat:note-names:") { "Ask AGENTS.md OWNERS 'note-names' (treeops::is_markdown_path, is_note_file, base_name, NOTE_EXTENSIONS) which names are notes." }
                 else if k.starts_with("pat:leftover-macro:") { "Take out dbg!, todo! and unimplemented!." }
+                else if k.starts_with("unsafe:") { "Write a `// SAFETY:` comment above each `unsafe` block or impl: what makes it sound." }
                 else if k.starts_with("pat:wheel-delta:") { "Route wheel delta conversion through AGENTS.md OWNERS 'wheel' (crates/marklore-gate/src/smooth_scroll.rs)." }
                 else { "Route YAML frontmatter '---' parsing through AGENTS.md OWNERS 'frontmatter'." };
             errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). {hint}"));
@@ -1809,6 +1892,54 @@ mod fixture_tests {
         assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 2"), "{errs}");
         assert!(errs.contains("pat:lock-retry:crates/demo/src/other.rs = 1"), "{errs}");
         assert!(errs.contains("pat:frontmatter:crates/demo/src/other.rs = 2"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_unsafe_without_a_safety_note_is_refused() {
+        let audit = |body: &str| {
+            let repo = ScratchRepo::new("unsafe-note", &[
+                ("AGENTS.md", VALID_AGENTS),
+                (BASELINE_REL, "# e\n"),
+                ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+                ("crates/demo/src/leaf.rs", body),
+            ]);
+            run_arch_audit(&repo.0, false).map_err(|errs| errs.join("\n"))
+        };
+        for noted in [
+            "fn f() {\n    // SAFETY: the handle is open.\n    unsafe { g() }\n}\n",
+            "fn f() {\n    // SAFETY: the handle is open\n    // and stays so.\n    let x = unsafe { g() };\n}\n",
+            "// SAFETY: it holds no pointer.\nunsafe impl Send for S {}\n",
+            "// An unsafe { } in a comment.\nunsafe extern \"system\" fn f() {}\nunsafe fn g() {}\nunsafe extern \"C\" { fn h(); }\nunsafe trait T {}\nstruct r#unsafe { x: u8 }\n",
+            "#[cfg(test)]\nmod t { fn f() { unsafe { g() } } }\n",
+            "macro_rules! m {\n    () => {\n        // SAFETY: inside macro body.\n        unsafe { g() }\n    };\n}\n",
+            "macro_rules! m {\n    // SAFETY: above single-line arm.\n    () => unsafe { g() };\n}\n",
+            "// SAFETY: holds no pointer.\n#[cfg(windows)]\nunsafe impl Send for S {}\n",
+            "// SAFETY: holds no pointer.\n#[cfg(windows)]\n#[allow(dead_code)]\nunsafe impl Send for S {}\n",
+            "fn f() {\n    // SAFETY: pointer is valid.\n    #[allow(unused_unsafe)]\n    unsafe { g() }\n}\n",
+            "fn f() -> i32 {\n    // SAFETY: valid return.\n    return unsafe { g() };\n}\n",
+            "fn f() -> i32 {\n    // SAFETY: valid return.\n    return\n        unsafe { g() };\n}\n",
+            "fn f(x: i32) -> i32 {\n    match x {\n        // SAFETY: valid arm.\n        0 => unsafe { g() },\n        // SAFETY: wrapped arm.\n        _ =>\n            unsafe { h() },\n    }\n}\n",
+            "// SAFETY: holds no pointer.\n/// Doc on S.\nunsafe impl Send for S {}\n",
+            "/// Doc on S.\n// SAFETY: holds no pointer.\nunsafe impl Send for S {}\n",
+        ] {
+            assert_eq!(audit(noted), Ok(()), "{noted}");
+        }
+        for (bare, n) in [
+            ("fn f() { unsafe { g() } }\n", 1),
+            ("// SAFETY: for f alone.\nfn f() {\n    unsafe { g() }\n}\n", 1),
+            ("fn f() {\n    // SAFETY: the first.\n    unsafe { g() };\n    unsafe { g() };\n}\nunsafe impl Send for S {}\n", 2),
+            ("macro_rules! m {\n    () => { unsafe { g() } };\n}\n", 1),
+            ("// SAFETY: only on macro_rules.\nmacro_rules! m {\n    () => { unsafe { g() } };\n}\n", 1),
+            ("fn f() {\n    unsafe { g() }; // SAFETY: trailing\n    unsafe { h() };\n}\n", 2),
+            ("/// SAFETY: doc comment alone.\nunsafe impl Send for S {}\n", 1),
+            ("//! SAFETY: inner doc comment.\nunsafe impl Send for S {}\n", 1),
+            ("/** SAFETY: block doc comment. */\nunsafe impl Send for S {}\n", 1),
+            ("fn f() {\n    // SAFETY: separated by blank line.\n\n    unsafe { g() }\n}\n", 1),
+            ("fn f() {\n    // SAFETY: first statement only.\n    unsafe { g() }; unsafe { h() };\n}\n", 1),
+        ] {
+            let errs = audit(bare).unwrap_err();
+            assert!(errs.contains(&format!("unsafe:crates/demo/src/leaf.rs = {n} (baseline 0)")), "{errs}");
+        }
     }
 
     #[test]

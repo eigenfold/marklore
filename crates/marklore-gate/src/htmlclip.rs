@@ -161,6 +161,9 @@ fn write_windows_html_clipboard(html_fragment: &str, plain_text: &str) -> bool {
     }
 
     unsafe fn alloc_bytes(bytes: &[u8]) -> *mut c_void {
+        // SAFETY: `GlobalAlloc(GMEM_MOVEABLE, bytes.len())` allocates at least `bytes.len()` bytes;
+        // `ptr` is non-null while locked, so copying `bytes.len()` bytes stays in bounds. On lock
+        // failure `h` is freed before returning null; otherwise ownership returns unlocked to caller.
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
             if h.is_null() {
@@ -187,6 +190,9 @@ fn write_windows_html_clipboard(html_fragment: &str, plain_text: &str) -> bool {
     let text_bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
 
     let fmt_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    // SAFETY: `fmt_name` is NUL-terminated UTF-16 outliving the call. Each `HGLOBAL` from `alloc_bytes`
+    // transfers to Windows on a non-null `SetClipboardData` return, or is freed via `GlobalFree` otherwise.
+    // `CloseClipboard` runs on every path after `OpenClipboard` succeeds.
     unsafe {
         let cf_html = RegisterClipboardFormatW(fmt_name.as_ptr());
         if cf_html == 0 || OpenClipboard(null_mut()) == 0 {
@@ -246,6 +252,9 @@ fn read_windows_html_clipboard() -> Option<String> {
     }
 
     let fmt_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    // SAFETY: `fmt_name` is NUL-terminated UTF-16 outliving the call. After `OpenClipboard` succeeds,
+    // `h` stays owned by the clipboard; `ptr` is valid for `GlobalSize(h)` bytes while locked until
+    // `GlobalUnlock(h)` runs, and `CloseClipboard` runs before returning.
     unsafe {
         let cf_html = RegisterClipboardFormatW(fmt_name.as_ptr());
         if cf_html == 0 || OpenClipboard(null_mut()) == 0 {

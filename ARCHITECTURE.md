@@ -119,6 +119,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 | State owners (spread, fields, foreign writes) | `scripts/arch-check.sh` |
 | Side effects (disk writes in UI code) | `scripts/arch-check.sh`, `cargo xwin clippy --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods -D clippy::await_holding_lock` |
 | `unsafe` only in modules a crate root allows by name | `[workspace.lints]` in `Cargo.toml`, `crates/marklore-core/tests/arch_audit.rs` |
+| Every `unsafe` block or impl has a `// SAFETY:` comment above it saying what makes it sound | `crates/marklore-core/tests/arch_audit.rs` |
 | No lock held across an `await` | `clippy::await_holding_lock` in the same clippy command |
 | No `dbg!`, `todo!` or `unimplemented!` left in | `crates/marklore-core/tests/arch_audit.rs` |
 | File budgets | `scripts/arch-check.sh` |
