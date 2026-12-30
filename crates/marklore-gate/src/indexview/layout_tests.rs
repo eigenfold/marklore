@@ -1367,24 +1367,12 @@ mod suite {
             ("new.md", "# New\n"),
         ], true);
         let _cleanup = RemoveDirOnDrop(root.clone());
-        let index_path = root.join("_目录.md");
         let new_path = root.join("new.md");
         type_title_text(vcx, &ed, "Alpha", "Beta");
-        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let _watch = vcx.update(|_, cx| {
-            let (steps, shell) = (steps.clone(), shell.clone());
-            cx.observe(&ed, move |ed, cx| {
-                let told = shell.read(cx).toast.as_ref().map(|t| t.message.clone());
-                let e = ed.read(cx);
-                steps.borrow_mut().push(format!(
-                    "written {:?} saved {:?} title {} dirty {} replaceable {} blocked {} told {told:?}",
-                    e.written_text(), e.saved_text(), e.title_edit().is_some(), e.is_dirty(),
-                    e.may_replace_from_outside(cx), e.blocks_tree_patch(cx),
-                ));
-            })
-        });
         vcx.update(|w, cx| {
             let id = ed.entity_id();
+            // The repair dialog names the note by the page's own path.
+            let index_path = ed.read(cx).file.clone();
             shell.update(cx, |s, cx| {
                 s.enqueue_tree_op(
                     crate::treedialogs::TreeOpJob::BacklinkRepair {
@@ -1412,8 +1400,9 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.title_edit().is_none());
             assert!(!e.has_changes());
+            assert_eq!(e.written_text(), "- [Beta](Beta.md)\n\nSee [Broken](new.md)\n");
             if let Some(toast) = &shell.read(cx).toast {
-                assert!(!toast.message.contains("冲突"), "{}: {:?}", toast.message, steps.borrow());
+                assert!(!toast.message.contains("冲突"), "{}", toast.message);
             }
         });
     }
