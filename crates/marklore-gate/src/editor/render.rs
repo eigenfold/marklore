@@ -425,6 +425,7 @@ impl Editor {
                 }
                 let hints = self.estimate_note_heights(0..self.doc.blocks.len());
                 self.modes.estimated_list_w = self.live_list_width(None);
+                self.modes.estimated_page_h = self.viewport_height(None);
                 crate::scrollbar::replace_item_height_hints(&self.list, hints);
             }
             Some(range) => {
@@ -798,7 +799,7 @@ impl Editor {
 
     pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
         if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
-            Self::bottom_pad_for_viewport(self.viewport_h)
+            Self::bottom_pad_for_viewport(self.viewport_height(None))
         } else {
             px(0.0)
         }
@@ -1574,11 +1575,17 @@ impl Render for Editor {
                                             };
                                             let list_w_changed = (width - prev_last).abs() > 0.5;
                                             let est_w_changed = !is_index && pre.read(cx).usable_width_changed(prev_est, width);
-                                            if list_w_changed || est_w_changed {
+                                            let est_h_changed = !is_index && {
+                                                let ed = pre.read(cx);
+                                                (ed.viewport_height(None) - ed.modes.estimated_page_h).abs() > 0.5
+                                            };
+                                            if list_w_changed || est_w_changed || est_h_changed {
                                                 pre.update(cx, |e, _| {
                                                     e.last_list_w = width;
                                                     if est_w_changed {
                                                         crate::diagram_view::clear_editor_host_widths(pre.entity_id());
+                                                    }
+                                                    if est_w_changed || est_h_changed {
                                                         e.reestimate_rows(None, false);
                                                     } else {
                                                         if !is_index {

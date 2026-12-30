@@ -212,6 +212,9 @@ pub struct ModeState {
     pub(crate) width_follow_up: bool,
     /// The list width last used for off-screen row height estimates.
     pub(crate) estimated_list_w: f32,
+    /// The page height last used for them: diagrams, folded code and the space
+    /// under the last row depend on it.
+    pub(crate) estimated_page_h: f32,
     pub(crate) source_focus: Option<gpui::FocusHandle>,
     pub(crate) source_list: Option<gpui::ListState>,
     pub(crate) source_toolbar: Cell<(usize, bool)>,
@@ -272,6 +275,7 @@ impl Default for ModeState {
             window_live_resize: Cell::new(false),
             width_follow_up: false,
             estimated_list_w: 0.0,
+            estimated_page_h: 0.0,
             source_focus: None,
             source_list: None,
             source_toolbar: Cell::new((0, false)),
