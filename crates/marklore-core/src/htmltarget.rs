@@ -11,7 +11,6 @@ use std::ops::Range;
 use crate::doc::Document;
 use crate::edit::Step;
 use crate::model::{Block, Inline, RawKind};
-use crate::quote::MAX_QUOTE_DEPTH;
 use crate::rawview::{self, RawView};
 use crate::slug::{walk_block, walk_blocks};
 
@@ -169,11 +168,10 @@ pub fn for_each_block_target(block: &Block, f: &mut dyn FnMut(HtmlTarget)) {
     block_targets(block, 0, f);
 }
 
-/// `depth` counts the quotes around `block` inside a quote kept as source: at
-/// [`MAX_QUOTE_DEPTH`] a further quote or HTML block is shown as source, as
-/// the drawing does (`rawview`), and holds no element.
+/// `depth` says how deep `block` stands inside a quote kept as source: what
+/// the drawing shows as source there (`rawview::raw_depth`) holds no element.
 fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
-    if depth >= MAX_QUOTE_DEPTH && matches!(block, Block::Raw { kind: RawKind::Quote | RawKind::Html, .. }) {
+    if matches!(block, Block::Raw { kind, .. } if rawview::raw_depth(*kind, depth).is_none()) {
         return;
     }
     let source = match block {

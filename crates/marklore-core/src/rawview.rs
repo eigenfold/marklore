@@ -105,14 +105,24 @@ pub enum RawView {
 /// Parses a `Block::Raw` into its visual drawing representation.
 /// Unsupported HTML constructs and `RawKind::Other` yield `RawView::Fallback`.
 pub fn parse(kind: RawKind, source: &str) -> RawView {
-    parse_with_fold_tags(kind, source).0
+    parse_with_fold_tags(kind, source, None).0
 }
 
-fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usize>>) {
+/// How deep the drawing of a raw block goes that stands `depth` deep: a level
+/// for each quote and each raw block around it. `None` for one nested too
+/// deep, which is shown as its source.
+pub(crate) fn raw_depth(kind: RawKind, depth: usize) -> Option<usize> {
+    let source = depth >= crate::quote::MAX_QUOTE_DEPTH && matches!(kind, RawKind::Quote | RawKind::Html);
+    (!source).then_some(depth + 1)
+}
+
+/// [`parse`] and, for a raw block drawn `depth` deep, the opening tags of the
+/// folds its drawing shows.
+fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (RawView, Vec<Range<usize>>) {
     match kind {
         RawKind::Table => (parse_table(source).map_or(RawView::Fallback, RawView::Table), Vec::new()),
         RawKind::Quote => {
-            let (blocks, tags) = parse_quote_with_tags(source);
+            let (blocks, tags) = parse_quote_with_tags(source, depth);
             (RawView::Quote(blocks), tags)
         }
         RawKind::Code => {
@@ -135,7 +145,7 @@ fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usiz
                     let mut out_cols = Vec::with_capacity(cols.len());
                     let mut tags = Vec::new();
                     for (c, body) in cols.into_iter().zip(bodies) {
-                        let (blocks, ct) = read::parse_blocks_with_fold_tags(&source[body.clone()], 0);
+                        let (blocks, ct) = read::parse_blocks_in_raw(&source[body.clone()], depth);
                         tags.extend(ct.into_iter().map(|r| body.start + r.start..body.start + r.end));
                         out_cols.push((c.width, blocks));
                     }
@@ -348,15 +358,18 @@ fn parse_table(source: &str) -> Option<TableView> {
 
 /// Strips one blockquote prefix layer (`>` plus at most one optional space/tab) per line
 /// and re-parses inner content with `marklore_core::read`, returning opening `<details>` tag
-/// spans mapped back into `source`.
-fn parse_quote_with_tags(source: &str) -> (Vec<Block>, Vec<Range<usize>>) {
+/// spans mapped back into `source` for one drawn `depth` deep.
+fn parse_quote_with_tags(source: &str, depth: Option<usize>) -> (Vec<Block>, Vec<Range<usize>>) {
     let source = source.split('\0').next().unwrap_or(source);
     let inner = crate::quote::quote_inner(source, 0);
     if inner.trim().is_empty() {
         return (Vec::new(), Vec::new());
     }
+    let (blocks, tags) = read::parse_blocks_in_raw(&inner, depth);
+    if tags.is_empty() {
+        return (blocks, tags);
+    }
     let places = crate::quote::quote_places(source, &inner, 0);
-    let (blocks, tags) = read::parse_blocks_with_fold_tags(&inner, 0);
     let mapped = tags.into_iter().map(|r| crate::quote::quote_range(&places, r).unwrap_or(0..0)).collect();
     (blocks, mapped)
 }
@@ -2291,12 +2304,11 @@ impl TextWalk {
                     && let Some((images, _)) = crate::imglayout::html_image_line_inlines(source)
                 {
                     self.text(Flat::from_inlines(&images), para_kind, None, false);
-                } else if depth >= crate::quote::MAX_QUOTE_DEPTH && matches!(kind, RawKind::Quote | RawKind::Html) {
-                    // Nested too deep: shown as its source, which its text here
-                    // tells the drawing.
-                    self.code(source, None);
+                } else if let Some(depth) = raw_depth(*kind, depth) {
+                    self.raw(*kind, source, depth);
                 } else {
-                    self.raw(*kind, source, depth + 1);
+                    // Its text here tells the drawing that it is shown as source.
+                    self.code(source, None);
                 }
             }
         }
@@ -2304,7 +2316,7 @@ impl TextWalk {
 
     fn raw(&mut self, kind: RawKind, source: &str, depth: usize) {
         let view = if self.tag_stream.is_none() {
-            let (view, tags) = parse_with_fold_tags(kind, source);
+            let (view, tags) = parse_with_fold_tags(kind, source, Some(depth));
             self.tag_stream = Some(tags.into_iter());
             view
         } else {
@@ -2411,7 +2423,7 @@ pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize
             _ => {}
         }
     }
-    let (view, tags) = parse_with_fold_tags(RawKind::Html, source);
+    let (view, tags) = parse_with_fold_tags(RawKind::Html, source, Some(1));
     let mut out = HashMap::new();
     if let RawView::Html(blocks) = view {
         let mut path = base.clone();
@@ -2421,8 +2433,8 @@ pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize
     out
 }
 
-/// Reads the texts of a raw block.
-fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
+/// Reads the texts of a raw block drawn `depth` deep (`raw_depth`).
+pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
     let mut walk = TextWalk {
         texts: Vec::new(),
         folds: HashMap::new(),
@@ -2433,7 +2445,7 @@ fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
         noted: Some(TextPath::top(0)),
         notes: HashMap::new(),
     };
-    walk.raw(kind, source, 1);
+    walk.raw(kind, source, depth);
     let selectable = walk.texts.iter().filter(|(_, selectable)| *selectable).count();
     let image_line = (kind == RawKind::Html)
         .then(|| crate::imglayout::html_image_line_align(source))
@@ -2466,7 +2478,7 @@ pub fn raw_texts_cached(kind: RawKind, source: &str) -> Rc<RawTexts> {
         if let Some(hit) = cache.borrow().get(&read_as).and_then(|read| read.get(source)) {
             return Rc::clone(hit);
         }
-        let texts = Rc::new(raw_texts(kind, source));
+        let texts = Rc::new(raw_texts(kind, source, 1));
         let mut cache = cache.borrow_mut();
         if cache.values().map(HashMap::len).sum::<usize>() >= 256 {
             cache.clear();
@@ -2851,7 +2863,7 @@ mod tests {
 
     /// The texts of an HTML block a selection takes.
     fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
-        raw_texts(RawKind::Html, source).slots
+        raw_texts(RawKind::Html, source, 1).slots
     }
 
     #[test]
@@ -2859,7 +2871,7 @@ mod tests {
         // The list has the whole block read by the other of the two readers of HTML.
         for after in ["<p>After</p>", "<ul><li>After</li></ul>"] {
             for (tag, open) in [("<details open/>", true), ("<details/>", false)] {
-                let texts = raw_texts(RawKind::Html, &format!("{tag}\n{after}"));
+                let texts = raw_texts(RawKind::Html, &format!("{tag}\n{after}"), 1);
                 assert_eq!(texts.fold_count(), 1, "{tag}{after}");
                 let [summary, body] = texts.slots.as_slice() else { panic!("two texts: {tag}{after}") };
                 assert_eq!(summary.flat.text, "Details");
@@ -2868,6 +2880,23 @@ mod tests {
                 assert!(body.enclosing_details.is_empty(), "{tag}{after}");
             }
         }
+    }
+
+    /// Past `MAX_QUOTE_DEPTH` a quote or HTML is drawn as its source: a fold in
+    /// it is no fold there, and must not take the tag of the next one.
+    #[test]
+    fn a_fold_shown_as_source_in_deep_quotes_leaves_the_next_fold_its_tag() {
+        const FOLD: &str = "<details><summary>In</summary>x</details>";
+        for quotes in [crate::quote::MAX_QUOTE_DEPTH, crate::quote::MAX_QUOTE_DEPTH + 2, 300] {
+            let source = format!("{}{FOLD}\n>\n> <details open><summary>Next</summary>y</details>", "> ".repeat(quotes));
+            let texts = raw_texts(RawKind::Quote, &source, 1);
+            assert_eq!(texts.fold_count(), 1, "{quotes}");
+            assert_eq!(&source[texts.fold_tag(0).unwrap()], "<details open>", "{quotes}");
+        }
+        let source = format!("> > {FOLD}\n>\n> <details open><summary>Next</summary>y</details>");
+        let texts = raw_texts(RawKind::Quote, &source, 1);
+        let tags: Vec<&str> = texts.fold_tags().iter().map(|r| &source[r.clone()]).collect();
+        assert_eq!(tags, ["<details>", "<details open>"]);
     }
 
     #[test]
