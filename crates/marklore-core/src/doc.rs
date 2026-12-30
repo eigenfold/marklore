@@ -642,8 +642,8 @@ fn pair_raw_inner_batch(
     let mut code_matched: Vec<Option<usize>> = vec![None; old_codes.len()];
     let mut code_used: Vec<bool> = vec![false; new_codes.len()];
 
-    let mut code_old_lists = Vec::with_capacity(paired_roots.len() + all_paired_folds.len());
-    let mut code_new_lists = Vec::with_capacity(paired_roots.len() + all_paired_folds.len());
+    let mut code_old_lists: Vec<Vec<usize>> = Vec::with_capacity(paired_roots.len() + all_paired_folds.len());
+    let mut code_new_lists: Vec<Vec<usize>> = Vec::with_capacity(paired_roots.len() + all_paired_folds.len());
     for &(or, nr) in paired_roots {
         code_old_lists.push(
             old_codes

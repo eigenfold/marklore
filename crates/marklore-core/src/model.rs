@@ -48,7 +48,7 @@ impl std::hash::Hash for TransientId {
 /// `Block::Raw` (`RawKind::Html | RawKind::Quote`), carried on the block itself
 /// so undo history restores them directly and drops them when evicted.
 /// Ignored by structural `PartialEq` and `Hash` and never saved to disk.
-#[derive(Debug, Clone, Default, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct RawInner(pub(crate) Option<std::sync::Arc<RawInnerIds>>);
 
 #[derive(Debug, Clone)]
@@ -113,6 +113,8 @@ impl PartialEq for RawInner {
         true
     }
 }
+
+impl Eq for RawInner {}
 
 impl std::hash::Hash for RawInner {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
