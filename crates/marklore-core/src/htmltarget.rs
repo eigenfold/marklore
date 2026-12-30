@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::doc::Document;
+use crate::edit::Step;
 use crate::model::{Block, Inline, RawKind};
 use crate::quote::MAX_QUOTE_DEPTH;
 use crate::rawview::{self, RawView};
@@ -168,9 +169,13 @@ pub fn for_each_block_target(block: &Block, f: &mut dyn FnMut(HtmlTarget)) {
     block_targets(block, 0, f);
 }
 
-/// `depth` counts the quotes kept as source around `block`: past
-/// [`MAX_QUOTE_DEPTH`] they are shown as source and hold no element.
+/// `depth` counts the quotes around `block` inside a quote kept as source: at
+/// [`MAX_QUOTE_DEPTH`] a further quote or HTML block is shown as source, as
+/// the drawing does (`rawview`), and holds no element.
 fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
+    if depth >= MAX_QUOTE_DEPTH && matches!(block, Block::Raw { kind: RawKind::Quote | RawKind::Html, .. }) {
+        return;
+    }
     let source = match block {
         Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
             return for_each_inline_target(inlines, f);
@@ -184,10 +189,11 @@ fn block_targets(block: &Block, depth: usize, f: &mut dyn FnMut(HtmlTarget)) {
                         for_each_inline_target(cell, f);
                     }
                 }
-                RawView::Quote(blocks) if depth < MAX_QUOTE_DEPTH => {
+                RawView::Quote(blocks) => {
                     for block in &blocks {
-                        walk_block(block, 0, |_, inner, _| {
-                            block_targets(inner, depth + 1, f);
+                        walk_block(block, 0, |path, inner, _| {
+                            let quotes = path.steps.iter().filter(|s| matches!(s, Step::Quote(_))).count();
+                            block_targets(inner, depth + 1 + quotes, f);
                             None::<()>
                         });
                     }

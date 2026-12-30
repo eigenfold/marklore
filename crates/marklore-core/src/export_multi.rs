@@ -19,7 +19,7 @@ use crate::export::{
     skip_event, with_export_events,
 };
 use crate::htmltarget::ExportedTargets;
-use crate::slug::{HeadingTable, heading_text};
+use crate::slug::{HeadingTable, heading_text_with_image_alt};
 
 #[path = "export_folder.rs"]
 mod export_folder;
@@ -168,9 +168,9 @@ impl NoteTitleSource {
     }
 }
 
-/// The text of the heading that is the note's title, `None` without one. A
-/// title that is only a picture has no text of its own: `Some("")`. One with
-/// nothing in it names no note.
+/// The text of the heading that is the note's title, a picture read as its
+/// description, `None` without one. A title that is only a picture without a
+/// description is `Some("")`. One with nothing in it names no note.
 fn leading_title(doc: &crate::Document) -> Option<String> {
     fn shows_picture(inlines: &[Inline]) -> bool {
         inlines.iter().any(|i| match i {
@@ -182,7 +182,8 @@ fn leading_title(doc: &crate::Document) -> Option<String> {
     let Block::Heading { content, .. } = &doc.blocks[title_block_index(doc)?].block else {
         return None;
     };
-    let text = heading_text(content).trim().to_string();
+    let text = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || heading_text_with_image_alt(content));
+    let text = text.trim().to_string();
     (!text.is_empty() || shows_picture(content)).then_some(text)
 }
 

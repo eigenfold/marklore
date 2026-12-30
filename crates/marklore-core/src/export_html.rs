@@ -2857,6 +2857,9 @@ pub(super) fn render_columns(
 mod tests {
     use super::super::{ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document};
 
+    /// How deep the notes nest that must export on a test thread's stack.
+    const DEEP: usize = 300;
+
     fn article_of(md: &str) -> String {
         let opts = ExportOptions { name: "sample.md".to_string(), ..Default::default() };
         let html = export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
@@ -3756,21 +3759,29 @@ mod tests {
     }
 
     #[test]
-    fn deep_nesting_exports_without_stack_overflow() {
-        let n = 300;
+    fn deep_quotes_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_q: String = (1..=n).map(|d| format!("{}a\n", "> ".repeat(d))).collect();
         assert_eq!(
             article_of(&deep_q),
             format!("<article>{}{}", "<blockquote>\n<p>a</p>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn a_tag_in_deep_quotes_exports_without_stack_overflow() {
+        let n = DEEP;
         let prefix = "> ".repeat(n);
         let deep_q_tag = format!("{prefix}Hello <span\n{prefix}title=\"a\">world</span>\n");
         assert_eq!(
             article_of(&deep_q_tag),
             format!("<article>{}<p>Hello <span title=\"a\">world</span></p>\n{}", "<blockquote>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn deep_lists_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_l: String = (0..n).map(|d| format!("{}- a\n", "  ".repeat(d))).collect();
         let expected_l = format!(
             "<article>{}<ul>\n<li>a</li>\n</ul>\n{}",
@@ -3778,7 +3789,11 @@ mod tests {
             "</li>\n</ul>\n".repeat(n - 1),
         );
         assert_eq!(article_of(&deep_l), expected_l);
+    }
 
+    #[test]
+    fn deep_html_exports_without_stack_overflow() {
+        let n = DEEP;
         let deep_div = format!("{}leaf\n", "<div>".repeat(n));
         assert_eq!(article_of(&deep_div), format!("<article>{}leaf\n{}", "<div>".repeat(n), "</div>\n".repeat(n)));
 
