@@ -29,11 +29,10 @@ pub(crate) use login::{BACKGROUND_ARG, LoginStatus};
 #[path = "desktop_portable.rs"]
 mod portable;
 #[cfg(test)]
-pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, resolve_mcp_env_dir};
+pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, RetryChoice, resolve_mcp_env_dir};
 pub(crate) use portable::{
-    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, RetryChoice,
-    documents_dir, exe_dir, info as data_dir_info, init as init_data,
-    path as data_path,
+    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, documents_dir,
+    exe_dir, info as data_dir_info, init as init_data, path as data_path,
 };
 
 #[path = "desktop_startup.rs"]
@@ -1010,6 +1009,7 @@ pub trait DesktopOs {
     fn launch_open_as(&mut self, sample_path: &Path) -> Result<(), String>;
     fn set_jump_list(&mut self, app_id: &str, category: &str, items: &[JumpListItem]) -> Result<(), String>;
     fn clear_jump_list(&mut self, app_id: &str) -> Result<(), String>;
+    #[cfg(any(feature = "shot", test))]
     fn format_log(&self) -> Vec<String> {
         Vec::new()
     }
@@ -1042,6 +1042,7 @@ impl RecordingOs {
         name.unwrap_or("").to_string()
     }
 
+    #[cfg(any(feature = "shot", test))]
     fn format_reg_op(op: &RegOp) -> String {
         match op {
             RegOp::Set { key, name, kind, data } => {
@@ -1171,6 +1172,7 @@ impl DesktopOs for RecordingOs {
         Ok(())
     }
 
+    #[cfg(any(feature = "shot", test))]
     fn format_log(&self) -> Vec<String> {
         self.ops
             .iter()

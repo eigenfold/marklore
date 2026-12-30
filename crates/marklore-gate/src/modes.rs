@@ -13,11 +13,13 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EntityInputHandler, InteractiveElement, KeyBinding,
-    ListOffset, MouseButton, Window, actions, canvas, div, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, KeyBinding, ListOffset, MouseButton,
+    Window, actions, canvas, div, px,
 };
 #[cfg(feature = "shot")]
-use gpui::{AnyWindowHandle, Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
+use gpui::{
+    AnyWindowHandle, EntityInputHandler, Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput,
+};
 use marklore_core::Document;
 use marklore_core::i18n::t;
 pub use marklore_core::srcmap::slot_offsets;

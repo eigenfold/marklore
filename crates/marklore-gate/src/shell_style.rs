@@ -680,7 +680,7 @@ pub(crate) mod elevation {
     }
 }
 
-/// Chrome durations, easings, and interaction delays (`DESIGN.md` §9 & §11).
+/// Chrome durations and interaction delays (`DESIGN.md` §9 & §11); the easings are in `motion.rs`.
 pub(crate) mod motion {
     use super::*;
 
@@ -693,13 +693,6 @@ pub(crate) mod motion {
     pub const FAST: Duration = Duration::from_millis(FAST_MS);
     pub const BASE: Duration = Duration::from_millis(BASE_MS);
     pub const SLOW: Duration = Duration::from_millis(SLOW_MS);
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct CubicBezier(pub f32, pub f32, pub f32, pub f32);
-
-    pub const EASE_GEOMETRY: CubicBezier = CubicBezier(0.22, 1.0, 0.36, 1.0);
-    #[expect(dead_code, reason = "the ease-out of DESIGN.md §9; `motion.rs` draws with its own `EASE_OUT`")]
-    pub const EASE_OPACITY: CubicBezier = CubicBezier(0.0, 0.0, 0.58, 1.0);
 
     pub const TOOLTIP_HOVER_MS: u64 = 500;
     pub const INFO_TOOLTIP_HOVER_MS: u64 = 300;
@@ -902,7 +895,7 @@ pub(crate) mod winchrome {
     pub const GROUP_ML: f32 = space::S1;
     pub const GROUP_PL: f32 = space::S1;
     pub const GROUP_BORDER: f32 = 1.0;
-    #[cfg(feature = "shot")]
+    #[cfg(any(feature = "shot", test))]
     pub const TOP_RESIZE_FRAME_PX: f32 = 8.0;
     #[cfg(target_os = "macos")]
     pub const MACOS_TRAFFIC_LIGHT_X: f32 = 14.0;

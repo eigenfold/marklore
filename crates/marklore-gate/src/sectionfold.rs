@@ -2963,7 +2963,7 @@ mod tests {
         for k in 0..motion::FOLD_BULK_LIMIT {
             src.push_str(&format!("### Child {k}\n\np{k}\n\n"));
         }
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
             cx.set_reduce_motion(false);
             let ed = crate::editor::state_tests::test_editor("Note.md".into(), &src, cx);

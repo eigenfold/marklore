@@ -751,6 +751,7 @@ impl NotePeek {
         self.preview_size
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn title(&self) -> &str {
         &self.title
     }
@@ -760,6 +761,7 @@ impl NotePeek {
         &self.path_label
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn status(&self) -> &str {
         &self.status
     }
@@ -802,6 +804,7 @@ impl NotePeek {
         self.card_focus.is_focused(window)
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn active_path(&self) -> Option<&Path> {
         self.active_path.as_deref()
     }

@@ -16,10 +16,12 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler, FocusHandle,
-    Focusable, Hsla, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, Pixels, SharedString,
-    Stateful, Window, actions, canvas, div, point, px, relative,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, KeyBinding,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, SharedString, Stateful, Window, actions,
+    canvas, div, point, px, relative,
 };
+#[cfg(feature = "shot")]
+use gpui::EntityInputHandler;
 use marklore_core::Document;
 use marklore_core::edit::{Caret, FM_TITLE_SLOT, Flat, TextPath};
 use marklore_core::properties::{

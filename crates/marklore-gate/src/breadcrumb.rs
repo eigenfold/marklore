@@ -2086,7 +2086,7 @@ mod tests {
         let alpha_c = alpha.clone();
         let beta_c = beta.clone();
         let other_c = other_dir.clone();
-        vcx.update(|w, cx| {
+        vcx.update(|_, cx| {
             ed.update(cx, |e, cx| {
                 let data = BreadcrumbData {
                     root_name: "Vault".into(),

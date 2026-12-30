@@ -45,7 +45,6 @@ pub enum Icon {
     FoldCollapse,
     Settings,
     Eye,
-    Sidebar,
     Plus,
     Calendar,
     Clock,
@@ -77,7 +76,6 @@ pub enum Icon {
     Strike,
     Code,
     Info,
-    Expand,
     Home,
     Details,
     Footnote,
@@ -97,7 +95,8 @@ macro_rules! svg_icon {
 }
 
 impl Icon {
-    pub const ALL: [Self; 70] = [
+    #[cfg(any(feature = "shot", test))]
+    pub const ALL: [Self; 68] = [
         Self::InlineMath,
         Self::MathBlock,
         Self::Rule,
@@ -130,7 +129,6 @@ impl Icon {
         Self::FoldCollapse,
         Self::Settings,
         Self::Eye,
-        Self::Sidebar,
         Self::Plus,
         Self::Calendar,
         Self::Clock,
@@ -162,7 +160,6 @@ impl Icon {
         Self::Strike,
         Self::Code,
         Self::Info,
-        Self::Expand,
         Self::Home,
         Self::Details,
         Self::Footnote,
@@ -204,7 +201,6 @@ impl Icon {
             Self::FoldCollapse => "foldCollapse",
             Self::Settings => "settings",
             Self::Eye => "eye",
-            Self::Sidebar => "sidebar",
             Self::Plus => "plus",
             Self::Calendar => "calendar",
             Self::Clock => "clock",
@@ -236,7 +232,6 @@ impl Icon {
             Self::Strike => "strike",
             Self::Code => "code",
             Self::Info => "info",
-            Self::Expand => "expand",
             Self::Home => "home",
             Self::Details => "details",
             Self::Footnote => "footnote",
@@ -279,7 +274,6 @@ impl Icon {
             Self::FoldCollapse => svg_icon!(r#"<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 12h6"/>"#),
             Self::Settings => svg_icon!(r#"<path d="M4 7h2M12 7h8M4 17h8M18 17h2"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>"#),
             Self::Eye => svg_icon!(r#"<path d="M2.5 12c2.6-4.5 5.7-6.8 9.5-6.8s6.9 2.3 9.5 6.8c-2.6 4.5-5.7 6.8-9.5 6.8S5.1 16.5 2.5 12Z"/><circle cx="12" cy="12" r="3"/>"#),
-            Self::Sidebar => svg_icon!(r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M5.7 8h.6m-.6 4h.6m-.6 4h.6"/>"#),
             Self::Plus => svg_icon!(r#"<path d="M12 5v14M5 12h14"/>"#),
             Self::Calendar => svg_icon!(r#"<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4m8-4v4"/>"#),
             Self::Clock => svg_icon!(r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#),
@@ -311,7 +305,6 @@ impl Icon {
             Self::Strike => svg_icon!(r#"<path d="M5 12h14M16 7.5C15.5 6 14 5 12 5c-2.5 0-4 1.3-4 3 0 3.2 8 2.4 8 6.5 0 2-1.8 3.5-4.2 3.5-2.2 0-3.8-1-4.3-2.5"/>"#),
             Self::Code => svg_icon!(r#"<path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 5l-4 14"/>"#),
             Self::Info => svg_icon!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 11.5v5"/><circle cx="12" cy="8" r="0.9" fill="black" stroke="none"/>"#),
-            Self::Expand => svg_icon!(r#"<path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6"/>"#),
             Self::Home => svg_icon!(r#"<path d="M3 10.5 12 3l9 7.5M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5M9.5 21v-6.5h5V21"/>"#),
             Self::Details => svg_icon!(r#"<path d="m4 7 4 3-4 3V7ZM11 10h9M8 15h12M8 19h8"/>"#),
             Self::Footnote => svg_icon!(r#"<path d="M4 9h9M17.5 4.5v6M16 5.8 17.5 4.5M16 10.5h3M4 15.5h16M4 19.5h10"/>"#),

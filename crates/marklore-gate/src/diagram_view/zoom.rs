@@ -17,7 +17,7 @@ use super::{
     record_paint_state, request_compile,
 };
 #[cfg(feature = "shot")]
-use super::{Lookup, Outcome, lookup_compiled};
+use super::{Outcome, known_or_text};
 use crate::diagram::{self, CompileKey, Fit};
 use crate::editor::Editor;
 use crate::icons::Icon;
@@ -587,9 +587,12 @@ pub(crate) fn diagram_ctrl_wheel_step(
     let takes_plain = diagram_takes_scroll(&bodies, body_b.center(), false);
     let fit_scale = ent.read(cx).diagram_info_inputs(n)
         .ok()
-        .and_then(|(src, fpx, iw, vh, _)| match lookup_compiled(&src, fpx, iw) {
-            Lookup::Ready(Outcome::Drawn(c)) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
-            _ => None,
+        .and_then(|(src, fpx, iw, vh, _)| {
+            let key = CompileKey::new(&src, crate::theme::current(), fpx, iw);
+            match known_or_text(key, &src) {
+                Some(Ok(Outcome::Drawn(c))) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
+                _ => None,
+            }
         })
         .unwrap_or(1.0);
     inline_zoom_step(ent, path, fit_scale, dir, cx);

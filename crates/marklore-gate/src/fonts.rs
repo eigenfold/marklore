@@ -376,11 +376,6 @@ impl FontStore {
         .detach();
         cx.notify();
     }
-
-    #[cfg(test)]
-    pub(crate) fn has_active(&self) -> bool {
-        !self.active.is_empty()
-    }
 }
 
 fn decompress_font(name: &str, compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {

@@ -12,10 +12,10 @@ pub use viewer::{Viewer, bind_keys};
 #[cfg(feature = "shot")]
 pub(crate) use viewer::viewer_shot_bounds;
 #[cfg(feature = "shot")]
-pub(crate) use zoom::{diagram_ctrl_wheel_step, set_inline_zoom};
+pub(crate) use zoom::diagram_ctrl_wheel_step;
 pub(crate) use zoom::{diagram_takes_scroll, error_height, inline_zoom, with_error};
 #[cfg(all(test, feature = "shot"))]
-pub(crate) use zoom::inline_scroll_x;
+pub(crate) use zoom::{inline_scroll_x, set_inline_zoom};
 
 use std::cell::RefCell;
 #[cfg(any(feature = "shot", test))]
@@ -978,8 +978,8 @@ pub(super) fn record_paint_state(
     _picture: Option<DiagramPicture>,
 ) {}
 
-#[cfg(any(feature = "shot", test))]
-pub(super) enum Lookup {
+#[cfg(test)]
+enum Lookup {
     NotDiagram,
     Ready(Outcome),
     Pending {
@@ -1002,8 +1002,8 @@ struct CompileJobResult {
 }
 
 /// Non-blocking cache lookup for layout: never runs the Ondine compiler on the UI thread.
-#[cfg(any(feature = "shot", test))]
-pub(super) fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup {
+#[cfg(test)]
+fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup {
     let key = CompileKey::new(raw, crate::theme::current(), font_px, max_width);
     let text = match known_or_text(key, raw) {
         None => return Lookup::NotDiagram,

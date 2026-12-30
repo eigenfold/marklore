@@ -1311,7 +1311,7 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn a_note_is_estimated_with_the_folds_it_has() {
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         let code = "a\n".repeat(40);
         let nested = "  a\n".repeat(40);
         let text = format!("```rust\n{code}```\n\n- item\n\n  ```rust\n{nested}  ```\n");

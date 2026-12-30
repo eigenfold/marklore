@@ -328,6 +328,7 @@ impl ImageStore {
         self.rev
     }
 
+    #[cfg(any(feature = "shot", test))]
     pub fn parsed_svg_count(&self) -> usize {
         self.cache.borrow().parsed_svg_count()
     }

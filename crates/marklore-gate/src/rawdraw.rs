@@ -1361,12 +1361,12 @@ use drawn::DrawnAt;
 pub(crate) use drawn::{DrawnText, DrawnTexts};
 use html::{HtmlBox, RawHost, render_html_blocks};
 use table::{PreparedTable, TableTexts, cell_images, render_table};
-pub use table::{TableBoxes, TableHits, TablePins};
+pub use table::{TableHits, TablePins};
 pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_raw_texts, note_table};
 #[cfg(test)]
 pub(crate) use table::table_work;
 #[cfg(feature = "shot")]
-pub use table::table_cell_center;
+pub use table::{TableBoxes, table_cell_center};
 
 #[cfg(test)]
 mod tests {
