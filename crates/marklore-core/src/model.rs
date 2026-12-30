@@ -333,6 +333,34 @@ impl Block {
         copy.refresh_ids();
         copy
     }
+
+    /// The one entry for rewriting the source text of an existing `Block::Raw`.
+    /// When `range` is `Some`, normalises editor line breaks and splices `range`;
+    /// when `range` is `None`, diffs against the old source. Remaps `RawInner`
+    /// when present, and returns the caret offset after the replacement.
+    pub fn replace_raw_source(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+    ) -> Option<usize> {
+        let Block::Raw { kind, source, inner, .. } = self else {
+            return None;
+        };
+        Some(crate::edit::replace_source(source, range, replacement, Some((*kind, inner))))
+    }
+
+    /// Replaces `self` with `next`, or writes `next`'s source through
+    /// [`Self::replace_raw_source`] when both are `Block::Raw` of the same kind,
+    /// so outer and inner `BlockId`s stay with the existing block.
+    pub(crate) fn replace_raw_or_set(&mut self, next: Block) {
+        if let Block::Raw { source: new_src, kind: nk, .. } = &next
+            && matches!(self, Block::Raw { kind: ok, .. } if *ok == *nk)
+        {
+            self.replace_raw_source(None, new_src);
+            return;
+        }
+        *self = next;
+    }
 }
 
 /// Plain text of inline content, with formulas as their TeX between `$`.

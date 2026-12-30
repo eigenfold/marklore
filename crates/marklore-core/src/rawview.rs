@@ -116,14 +116,45 @@ pub(crate) fn raw_depth(kind: RawKind, depth: usize) -> Option<usize> {
     (!source).then_some(depth + 1)
 }
 
+/// Maximum element nesting accepted while parsing raw HTML blocks.
+const MAX_HTML_NESTING: usize = 64;
+
+/// Whether a span produced while reading a raw block belongs to a fold opener
+/// or a code card (or is an untyped span mapped from Markdown inside raw blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    Fold,
+    Code,
+}
+
+#[derive(Debug, Clone)]
+struct TaggedSpan {
+    kind: Option<SpanKind>,
+    range: Range<usize>,
+}
+
+impl TaggedSpan {
+    fn fold(range: Range<usize>) -> Self {
+        Self { kind: Some(SpanKind::Fold), range }
+    }
+
+    fn code(range: Range<usize>) -> Self {
+        Self { kind: Some(SpanKind::Code), range }
+    }
+
+    fn untyped(range: Range<usize>) -> Self {
+        Self { kind: None, range }
+    }
+}
+
 /// [`parse`] and, for a raw block drawn `depth` deep, the opening tags of the
 /// folds and spans of code cards in drawing order.
-fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (RawView, Vec<Range<usize>>) {
+fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (RawView, Vec<TaggedSpan>) {
     match kind {
         RawKind::Table => (parse_table(source).map_or(RawView::Fallback, RawView::Table), Vec::new()),
         RawKind::Quote => {
             let (blocks, tags) = parse_quote_with_tags(source, depth);
-            (RawView::Quote(blocks), tags)
+            (RawView::Quote(blocks), tags.into_iter().map(TaggedSpan::untyped).collect())
         }
         RawKind::Code => {
             let (lang, code) = match crate::codeblock::parse(source) {
@@ -146,7 +177,7 @@ fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (R
                     let mut tags = Vec::new();
                     for (c, body) in cols.into_iter().zip(bodies) {
                         let (blocks, ct) = read::parse_blocks_in_raw(&source[body.clone()], depth);
-                        tags.extend(ct.into_iter().map(|r| body.start + r.start..body.start + r.end));
+                        tags.extend(ct.into_iter().map(|r| TaggedSpan::untyped(body.start + r.start..body.start + r.end)));
                         out_cols.push((c.width, blocks));
                     }
                     (RawView::Columns(out_cols), tags)
@@ -157,7 +188,7 @@ fn parse_with_fold_tags(kind: RawKind, source: &str, depth: Option<usize>) -> (R
                     )
                 }
             }
-            None => parse_html_or_table_with_tags(source),
+            None => parse_html_or_table_with_tags(source, depth),
         },
         RawKind::FrontMatter => (RawView::FrontMatter(count_frontmatter_keys(source)), Vec::new()),
         RawKind::IndexRun | RawKind::Other => (RawView::Fallback, Vec::new()),
@@ -472,7 +503,7 @@ enum Token {
     Text(String),
 }
 
-fn parse_html_or_table_with_tags(source: &str) -> (RawView, Vec<Range<usize>>) {
+fn parse_html_or_table_with_tags(source: &str, depth: Option<usize>) -> (RawView, Vec<TaggedSpan>) {
     let Some((tokens, spans)) = tokenize_html_with(source, false) else {
         return (RawView::Fallback, Vec::new());
     };
@@ -480,11 +511,11 @@ fn parse_html_or_table_with_tags(source: &str) -> (RawView, Vec<Range<usize>>) {
         return (RawView::Table(table), Vec::new());
     }
     if let Some((blocks, tags)) = parse_html_tokens_with_tags(source, tokens.clone(), &spans) {
-        return (RawView::Html(blocks), tags);
+        return (RawView::Html(blocks), tags.into_iter().map(TaggedSpan::fold).collect());
     }
     // Beyond the subset above: what the sanitized page shows, read into the
     // note's own blocks; a lone wrapper tag (`<div>`, `</div>`) shows nothing.
-    let mut conv = Conv::new(source, &tokens, &spans);
+    let mut conv = Conv::new(source, &tokens, &spans, depth.unwrap_or(1));
     match conv.html_blocks(None) {
         Some(blocks) if blocks.is_empty() => (RawView::Html(vec![HtmlBlock::CommentOnly]), Vec::new()),
         Some(blocks) => (RawView::Html(blocks), conv.inner_spans),
@@ -937,6 +968,7 @@ impl HtmlParser<'_> {
         attrs: Vec<(String, String)>,
         style: HtmlStyle,
         flow: &mut Vec<HtmlInline>,
+        depth: usize,
     ) -> Option<()> {
         match name {
             "br" => flow.push(HtmlInline::Break),
@@ -980,7 +1012,7 @@ impl HtmlParser<'_> {
                     "sup" => next_style.sup = true,
                     _ => {}
                 }
-                self.parse_inline_tag(name, next_style, flow)?;
+                self.parse_inline_tag(name, next_style, flow, depth + 1)?;
             }
             _ => return None,
         }
@@ -991,7 +1023,11 @@ impl HtmlParser<'_> {
         &mut self,
         stop_tag: Option<&str>,
         style: HtmlStyle,
+        depth: usize,
     ) -> Option<Vec<HtmlBlock>> {
+        if depth >= MAX_HTML_NESTING {
+            return None;
+        }
         let mut blocks = Vec::new();
         let mut flow = Vec::new();
 
@@ -1022,13 +1058,13 @@ impl HtmlParser<'_> {
                             }
                         }
                         "img" | "b" | "strong" | "i" | "em" | "sub" | "sup" | "span" => {
-                            self.parse_inline_element(&name, self_close, attrs, style, &mut flow)?;
+                            self.parse_inline_element(&name, self_close, attrs, style, &mut flow, depth)?;
                         }
                         "div" | "p" | "center" => {
                             flush_flow(&mut blocks, &mut flow);
                             if !self_close {
                                 let align = element_wrap_align(&name, &attrs).map(|w| w.text);
-                                let inner = self.parse_blocks(Some(&name), style)?;
+                                let inner = self.parse_blocks(Some(&name), style, depth + 1)?;
                                 match align {
                                     Some(a) => blocks.push(HtmlBlock::Aligned {
                                         align: if a == Align::None { Align::Left } else { a },
@@ -1041,7 +1077,7 @@ impl HtmlParser<'_> {
                         "details" => {
                             let tag_pos = self.pos - 1;
                             flush_flow(&mut blocks, &mut flow);
-                            blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style)?);
+                            blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style, depth + 1)?);
                         }
                         _ => return None,
                     }
@@ -1062,12 +1098,13 @@ impl HtmlParser<'_> {
         self_close: bool,
         attrs: &[(String, String)],
         style: HtmlStyle,
+        depth: usize,
     ) -> Option<HtmlBlock> {
         let open = attrs.iter().any(|(k, _)| k == "open");
         if let Some(span) = self.spans.get(tag_pos) {
             self.details_tags.push(span.clone());
         }
-        let (summary, summary_inlines, body) = if self_close { Default::default() } else { self.parse_details(style)? };
+        let (summary, summary_inlines, body) = if self_close { Default::default() } else { self.parse_details(style, depth)? };
         Some(HtmlBlock::Details { open, summary, summary_inlines, body })
     }
 
@@ -1076,7 +1113,11 @@ impl HtmlParser<'_> {
         tag: &str,
         style: HtmlStyle,
         flow: &mut Vec<HtmlInline>,
+        depth: usize,
     ) -> Option<()> {
+        if depth >= MAX_HTML_NESTING {
+            return None;
+        }
         while self.pos < self.tokens.len() {
             match self.tokens[self.pos].clone() {
                 Token::Close { name } => {
@@ -1096,14 +1137,17 @@ impl HtmlParser<'_> {
                 }
                 Token::Open { name, self_close, attrs } => {
                     self.pos += 1;
-                    self.parse_inline_element(&name, self_close, attrs, style, flow)?;
+                    self.parse_inline_element(&name, self_close, attrs, style, flow, depth)?;
                 }
             }
         }
         None
     }
 
-    fn parse_details(&mut self, style: HtmlStyle) -> Option<(Vec<HtmlInline>, Option<Vec<Inline>>, Vec<HtmlBlock>)> {
+    fn parse_details(&mut self, style: HtmlStyle, depth: usize) -> Option<(Vec<HtmlInline>, Option<Vec<Inline>>, Vec<HtmlBlock>)> {
+        if depth >= MAX_HTML_NESTING {
+            return None;
+        }
         let mut summary: Option<(Vec<HtmlInline>, Option<Vec<Inline>>)> = None;
         let mut body_blocks = Vec::new();
         let mut flow = Vec::new();
@@ -1140,7 +1184,7 @@ impl HtmlParser<'_> {
                             let mut sflow = Vec::new();
                             let mut inlines = None;
                             if !self_close {
-                                self.parse_inline_tag("summary", style, &mut sflow)?;
+                                self.parse_inline_tag("summary", style, &mut sflow, depth + 1)?;
                                 trim_flow_trailing(&mut sflow);
                                 let close_tok = self.pos.saturating_sub(1);
                                 let close_start = self.spans.get(close_tok).map_or(open_end, |s| s.start);
@@ -1158,7 +1202,7 @@ impl HtmlParser<'_> {
                         "div" | "p" | "center" => {
                             flush_flow(&mut body_blocks, &mut flow);
                             if !self_close {
-                                let inner = self.parse_blocks(Some(&name), style)?;
+                                let inner = self.parse_blocks(Some(&name), style, depth + 1)?;
                                 if name == "center" {
                                     body_blocks.push(HtmlBlock::Aligned {
                                         align: Align::Center,
@@ -1172,9 +1216,9 @@ impl HtmlParser<'_> {
                         "details" => {
                             let tag_pos = self.pos - 1;
                             flush_flow(&mut body_blocks, &mut flow);
-                            body_blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style)?);
+                            body_blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style, depth + 1)?);
                         }
-                        _ => self.parse_inline_element(&name, self_close, attrs, style, &mut flow)?,
+                        _ => self.parse_inline_element(&name, self_close, attrs, style, &mut flow, depth)?,
                     }
                 }
             }
@@ -1199,6 +1243,7 @@ fn parse_html_tokens_with_tags(source: &str, tokens: Vec<Token>, spans: &[Range<
             sub: false,
             sup: false,
         },
+        0,
     )?;
     if blocks.is_empty() && parser.saw_comment {
         return Some((vec![HtmlBlock::CommentOnly], Vec::new()));
@@ -1225,7 +1270,7 @@ fn try_parse_html_table(src: &str, tokens: &[Token], spans: &[Range<usize>], cli
     let mut conv = if clipboard {
         Conv::for_clipboard(src, tokens, spans)
     } else {
-        Conv::new(src, tokens, spans)
+        Conv::new(src, tokens, spans, 1)
     };
     conv.pos = p + 1;
     let mut header_row: Option<Vec<Vec<Inline>>> = None;
@@ -1540,16 +1585,17 @@ struct Conv<'a> {
     /// Elements open around `pos`.
     open: Vec<String>,
     clipboard: bool,
-    inner_spans: Vec<Range<usize>>,
+    quote_depth: usize,
+    inner_spans: Vec<TaggedSpan>,
 }
 
 impl<'a> Conv<'a> {
-    fn new(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false, inner_spans: Vec::new() }
+    fn new(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>], quote_depth: usize) -> Self {
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false, quote_depth, inner_spans: Vec::new() }
     }
 
     fn for_clipboard(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true, inner_spans: Vec::new() }
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true, quote_depth: 1, inner_spans: Vec::new() }
     }
 
     /// At the end tag `name`: whether it ends the element being read (taken
@@ -1568,6 +1614,9 @@ impl<'a> Conv<'a> {
 
     /// Blocks up to the end of `stop` (or of the source).
     fn blocks(&mut self, stop: Option<&str>) -> Option<Vec<Block>> {
+        if self.open.len() >= MAX_HTML_NESTING {
+            return None;
+        }
         self.open.extend(stop.map(String::from));
         let (mut out, mut run) = (Vec::new(), Vec::new());
         let done = loop {
@@ -1607,6 +1656,9 @@ impl<'a> Conv<'a> {
 
     /// Blocks up to the end of `stop`, preserving `HtmlBlock::Aligned` wrappers.
     fn html_blocks(&mut self, stop: Option<&str>) -> Option<Vec<HtmlBlock>> {
+        if self.open.len() >= MAX_HTML_NESTING {
+            return None;
+        }
         self.open.extend(stop.map(String::from));
         let mut out: Vec<HtmlBlock> = Vec::new();
         let mut pending: Vec<Block> = Vec::new();
@@ -1678,7 +1730,7 @@ impl<'a> Conv<'a> {
             // A closed tag alone is a fold with nothing in it, as in `HtmlParser`.
             "details" => {
                 if let Some(span) = self.spans.get(self.pos - 1) {
-                    self.inner_spans.push(span.clone());
+                    self.inner_spans.push(TaggedSpan::fold(span.clone()));
                 }
                 let mut children = vec![Block::empty_paragraph()];
                 if !self_close {
@@ -1737,11 +1789,16 @@ impl<'a> Conv<'a> {
                 out.push(Block::Heading { level: name.as_bytes()[1] - b'0', content: tidy(content) });
             }
             "ul" | "ol" => out.push(self.list(name, attrs)?),
-            "blockquote" => out.push(Block::Quote(self.blocks(Some(name))?)),
+            "blockquote" => {
+                self.quote_depth += 1;
+                let inner = self.blocks(Some(name));
+                self.quote_depth -= 1;
+                out.push(Block::Quote(inner?));
+            }
             "pre" => {
                 let start = self.spans[self.pos - 1].start;
                 out.push(self.pre());
-                self.inner_spans.push(start..self.spans[self.pos - 1].end);
+                self.inner_spans.push(TaggedSpan::code(start..self.spans[self.pos - 1].end));
             }
             "table" => out.push(self.table()?),
             _ => out.extend(self.blocks(Some(name))?),
@@ -1751,6 +1808,9 @@ impl<'a> Conv<'a> {
 
     /// A list, its start tag read: its items (a leading checkbox makes a task).
     fn list(&mut self, name: &str, attrs: &[(String, String)]) -> Option<Block> {
+        if self.open.len() >= MAX_HTML_NESTING {
+            return None;
+        }
         self.open.push(name.to_string());
         let mut items = Vec::new();
         let done = loop {
@@ -1839,11 +1899,15 @@ impl<'a> Conv<'a> {
                 Token::Open { name, self_close: false, .. } if name == "table" => depth += 1,
                 Token::Close { name } if name == "table" && depth > 0 => depth -= 1,
                 Token::Close { name } if name == "table" => {
-                    let source = &self.src[from..self.spans[self.pos - 1].end];
+                    let end = self.spans[self.pos - 1].end;
+                    let source = &self.src[from..end];
                     let (tokens, spans) = tokenize_html_with(source, self.clipboard)?;
                     let tv = try_parse_html_table(source, &tokens, &spans, self.clipboard)?;
                     if self.clipboard {
                         return Some(table_view_to_block(tv));
+                    }
+                    if raw_depth(RawKind::Html, self.quote_depth).is_none() {
+                        self.inner_spans.push(TaggedSpan::code(from..end));
                     }
                     return Some(Block::raw(source, RawKind::Html));
                 }
@@ -1855,6 +1919,9 @@ impl<'a> Conv<'a> {
 
     /// Inline content up to the end of `stop`.
     fn inlines(&mut self, stop: &str, marks: Marks, out: &mut Vec<Inline>) -> Option<()> {
+        if self.open.len() >= MAX_HTML_NESTING {
+            return None;
+        }
         self.open.push(stop.to_string());
         let done = loop {
             match self.tokens.get(self.pos) {
@@ -2014,6 +2081,43 @@ impl HtmlTextSlot {
     }
 }
 
+/// Container kinds recorded inside a raw block's tree for outside-in pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum RawContainerKind {
+    Root,
+    Quote,
+    List,
+    ListItem,
+    Columns,
+    Column,
+}
+
+/// Tree node recorded while walking a raw block so `doc.rs` pairs containers
+/// from the outside in and hashes nested contents once.
+#[derive(Debug, Clone)]
+pub(crate) enum RawTreeNode {
+    Container {
+        parent: Option<usize>,
+        kind: RawContainerKind,
+    },
+    Fold {
+        parent: usize,
+        index: usize,
+        written: bool,
+        summary_slot: Option<usize>,
+        span: Range<usize>,
+    },
+    Code {
+        parent: usize,
+        slot: usize,
+        span: Range<usize>,
+    },
+    Text {
+        parent: usize,
+        slot: usize,
+    },
+}
+
 /// The texts of a raw block, read once (`raw_texts_cached`). Find, AI marks,
 /// the selection and the drawing all know a text by its number here.
 #[derive(Debug, Default)]
@@ -2032,6 +2136,8 @@ pub struct RawTexts {
     fold_tags: Vec<Range<usize>>,
     /// Fold openers and code card spans, in the same order as the walk.
     pub(crate) inner_spans: Vec<Range<usize>>,
+    /// Container, fold, code and text tree in reading order for outside-in pairing.
+    pub(crate) nodes: Vec<RawTreeNode>,
     /// Image-line alignment when the block is a line of images written as HTML (`imglayout`).
     image_line: Option<Option<crate::images::ImageAlign>>,
 }
@@ -2161,7 +2267,9 @@ struct TextWalk {
     folds: HashMap<TextPath, usize>,
     fold_tags: Vec<Range<usize>>,
     inner_spans: Vec<Range<usize>>,
-    tag_stream: Option<std::vec::IntoIter<Range<usize>>>,
+    nodes: Vec<RawTreeNode>,
+    cur_node: usize,
+    tag_stream: Option<std::iter::Peekable<std::vec::IntoIter<TaggedSpan>>>,
     details_stack: Vec<(usize, bool)>,
     place: TextPath,
     /// `place` as the footnote index has it: without the columns of a raw
@@ -2172,6 +2280,27 @@ struct TextWalk {
 }
 
 impl TextWalk {
+    fn with_container(&mut self, kind: RawContainerKind, read: impl FnOnce(&mut Self)) {
+        let prev = self.cur_node;
+        let next = self.nodes.len();
+        self.nodes.push(RawTreeNode::Container { parent: Some(prev), kind });
+        self.cur_node = next;
+        read(self);
+        self.cur_node = prev;
+    }
+
+    fn take_span(&mut self, want: SpanKind) -> Range<usize> {
+        let Some(stream) = self.tag_stream.as_mut() else {
+            return 0..0;
+        };
+        let matches = stream.peek().is_some_and(|ts| ts.kind.is_none() || ts.kind == Some(want));
+        if matches {
+            stream.next().map_or(0..0, |ts| ts.range)
+        } else {
+            0..0
+        }
+    }
+
     fn inside(&mut self, step: Step, noted: bool, read: impl FnOnce(&mut Self)) {
         self.place.steps.push(step);
         let noted = self.noted.as_mut().filter(|_| noted).map(|p| p.steps.push(step)).is_some();
@@ -2182,7 +2311,14 @@ impl TextWalk {
         }
     }
 
-    fn text(&mut self, flat: Flat, kind: HtmlSlotKind, details_summary: Option<(usize, bool)>, selectable: bool) {
+    fn push_text(
+        &mut self,
+        flat: Flat,
+        kind: HtmlSlotKind,
+        details_summary: Option<(usize, bool)>,
+        selectable: bool,
+        record_node: bool,
+    ) -> usize {
         let notes = self.noted.as_ref().and_then(|at| {
             let at = TextPath { cell: self.place.cell, ..at.clone() };
             let (path, before) = crate::footnotes::fn_occ_for_flat(&flat, &at, &mut self.notes);
@@ -2198,16 +2334,24 @@ impl TextWalk {
             written: true,
             lang: None,
         };
+        let walk_idx = self.texts.len();
         self.texts.push((slot, selectable));
+        if record_node {
+            self.nodes.push(RawTreeNode::Text { parent: self.cur_node, slot: walk_idx });
+        }
+        walk_idx
+    }
+
+    fn text(&mut self, flat: Flat, kind: HtmlSlotKind, details_summary: Option<(usize, bool)>, selectable: bool) {
+        let _ = self.push_text(flat, kind, details_summary, selectable, true);
     }
 
     fn code(&mut self, code: &str, lang: Option<String>) {
-        let span = self.tag_stream.as_mut().and_then(Iterator::next).unwrap_or(0..0);
-        self.inner_spans.push(span);
-        self.text(Flat::from_code(code), HtmlSlotKind::Code, None, true);
-        if let Some((slot, _)) = self.texts.last_mut() {
-            slot.lang = lang;
-        }
+        let span = self.take_span(SpanKind::Code);
+        self.inner_spans.push(span.clone());
+        let walk_idx = self.push_text(Flat::from_code(code), HtmlSlotKind::Code, None, true, false);
+        self.texts[walk_idx].0.lang = lang;
+        self.nodes.push(RawTreeNode::Code { parent: self.cur_node, slot: walk_idx, span });
     }
 
     fn inlines(&mut self, inlines: &[Inline], kind: HtmlSlotKind) {
@@ -2218,19 +2362,36 @@ impl TextWalk {
     fn fold(&mut self, open: bool, summary: Option<Flat>, body: impl FnOnce(&mut Self)) {
         let fold = (self.folds.len(), open);
         self.folds.insert(self.place.clone(), fold.0);
-        let tag = self.tag_stream.as_mut().and_then(Iterator::next).unwrap_or(0..0);
+        let tag = self.take_span(SpanKind::Fold);
         self.inner_spans.push(tag.clone());
-        self.fold_tags.push(tag);
+        self.fold_tags.push(tag.clone());
+        let mut written = false;
+        let mut summary_slot = None;
         if let Some(flat) = summary {
-            let at = self.texts.len();
             let missing = missing_summary(&flat);
+            written = missing.is_none();
             let flat = missing.map_or(flat, Flat::from_code);
-            self.inside(Step::Details(0), true, |w| w.text(flat, HtmlSlotKind::Summary, Some(fold), true));
-            self.texts[at].0.written = missing.is_none();
+            let mut at = 0;
+            self.inside(Step::Details(0), true, |w| {
+                at = w.push_text(flat, HtmlSlotKind::Summary, Some(fold), true, false);
+            });
+            self.texts[at].0.written = written;
+            summary_slot = Some(at);
         }
+        let prev = self.cur_node;
+        let fold_node = self.nodes.len();
+        self.nodes.push(RawTreeNode::Fold {
+            parent: prev,
+            index: fold.0,
+            written,
+            summary_slot,
+            span: tag,
+        });
+        self.cur_node = fold_node;
         self.details_stack.push(fold);
         body(self);
         self.details_stack.pop();
+        self.cur_node = prev;
     }
 
     fn html_blocks(&mut self, blocks: &[HtmlBlock], align: Align, depth: usize) {
@@ -2285,13 +2446,21 @@ impl TextWalk {
             }
             Block::Heading { level, content } => self.inlines(content, HtmlSlotKind::Heading(*level)),
             Block::List { items, .. } => {
-                for (i, item) in items.iter().enumerate() {
-                    for (c, b) in item.blocks.iter().enumerate() {
-                        self.inside(Step::List(i, c), true, |w| w.block(b, HtmlSlotKind::ListItem, depth));
+                self.with_container(RawContainerKind::List, |w| {
+                    for (i, item) in items.iter().enumerate() {
+                        w.with_container(RawContainerKind::ListItem, |w| {
+                            for (c, b) in item.blocks.iter().enumerate() {
+                                w.inside(Step::List(i, c), true, |w| w.block(b, HtmlSlotKind::ListItem, depth));
+                            }
+                        });
                     }
-                }
+                });
             }
-            Block::Quote(children) => self.quoted(children, HtmlSlotKind::Quote, depth + 1),
+            Block::Quote(children) => {
+                self.with_container(RawContainerKind::Quote, |w| {
+                    w.quoted(children, HtmlSlotKind::Quote, depth + 1);
+                });
+            }
             Block::Details { fold, children } => {
                 let summary = children.first().map(|first| match first {
                     Block::Paragraph(inl) | Block::Heading { content: inl, .. } => Flat::from_inlines(inl),
@@ -2304,11 +2473,15 @@ impl TextWalk {
                 });
             }
             Block::Columns(cols) => {
-                for (c, col) in cols.iter().enumerate() {
-                    for (i, b) in col.blocks.iter().enumerate() {
-                        self.inside(Step::Column(c, i), true, |w| w.block(b, flow, depth));
+                self.with_container(RawContainerKind::Columns, |w| {
+                    for (c, col) in cols.iter().enumerate() {
+                        w.with_container(RawContainerKind::Column, |w| {
+                            for (i, b) in col.blocks.iter().enumerate() {
+                                w.inside(Step::Column(c, i), true, |w| w.block(b, flow, depth));
+                            }
+                        });
                     }
-                }
+                });
             }
             Block::MathDisplay { tex } => self.text(Flat::from_code(tex), HtmlSlotKind::Math, None, true),
             Block::Raw { kind, source, .. } => {
@@ -2330,11 +2503,11 @@ impl TextWalk {
         let view = if self.tag_stream.is_none() {
             let (view, tags) = parse_with_fold_tags(kind, source, Some(depth));
             let spans = if matches!(view, RawView::Fallback | RawView::Code { .. }) {
-                vec![0..source.len()]
+                vec![TaggedSpan::code(0..source.len())]
             } else {
                 tags
             };
-            self.tag_stream = Some(spans.into_iter());
+            self.tag_stream = Some(spans.into_iter().peekable());
             view
         } else {
             parse(kind, source)
@@ -2345,11 +2518,15 @@ impl TextWalk {
             RawView::Quote(blocks) => self.quoted(&blocks, HtmlSlotKind::Quote, depth),
             RawView::Code { lang, code } => self.code(&code, lang),
             RawView::Columns(cols) => {
-                for (c, (_, blocks)) in cols.iter().enumerate() {
-                    for (i, b) in blocks.iter().enumerate() {
-                        self.inside(Step::Column(c, i), true, |w| w.block(b, HtmlSlotKind::Flow { align: Align::None }, depth));
+                self.with_container(RawContainerKind::Columns, |w| {
+                    for (c, (_, blocks)) in cols.iter().enumerate() {
+                        w.with_container(RawContainerKind::Column, |w| {
+                            for (i, b) in blocks.iter().enumerate() {
+                                w.inside(Step::Column(c, i), true, |w| w.block(b, HtmlSlotKind::Flow { align: Align::None }, depth));
+                            }
+                        });
                     }
-                }
+                });
             }
             RawView::Fallback => self.code(source, None),
             RawView::Rule | RawView::FrontMatter(_) => {}
@@ -2418,7 +2595,6 @@ pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize
                     path.steps.pop();
                 }
             }
-            Block::Raw { kind: RawKind::Code, .. } => { tags.next(); }
             Block::Quote(children) => walk_blocks(children, path, tags, out),
             Block::List { items, .. } => {
                 for (i, item) in items.iter().enumerate() {
@@ -2445,7 +2621,7 @@ pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize
     let mut out = HashMap::new();
     if let RawView::Html(blocks) = view {
         let mut path = base.clone();
-        let mut tags = tags.into_iter();
+        let mut tags = tags.into_iter().filter(|t| t.kind != Some(SpanKind::Code)).map(|t| t.range).collect::<Vec<_>>().into_iter();
         walk_html(&blocks, &mut path, &mut tags, &mut out);
     }
     out
@@ -2458,6 +2634,8 @@ pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
         folds: HashMap::new(),
         fold_tags: Vec::new(),
         inner_spans: Vec::new(),
+        nodes: vec![RawTreeNode::Container { parent: None, kind: RawContainerKind::Root }],
+        cur_node: 0,
         tag_stream: None,
         details_stack: Vec::new(),
         place: TextPath::top(0),
@@ -2476,13 +2654,26 @@ pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
         image_line,
         ..RawTexts::default()
     };
+    let mut walk_to_num = Vec::with_capacity(walk.texts.len());
     for (slot, selectable_text) in walk.texts {
         let number = if selectable_text { read.slots.len() } else { selectable + read.image_lines.len() };
+        walk_to_num.push(number);
         read.order.push(number);
         read.places.insert(slot.place.clone(), number);
         let texts = if selectable_text { &mut read.slots } else { &mut read.image_lines };
         texts.push(slot);
     }
+    for node in &mut walk.nodes {
+        match node {
+            RawTreeNode::Fold { summary_slot: Some(slot), .. }
+            | RawTreeNode::Code { slot, .. }
+            | RawTreeNode::Text { slot, .. } => {
+                *slot = walk_to_num[*slot];
+            }
+            _ => {}
+        }
+    }
+    read.nodes = walk.nodes;
     read
 }
 
@@ -3130,5 +3321,37 @@ mod tests {
         assert_eq!(crate::edit::raw_source_lookups::take(), 1);
         let _ = raw_texts_cached(RawKind::Html, "<p>direct lookup count</p>");
         assert_eq!(crate::edit::raw_source_lookups::take(), 1);
+    }
+
+    #[test]
+    fn deep_html_table_preserves_following_fold_and_guards_nesting_stack() {
+        let open_q = "<blockquote>".repeat(crate::quote::MAX_QUOTE_DEPTH - 1);
+        let close_q = "</blockquote>".repeat(crate::quote::MAX_QUOTE_DEPTH - 1);
+        let source = format!(
+            "<div>{open_q}<table><tr><td>a</td></tr></table>{close_q}<details><summary>S</summary><p>b</p></details></div>"
+        );
+        let texts = raw_texts(RawKind::Html, &source, 1);
+        assert_eq!(texts.fold_count(), 1);
+        let tag = texts.fold_tag(0).expect("fold tag");
+        assert_eq!(&source[tag], "<details>");
+        let sum_paths = html_summary_paths(&source, &TextPath::top(0));
+        let details_off = source.find("<details>").unwrap();
+        assert!(sum_paths.contains_key(&details_off));
+
+        for quotes in [10usize, 100usize] {
+            let open_q = "<blockquote>".repeat(quotes);
+            let close_q = "</blockquote>".repeat(quotes);
+            let deep = format!(
+                "<div>{open_q}<table><tr><td>a</td></tr></table>{close_q}<details><summary>S</summary><p>b</p></details></div>"
+            );
+            let handle = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let _ = parse(RawKind::Html, &deep);
+                    let _ = raw_texts(RawKind::Html, &deep, 1);
+                })
+                .expect("spawn");
+            handle.join().expect("deep html must not overflow a 2 MB stack");
+        }
     }
 }

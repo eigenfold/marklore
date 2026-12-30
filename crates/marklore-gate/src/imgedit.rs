@@ -1400,7 +1400,7 @@ impl Editor {
     }
 
     /// One undo step: the block written again as `make` gives it.
-    fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
         self.apply_image_layout_landing(edit, None, cx)
     }
 

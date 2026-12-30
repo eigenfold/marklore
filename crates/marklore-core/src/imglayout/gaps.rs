@@ -160,15 +160,21 @@ pub fn move_to_gap(
             line_entry(line.images)?.block
         } else {
             let mut rest = patch_row(doc, &from.line, [(from.index, String::new())])?;
-            if let Block::Raw { source, .. } = &mut rest {
-                let end = source.trim_end().len();
-                source.truncate(end);
+            let trimmed = match &rest {
+                Block::Raw { source, .. } => {
+                    let end = source.trim_end().len();
+                    (end < source.len()).then(|| source[..end].to_string())
+                }
+                _ => None,
+            };
+            if let Some(trimmed) = trimmed {
+                rest.replace_raw_source(None, &trimmed);
             }
             rest
         };
         put(&mut edited, gap, line_entry(vec![image])?)?;
         let left = Gap::before(&gap.after_put(from.line.clone()))?;
-        *edited.node_mut(&left.line())? = rest;
+        edited.node_mut(&left.line())?.replace_raw_or_set(rest);
         let to = gap.line();
         if !moves_only_the_image(doc, &edited, &from.line, Some(&left.line()), &to, open)? {
             return None;

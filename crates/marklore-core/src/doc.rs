@@ -289,28 +289,64 @@ impl BlockSnapshot {
     }
 }
 
-/// Phase 1: equal unmatched values within one container pair take the next
-/// unused occurrence in reading order.
-fn match_exact<T: Eq + std::hash::Hash + ?Sized>(
-    old_items: &[&T],
-    new_items: &[&T],
-    old_list: &[usize],
-    new_list: &[usize],
+/// Phase 1a (raw inner only): within an already paired container, equal direct
+/// children whose byte spans lie strictly outside the edited range keep their
+/// identity before reading-order exact matching runs.
+fn match_unchanged_spans(
+    old: &Forest,
+    new: &Forest,
+    old_parent: usize,
+    new_parent: usize,
     old_matched: &mut [Option<usize>],
     new_used: &mut [bool],
+    ctx: &SpanContext<'_>,
 ) -> Vec<(usize, usize)> {
-    let mut gained = Vec::new();
-    let mut positions: HashMap<&T, Vec<usize>> = HashMap::new();
-    for &nj in new_list.iter().rev() {
+    let from_root = ctx.old_places[old_parent].root;
+    let to_root = ctx.new_places[new_parent].root;
+    let Some((changed, old_len, new_len)) = ctx.root_edits.get(&(from_root, to_root)) else {
+        return Vec::new();
+    };
+    let old_list = &old.children[old_parent];
+    let new_list = &new.children[new_parent];
+    let mut by_span: HashMap<Range<usize>, usize> = HashMap::new();
+    for &nj in new_list {
         if !new_used[nj] {
-            positions.entry(new_items[nj]).or_default().push(nj);
+            let r = &ctx.new_places[nj].span;
+            if !r.is_empty() {
+                by_span.insert(r.clone(), nj);
+            }
         }
     }
+    if by_span.is_empty() {
+        return Vec::new();
+    }
+    let mut gained = Vec::new();
     for &oi in old_list {
         if old_matched[oi].is_some() {
             continue;
         }
-        if let Some(nj) = positions.get_mut(old_items[oi]).and_then(Vec::pop) {
+        let r = &ctx.old_places[oi].span;
+        if r.is_empty() || r.end > *old_len {
+            continue;
+        }
+        let target = if r.end <= changed.start {
+            r.clone()
+        } else if r.start >= changed.end {
+            let Some(start) = old_len.checked_sub(r.start).and_then(|d| new_len.checked_sub(d)) else {
+                continue;
+            };
+            let Some(end) = old_len.checked_sub(r.end).and_then(|d| new_len.checked_sub(d)) else {
+                continue;
+            };
+            start..end
+        } else {
+            continue;
+        };
+        if let Some(&nj) = by_span.get(&target)
+            && !new_used[nj]
+            && old.keys[oi] == new.keys[nj]
+        {
+            by_span.remove(&target);
             old_matched[oi] = Some(nj);
             new_used[nj] = true;
             gained.push((oi, nj));
@@ -319,39 +355,73 @@ fn match_exact<T: Eq + std::hash::Hash + ?Sized>(
     gained
 }
 
-/// Phase 2: unique equal values across ALL remaining unpaired items (across
-/// containers and extras) win BEFORE any in-place gap rewrite can claim them.
-fn match_unique<T: Eq + std::hash::Hash + ?Sized>(
-    old_items: &[&T],
-    new_items: &[&T],
-    old_unpaired: impl IntoIterator<Item = usize>,
-    new_unpaired: impl IntoIterator<Item = usize>,
+/// Phase 1: equal unmatched keys within one container pair take the next
+/// unused occurrence in reading order.
+fn match_exact(
+    old_keys: &[usize],
+    new_keys: &[usize],
+    old_list: &[usize],
+    new_list: &[usize],
     old_matched: &mut [Option<usize>],
     new_used: &mut [bool],
 ) -> Vec<(usize, usize)> {
-    let mut old_unique: HashMap<&T, Option<usize>> = HashMap::new();
-    for oi in old_unpaired {
+    let mut gained = Vec::new();
+    let mut positions: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &nj in new_list.iter().rev() {
+        if !new_used[nj] {
+            positions.entry(new_keys[nj]).or_default().push(nj);
+        }
+    }
+    for &oi in old_list {
+        if old_matched[oi].is_some() {
+            continue;
+        }
+        if let Some(nj) = positions.get_mut(&old_keys[oi]).and_then(Vec::pop) {
+            old_matched[oi] = Some(nj);
+            new_used[nj] = true;
+            gained.push((oi, nj));
+        }
+    }
+    gained
+}
+
+/// Phase 2: unique equal keys across ALL remaining unpaired items (across
+/// containers and extras) win BEFORE any in-place gap rewrite can claim them.
+fn match_unique(
+    old_keys: &[usize],
+    new_keys: &[usize],
+    old_unpaired: &[usize],
+    new_unpaired: &[usize],
+    old_matched: &mut [Option<usize>],
+    new_used: &mut [bool],
+) -> Vec<(usize, usize)> {
+    let mut old_unique: HashMap<usize, Option<usize>> = HashMap::new();
+    for &oi in old_unpaired {
         if old_matched[oi].is_none() {
             old_unique
-                .entry(old_items[oi])
+                .entry(old_keys[oi])
                 .and_modify(|v| *v = None)
                 .or_insert(Some(oi));
         }
     }
-    let mut new_unique: HashMap<&T, Option<usize>> = HashMap::new();
-    for nj in new_unpaired {
+    let mut new_unique: HashMap<usize, Option<usize>> = HashMap::new();
+    for &nj in new_unpaired {
         if !new_used[nj] {
             new_unique
-                .entry(new_items[nj])
+                .entry(new_keys[nj])
                 .and_modify(|v| *v = None)
                 .or_insert(Some(nj));
         }
     }
     let mut gained = Vec::new();
-    for (sig, oi_opt) in old_unique {
-        if let Some(oi) = oi_opt
-            && let Some(Some(nj)) = new_unique.get(sig)
-            && old_matched[oi].is_none()
+    for &oi in old_unpaired {
+        if old_matched[oi].is_some() {
+            continue;
+        }
+        let key = old_keys[oi];
+        if let Some(Some(cand_oi)) = old_unique.get(&key)
+            && *cand_oi == oi
+            && let Some(Some(nj)) = new_unique.get(&key)
             && !new_used[*nj]
         {
             old_matched[oi] = Some(*nj);
@@ -362,17 +432,12 @@ fn match_unique<T: Eq + std::hash::Hash + ?Sized>(
     gained
 }
 
-/// Phase 3: within one container pair, a single remaining compatible item
-/// between two ordered matched boundaries of that pair inherits identity.
-fn match_gaps<T: Eq + std::hash::Hash + ?Sized>(
-    old_items: &[&T],
-    new_items: &[&T],
+/// Ordered unmatched gaps between matched boundaries of one container pair.
+fn ordered_gaps(
     old_list: &[usize],
     new_list: &[usize],
-    old_matched: &mut [Option<usize>],
-    new_used: &mut [bool],
-    compatible: &impl Fn(&T, &T) -> bool,
-) -> Vec<(usize, usize)> {
+    old_matched: &[Option<usize>],
+) -> Vec<(Range<usize>, Range<usize>)> {
     if old_list.is_empty() || new_list.is_empty() {
         return Vec::new();
     }
@@ -395,7 +460,7 @@ fn match_gaps<T: Eq + std::hash::Hash + ?Sized>(
         ranks[j] = rank;
         rank += usize::from(taken);
     }
-    let mut gained = Vec::new();
+    let mut gaps = Vec::new();
     let (mut from, mut to, mut seen, mut right) = (0usize, 0usize, 0usize, 0usize);
     for i in 0..=old_list.len() {
         let j = if i == old_list.len() {
@@ -411,135 +476,487 @@ fn match_gaps<T: Eq + std::hash::Hash + ?Sized>(
         } else {
             continue;
         };
-        let mut a = (from..i).filter(|&k| old_matched[old_list[k]].is_none());
-        let mut b = (to..j).filter(|&k| !new_used[new_list[k]]);
-        if let (Some(x), None, Some(y), None) = (a.next(), a.next(), b.next(), b.next()) {
-            let oi = old_list[x];
-            let nj = new_list[y];
-            if compatible(old_items[oi], new_items[nj]) {
-                old_matched[oi] = Some(nj);
-                new_used[nj] = true;
-                gained.push((oi, nj));
-            }
-        }
+        gaps.push((from..i, to..j));
         from = i + 1;
         to = j + 1;
+    }
+    gaps
+}
+
+/// Phase 3: within one container pair's ordered gaps, pair matching kinds in
+/// reading order (for containers, unique matching `(kind, label)` wins first so
+/// rewritten swapped folds keep their own children).
+fn match_gaps(
+    old: &Forest,
+    new: &Forest,
+    old_list: &[usize],
+    new_list: &[usize],
+    old_matched: &mut [Option<usize>],
+    new_used: &mut [bool],
+    want_container: bool,
+) -> Vec<(usize, usize)> {
+    let mut gained = Vec::new();
+    for (old_range, new_range) in ordered_gaps(old_list, new_list, old_matched) {
+        let o_un: Vec<usize> = old_range
+            .map(|k| old_list[k])
+            .filter(|&oi| old_matched[oi].is_none() && old.kinds[oi].container() == want_container)
+            .collect();
+        let n_un: Vec<usize> = new_range
+            .map(|k| new_list[k])
+            .filter(|&nj| !new_used[nj] && new.kinds[nj].container() == want_container)
+            .collect();
+        if o_un.is_empty() || n_un.is_empty() {
+            continue;
+        }
+        if want_container {
+            let mut old_labels: HashMap<(NodeKind, usize), Option<usize>> = HashMap::new();
+            for &oi in &o_un {
+                if let Some(lbl) = old.labels[oi] {
+                    old_labels
+                        .entry((old.kinds[oi], lbl))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(oi));
+                }
+            }
+            let mut new_labels: HashMap<(NodeKind, usize), Option<usize>> = HashMap::new();
+            for &nj in &n_un {
+                if let Some(lbl) = new.labels[nj] {
+                    new_labels
+                        .entry((new.kinds[nj], lbl))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(nj));
+                }
+            }
+            let mut by_label = 0usize;
+            for &oi in &o_un {
+                if old_matched[oi].is_some() {
+                    continue;
+                }
+                if let Some(lbl) = old.labels[oi] {
+                    let key = (old.kinds[oi], lbl);
+                    if let Some(Some(cand_oi)) = old_labels.get(&key)
+                        && *cand_oi == oi
+                        && let Some(Some(nj)) = new_labels.get(&key)
+                        && !new_used[*nj]
+                    {
+                        old_matched[oi] = Some(*nj);
+                        new_used[*nj] = true;
+                        gained.push((oi, *nj));
+                        by_label += 1;
+                    }
+                }
+            }
+            if by_label > 0 {
+                continue;
+            }
+        }
+        let mut kind_order: Vec<NodeKind> = Vec::new();
+        let mut old_by_kind: HashMap<NodeKind, Vec<usize>> = HashMap::new();
+        for &oi in &o_un {
+            let k = old.kinds[oi];
+            let list = old_by_kind.entry(k).or_insert_with(|| {
+                kind_order.push(k);
+                Vec::new()
+            });
+            list.push(oi);
+        }
+        let mut new_by_kind: HashMap<NodeKind, Vec<usize>> = HashMap::new();
+        for &nj in &n_un {
+            new_by_kind.entry(new.kinds[nj]).or_default().push(nj);
+        }
+        for kind in kind_order {
+            let o_items = &old_by_kind[&kind];
+            let Some(n_items) = new_by_kind.get(&kind) else {
+                continue;
+            };
+            if o_items.len() == n_items.len() {
+                for (&oi, &nj) in o_items.iter().zip(n_items) {
+                    if old_matched[oi].is_none() && !new_used[nj] {
+                        old_matched[oi] = Some(nj);
+                        new_used[nj] = true;
+                        gained.push((oi, nj));
+                    }
+                }
+            }
+        }
     }
     gained
 }
 
-/// One indexed forest for both document and raw readers. Roots are paired
-/// by the caller, never by their (empty) content.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Content<'a> {
-    Root,
-    Block(&'a Block),
-    Item(&'a crate::model::ListItem),
-    Column(&'a [Block]),
-    Fold(usize),
-    Code(Option<&'a str>, &'a str),
-}
-
-impl Content<'_> {
-    fn compatible(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Block(a), Self::Block(b)) => same_kind(a, b),
-            _ => discriminant(self) == discriminant(other),
+/// Phase 4: for split or merged containers within one ordered gap of a paired
+/// parent (e.g. a list item split into two), keep reading-order exact matches
+/// among their unmatched direct children without crossing into another parent.
+fn match_split_container_children(
+    old: &Forest,
+    new: &Forest,
+    old_list: &[usize],
+    new_list: &[usize],
+    old_matched: &mut [Option<usize>],
+    new_used: &mut [bool],
+) -> Vec<(usize, usize)> {
+    let mut gained = Vec::new();
+    for (old_range, new_range) in ordered_gaps(old_list, new_list, old_matched) {
+        let mut kind_order: Vec<NodeKind> = Vec::new();
+        let mut old_by_kind: HashMap<NodeKind, Vec<usize>> = HashMap::new();
+        for k in old_range {
+            let oi = old_list[k];
+            if old_matched[oi].is_none() && old.kinds[oi].container() {
+                let kind = old.kinds[oi];
+                let list = old_by_kind.entry(kind).or_insert_with(|| {
+                    kind_order.push(kind);
+                    Vec::new()
+                });
+                list.push(oi);
+            }
+        }
+        let mut new_by_kind: HashMap<NodeKind, Vec<usize>> = HashMap::new();
+        for k in new_range {
+            let nj = new_list[k];
+            if !new_used[nj] && new.kinds[nj].container() {
+                new_by_kind.entry(new.kinds[nj]).or_default().push(nj);
+            }
+        }
+        for kind in kind_order {
+            let o_containers = &old_by_kind[&kind];
+            let Some(n_containers) = new_by_kind.get(&kind) else {
+                continue;
+            };
+            let o_flat: Vec<usize> = o_containers
+                .iter()
+                .flat_map(|&c| old.children[c].iter().copied())
+                .filter(|&ch| old_matched[ch].is_none())
+                .collect();
+            let n_flat: Vec<usize> = n_containers
+                .iter()
+                .flat_map(|&c| new.children[c].iter().copied())
+                .filter(|&ch| !new_used[ch])
+                .collect();
+            if !o_flat.is_empty() && !n_flat.is_empty() {
+                gained.extend(match_exact(&old.keys, &new.keys, &o_flat, &n_flat, old_matched, new_used));
+            }
         }
     }
+    gained
+}
 
-    fn container(&self) -> bool {
-        matches!(self, Self::Item(_) | Self::Column(_) | Self::Fold(_)
-            | Self::Block(Block::Details { .. } | Block::List { .. } | Block::Quote(_) | Block::Columns(_)))
+/// Kind of node in the shared interned pairing forest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NodeKind {
+    Root,
+    Paragraph,
+    Heading,
+    MathDisplay,
+    Raw(RawKind),
+    Quote,
+    Details,
+    List,
+    ListItem,
+    Columns,
+    Column,
+    RawFold,
+    RawCode,
+    RawContainer(crate::rawview::RawContainerKind),
+}
+
+impl NodeKind {
+    fn container(self) -> bool {
+        matches!(
+            self,
+            Self::Quote
+                | Self::Details
+                | Self::List
+                | Self::ListItem
+                | Self::Columns
+                | Self::Column
+                | Self::RawFold
+                | Self::RawContainer(_)
+        )
     }
 }
 
+/// Lifetime-free forest whose `keys` are bottom-up interned content IDs
+/// (`0` is reserved for `NodeKind::Root`). Every nested subtree is hashed once.
 #[derive(Default)]
-struct Forest<'a> {
-    keys: Vec<Content<'a>>,
+struct Forest {
+    keys: Vec<usize>,
+    kinds: Vec<NodeKind>,
+    labels: Vec<Option<usize>>,
+    parents: Vec<Option<usize>>,
     children: Vec<Vec<usize>>,
 }
 
-impl<'a> Forest<'a> {
-    fn push(&mut self, parent: Option<usize>, key: Content<'a>) -> usize {
+impl Forest {
+    fn push(&mut self, parent: Option<usize>, kind: NodeKind, key: usize, label: Option<usize>) -> usize {
         let index = self.keys.len();
         self.keys.push(key);
+        self.kinds.push(kind);
+        self.labels.push(label);
+        self.parents.push(parent);
         self.children.push(Vec::new());
         if let Some(p) = parent {
             self.children[p].push(index);
         }
         index
     }
+}
 
-    fn blocks(&mut self, parent: usize, blocks: impl Iterator<Item = &'a Block>) {
-        for block in blocks {
-            let i = self.push(Some(parent), Content::Block(block));
-            match block {
-                Block::Quote(body) => self.blocks(i, body.iter()),
-                Block::Details { children, .. } => self.blocks(i, children.iter().skip(1)),
-                Block::List { items, .. } => {
-                    for item in items {
-                        let j = self.push(Some(i), Content::Item(item));
-                        self.blocks(j, item.blocks.iter());
-                    }
+#[derive(PartialEq, Eq, Hash)]
+enum NativeSig<'a> {
+    Paragraph(&'a [crate::model::Inline]),
+    Heading(u8, &'a [crate::model::Inline]),
+    MathDisplay(&'a str),
+    Raw(RawKind, &'a str),
+    Quote(Vec<usize>),
+    Details(&'a crate::details::Fold, Option<usize>, Vec<usize>),
+    List(Option<u64>, char, bool, Vec<usize>),
+    ListItem(Option<bool>, bool, Vec<usize>),
+    Columns(Vec<(Option<&'a str>, usize)>),
+    Column(Vec<usize>),
+}
+
+struct NativeInterner<'a> {
+    ids: HashMap<NativeSig<'a>, usize>,
+}
+
+impl<'a> NativeInterner<'a> {
+    fn new() -> Self {
+        Self { ids: HashMap::new() }
+    }
+
+    fn intern(&mut self, sig: NativeSig<'a>) -> usize {
+        let next = self.ids.len() + 1;
+        *self.ids.entry(sig).or_insert(next)
+    }
+
+    fn push_block(&mut self, forest: &mut Forest, parent: usize, block: &'a Block, refs: &mut Vec<&'a Block>) -> usize {
+        match block {
+            Block::Paragraph(inl) => {
+                let key = self.intern(NativeSig::Paragraph(inl));
+                let idx = forest.push(Some(parent), NodeKind::Paragraph, key, None);
+                refs.push(block);
+                idx
+            }
+            Block::Heading { level, content } => {
+                let key = self.intern(NativeSig::Heading(*level, content));
+                let idx = forest.push(Some(parent), NodeKind::Heading, key, None);
+                refs.push(block);
+                idx
+            }
+            Block::MathDisplay { tex } => {
+                let key = self.intern(NativeSig::MathDisplay(tex));
+                let idx = forest.push(Some(parent), NodeKind::MathDisplay, key, None);
+                refs.push(block);
+                idx
+            }
+            Block::Raw { kind, source, .. } => {
+                let key = self.intern(NativeSig::Raw(*kind, source));
+                let idx = forest.push(Some(parent), NodeKind::Raw(*kind), key, None);
+                refs.push(block);
+                idx
+            }
+            Block::Quote(body) => {
+                let idx = forest.push(Some(parent), NodeKind::Quote, 0, None);
+                refs.push(block);
+                let mut child_keys = Vec::with_capacity(body.len());
+                for b in body {
+                    let ci = self.push_block(forest, idx, b, refs);
+                    child_keys.push(forest.keys[ci]);
                 }
-                Block::Columns(cols) => {
-                    for col in cols {
-                        let j = self.push(Some(i), Content::Column(&col.blocks));
-                        self.blocks(j, col.blocks.iter());
-                    }
+                forest.keys[idx] = self.intern(NativeSig::Quote(child_keys));
+                idx
+            }
+            Block::Details { fold, children } => {
+                let idx = forest.push(Some(parent), NodeKind::Details, 0, None);
+                refs.push(block);
+                let summary_key = children.first().map(|s| match s {
+                    Block::Paragraph(inl) => self.intern(NativeSig::Paragraph(inl)),
+                    Block::Heading { level, content } => self.intern(NativeSig::Heading(*level, content)),
+                    Block::MathDisplay { tex } => self.intern(NativeSig::MathDisplay(tex)),
+                    Block::Raw { kind, source, .. } => self.intern(NativeSig::Raw(*kind, source)),
+                    _ => 0,
+                });
+                let has_label = children.first().is_some_and(|s| !matches!(s, Block::Paragraph(inl) if inl.is_empty()));
+                forest.labels[idx] = has_label.then_some(summary_key).flatten();
+                let mut child_keys = Vec::with_capacity(children.len().saturating_sub(1));
+                for b in children.iter().skip(1) {
+                    let ci = self.push_block(forest, idx, b, refs);
+                    child_keys.push(forest.keys[ci]);
                 }
-                _ => {}
+                forest.keys[idx] = self.intern(NativeSig::Details(fold, summary_key, child_keys));
+                idx
+            }
+            Block::List { start, marker, tight, items } => {
+                let idx = forest.push(Some(parent), NodeKind::List, 0, None);
+                refs.push(block);
+                let mut item_keys = Vec::with_capacity(items.len());
+                for item in items {
+                    let j = forest.push(Some(idx), NodeKind::ListItem, 0, None);
+                    refs.push(block);
+                    let mut bkeys = Vec::with_capacity(item.blocks.len());
+                    for b in &item.blocks {
+                        let ci = self.push_block(forest, j, b, refs);
+                        bkeys.push(forest.keys[ci]);
+                    }
+                    let ikey = self.intern(NativeSig::ListItem(item.task, item.task_gap_removed, bkeys));
+                    forest.keys[j] = ikey;
+                    item_keys.push(ikey);
+                }
+                forest.keys[idx] = self.intern(NativeSig::List(*start, *marker, *tight, item_keys));
+                idx
+            }
+            Block::Columns(cols) => {
+                let idx = forest.push(Some(parent), NodeKind::Columns, 0, None);
+                refs.push(block);
+                let mut col_sigs = Vec::with_capacity(cols.len());
+                for col in cols {
+                    let j = forest.push(Some(idx), NodeKind::Column, 0, None);
+                    refs.push(block);
+                    let mut bkeys = Vec::with_capacity(col.blocks.len());
+                    for b in &col.blocks {
+                        let ci = self.push_block(forest, j, b, refs);
+                        bkeys.push(forest.keys[ci]);
+                    }
+                    let ckey = self.intern(NativeSig::Column(bkeys));
+                    forest.keys[j] = ckey;
+                    col_sigs.push((col.width.as_deref(), ckey));
+                }
+                forest.keys[idx] = self.intern(NativeSig::Columns(col_sigs));
+                idx
             }
         }
     }
 }
 
-/// Exhaust local matches before considering moves. Each newly paired
-/// container exposes another list and can make a duplicate unique elsewhere.
-/// Defer leaf rewrites until those moves have had their chance.
+struct SpanContext<'a> {
+    old_places: &'a [InnerPlace],
+    new_places: &'a [InnerPlace],
+    root_edits: &'a HashMap<(usize, usize), (Range<usize>, usize, usize)>,
+}
+
+const DIRTY_CONTAINER_GAP: u8 = 1;
+const DIRTY_LEAF_GAP: u8 = 2;
+const DIRTY_SPLIT: u8 = 4;
+const DIRTY_ALL: u8 = DIRTY_CONTAINER_GAP | DIRTY_LEAF_GAP | DIRTY_SPLIT;
+
+/// Pair containers from the outside in. Newly paired containers expose their
+/// direct children (unchanged spans when editing one raw block, then reading-
+/// order exact matches). Unique remaining moves run before gap rewrites, and
+/// split/merged container children stay inside their parent's ordered gap.
 fn pair_containers(
-    old: &Forest<'_>,
-    new: &Forest<'_>,
+    old: &Forest,
+    new: &Forest,
     seeds: Vec<(usize, usize)>,
+    span_ctx: Option<&SpanContext<'_>>,
 ) -> Vec<Option<usize>> {
-    let a: Vec<_> = old.keys.iter().collect();
-    let b: Vec<_> = new.keys.iter().collect();
-    let mut matched = vec![None; a.len()];
-    let mut used = vec![false; b.len()];
+    let mut matched = vec![None; old.keys.len()];
+    let mut used = vec![false; new.keys.len()];
     for &(i, j) in &seeds {
         matched[i] = Some(j);
         used[j] = true;
     }
-    let candidates = |tree: &Forest<'_>| {
-        tree.keys.iter().enumerate()
-            .filter_map(|(i, k)| (!matches!(k, Content::Root)).then_some(i))
-            .collect::<Vec<_>>()
-    };
-    let (left, right) = (candidates(old), candidates(new));
+    let mut left_rem: Vec<usize> = old
+        .kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (!matches!(k, NodeKind::Root) && matched[i].is_none()).then_some(i))
+        .collect();
+    let mut right_rem: Vec<usize> = new
+        .kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| (!matches!(k, NodeKind::Root) && !used[i]).then_some(i))
+        .collect();
     let mut pending = seeds;
-    let mut containers = Vec::new();
+    let mut containers: Vec<(usize, usize)> = Vec::new();
+    let mut old_cidx: HashMap<usize, usize> = HashMap::new();
+    let mut flags: Vec<u8> = Vec::new();
+    let mark_parent = |oi: usize, old_cidx: &HashMap<usize, usize>, flags: &mut [u8]| {
+        if let Some(op) = old.parents[oi]
+            && let Some(&idx) = old_cidx.get(&op)
+        {
+            flags[idx] |= DIRTY_ALL;
+        }
+    };
     loop {
         while let Some((i, j)) = pending.pop() {
             let (left, right) = (&old.children[i], &new.children[j]);
             if !left.is_empty() && !right.is_empty() {
-                containers.push((i, j));
-                pending.extend(match_exact(&a, &b, left, right, &mut matched, &mut used));
+                let cidx = if let Some(&idx) = old_cidx.get(&i) {
+                    idx
+                } else {
+                    let idx = containers.len();
+                    containers.push((i, j));
+                    old_cidx.insert(i, idx);
+                    flags.push(DIRTY_ALL);
+                    idx
+                };
+                if let Some(ctx) = span_ctx {
+                    let gained = match_unchanged_spans(old, new, i, j, &mut matched, &mut used, ctx);
+                    if !gained.is_empty() {
+                        flags[cidx] |= DIRTY_ALL;
+                        pending.extend(gained);
+                    }
+                }
+                let gained = match_exact(&old.keys, &new.keys, left, right, &mut matched, &mut used);
+                if !gained.is_empty() {
+                    flags[cidx] |= DIRTY_ALL;
+                    pending.extend(gained);
+                }
             }
         }
-        pending = match_unique(&a, &b, left.iter().copied(), right.iter().copied(), &mut matched, &mut used);
-        if !pending.is_empty() {
+        left_rem.retain(|&oi| matched[oi].is_none());
+        right_rem.retain(|&nj| !used[nj]);
+        if left_rem.is_empty() || right_rem.is_empty() {
+            return matched;
+        }
+        let gained = match_unique(&old.keys, &new.keys, &left_rem, &right_rem, &mut matched, &mut used);
+        if !gained.is_empty() {
+            for &(oi, nj) in &gained {
+                mark_parent(oi, &old_cidx, &mut flags);
+                pending.push((oi, nj));
+            }
             continue;
         }
-        for container in [true, false] {
-            for &(i, j) in &containers {
-                pending.extend(match_gaps(
-                    &a, &b, &old.children[i], &new.children[j], &mut matched, &mut used,
-                    &|x, y| x.container() == container && x.compatible(y),
-                ));
+        for (want_container, bit) in [(true, DIRTY_CONTAINER_GAP), (false, DIRTY_LEAF_GAP)] {
+            for cidx in 0..containers.len() {
+                if flags[cidx] & bit == 0 {
+                    continue;
+                }
+                flags[cidx] &= !bit;
+                let (i, j) = containers[cidx];
+                let gained = match_gaps(
+                    old, new, &old.children[i], &new.children[j], &mut matched, &mut used, want_container,
+                );
+                if !gained.is_empty() {
+                    flags[cidx] |= DIRTY_ALL;
+                    for &(oi, nj) in &gained {
+                        mark_parent(oi, &old_cidx, &mut flags);
+                        pending.push((oi, nj));
+                    }
+                }
             }
             if !pending.is_empty() {
                 break;
+            }
+        }
+        if !pending.is_empty() {
+            continue;
+        }
+        for cidx in 0..containers.len() {
+            if flags[cidx] & DIRTY_SPLIT == 0 {
+                continue;
+            }
+            flags[cidx] &= !DIRTY_SPLIT;
+            let (i, j) = containers[cidx];
+            let gained = match_split_container_children(
+                old, new, &old.children[i], &new.children[j], &mut matched, &mut used,
+            );
+            if !gained.is_empty() {
+                flags[cidx] |= DIRTY_ALL;
+                for &(oi, nj) in &gained {
+                    mark_parent(oi, &old_cidx, &mut flags);
+                    pending.push((oi, nj));
+                }
             }
         }
         if pending.is_empty() {
@@ -548,27 +965,61 @@ fn pair_containers(
     }
 }
 
+fn copy_block_ids_and_folds(from: &Block, to: &mut Block) {
+    match (from, to) {
+        (Block::Raw { id: a, .. }, Block::Raw { id: b, .. }) => *b = *a,
+        (Block::Details { fold: fa, children: a }, Block::Details { fold: fb, children: b }) => {
+            fb.id = fa.id;
+            if fa.folded == fa.open {
+                fb.folded = fa.folded;
+            }
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                copy_block_ids_and_folds(ca, cb);
+            }
+        }
+        (Block::Quote(a), Block::Quote(b)) => {
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                copy_block_ids_and_folds(ca, cb);
+            }
+        }
+        (Block::List { items: a, .. }, Block::List { items: b, .. }) => {
+            for (ia, ib) in a.iter().zip(b.iter_mut()) {
+                for (ca, cb) in ia.blocks.iter().zip(ib.blocks.iter_mut()) {
+                    copy_block_ids_and_folds(ca, cb);
+                }
+            }
+        }
+        (Block::Columns(a), Block::Columns(b)) => {
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                for (ba, bb) in ca.blocks.iter().zip(cb.blocks.iter_mut()) {
+                    copy_block_ids_and_folds(ba, bb);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn adopt_blocks(old: &[Entry], new: &mut [Entry]) {
-    fn tree(entries: &[Entry]) -> Forest<'_> {
-        let mut tree = Forest::default();
-        let root = tree.push(None, Content::Root);
-        tree.blocks(root, entries.iter().map(|e| &e.block));
-        tree
+    #[derive(Clone, Copy)]
+    enum Transfer {
+        Raw(BlockId),
+        Fold { id: BlockId, folded: Option<bool> },
     }
 
-    fn apply(block: &mut Block, transfers: &HashMap<BlockId, &Block>) {
+    fn apply(block: &mut Block, transfers: &HashMap<BlockId, Transfer>) {
         let from = block.id().and_then(|id| transfers.get(&id).copied());
         match block {
             Block::Raw { id, .. } => {
-                if let Some(Block::Raw { id: prev, .. }) = from {
-                    *id = *prev;
+                if let Some(Transfer::Raw(prev)) = from {
+                    *id = prev;
                 }
             }
             Block::Details { fold, children } => {
-                if let Some(Block::Details { fold: prev, .. }) = from {
-                    fold.id = prev.id;
-                    if prev.folded == prev.open {
-                        fold.folded = prev.folded;
+                if let Some(Transfer::Fold { id: prev, folded }) = from {
+                    fold.id = prev;
+                    if let Some(f) = folded {
+                        fold.folded = f;
                     }
                 }
                 for child in children {
@@ -598,25 +1049,82 @@ fn adopt_blocks(old: &[Entry], new: &mut [Entry]) {
         }
     }
 
-    let a = tree(old);
-    let b = tree(new);
-    let matched = pair_containers(&a, &b, vec![(0, 0)]);
-    let mut transfers = HashMap::new();
-    for (i, &target) in matched.iter().enumerate() {
-        if let Some(j) = target
-            && let (Content::Block(from), Content::Block(to)) = (&a.keys[i], &b.keys[j])
-            && let Some(id) = to.id()
-        {
-            transfers.insert(id, *from);
-        }
+    let prefix = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a.block == b.block)
+        .count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a.block == b.block)
+        .count();
+    for i in 0..prefix {
+        new[i].id = old[i].id;
+        copy_block_ids_and_folds(&old[i].block, &mut new[i].block);
     }
-    let top: HashMap<_, _> = b.children[0].iter().copied().zip(0usize..).collect();
-    for (entry, &i) in old.iter().zip(&a.children[0]) {
-        if let Some(j) = matched[i].and_then(|j| top.get(&j).copied()) {
-            new[j].id = entry.id;
-        }
+    for k in 0..suffix {
+        let oi = old.len() - 1 - k;
+        let ni = new.len() - 1 - k;
+        new[ni].id = old[oi].id;
+        copy_block_ids_and_folds(&old[oi].block, &mut new[ni].block);
     }
-    for entry in new {
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_end = new.len() - suffix;
+    let new_mid = &mut new[prefix..new_end];
+    if old_mid.is_empty() || new_mid.is_empty() {
+        return;
+    }
+
+    let (transfers, top_pairs) = {
+        let mut interner = NativeInterner::new();
+        let mut a = Forest::default();
+        let mut a_refs: Vec<&Block> = Vec::new();
+        let a_root = a.push(None, NodeKind::Root, 0, None);
+        for entry in old_mid {
+            interner.push_block(&mut a, a_root, &entry.block, &mut a_refs);
+        }
+        let mut b = Forest::default();
+        let mut b_refs: Vec<&Block> = Vec::new();
+        let b_root = b.push(None, NodeKind::Root, 0, None);
+        for entry in new_mid.iter() {
+            interner.push_block(&mut b, b_root, &entry.block, &mut b_refs);
+        }
+        let matched = pair_containers(&a, &b, vec![(0, 0)], None);
+        let mut transfers: HashMap<BlockId, Transfer> = HashMap::new();
+        for (i, &target) in matched.iter().enumerate() {
+            if let Some(j) = target
+                && i > 0
+                && j > 0
+                && !matches!(a.kinds[i], NodeKind::ListItem | NodeKind::Column)
+                && !matches!(b.kinds[j], NodeKind::ListItem | NodeKind::Column)
+                && let Some(id) = b_refs[j - 1].id()
+            {
+                let transfer = match a_refs[i - 1] {
+                    Block::Raw { id: prev, .. } => Transfer::Raw(*prev),
+                    Block::Details { fold: prev, .. } => Transfer::Fold {
+                        id: prev.id,
+                        folded: (prev.folded == prev.open).then_some(prev.folded),
+                    },
+                    _ => continue,
+                };
+                transfers.insert(id, transfer);
+            }
+        }
+        let top: HashMap<_, _> = b.children[0].iter().copied().zip(0usize..).collect();
+        let mut top_pairs = Vec::new();
+        for (entry, &i) in old_mid.iter().zip(&a.children[0]) {
+            if let Some(j) = matched[i].and_then(|j| top.get(&j).copied()) {
+                top_pairs.push((j, entry.id));
+            }
+        }
+        (transfers, top_pairs)
+    };
+    for (j, id) in top_pairs {
+        new_mid[j].id = id;
+    }
+    for entry in new_mid {
         apply(&mut entry.block, &transfers);
     }
 }
@@ -631,7 +1139,25 @@ pub(crate) fn changed_bytes(old: &str, new: &str) -> (Range<usize>, Range<usize>
     (head..old.len() - tail, head..new.len() - tail)
 }
 
-type FoldSig<'a> = ((bool, &'a str), Vec<(crate::rawview::HtmlSlotKind, &'a str, Option<usize>)>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum InnerChild<'a> {
+    Text(crate::rawview::HtmlSlotKind, &'a str),
+    Node(usize),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum InnerSig<'a> {
+    Code(Option<&'a str>, &'a str),
+    Fold {
+        written: bool,
+        summary: &'a str,
+        children: Vec<InnerChild<'a>>,
+    },
+    Container {
+        kind: crate::rawview::RawContainerKind,
+        children: Vec<InnerChild<'a>>,
+    },
+}
 
 struct InnerPlace {
     root: usize,
@@ -640,68 +1166,115 @@ struct InnerPlace {
 }
 
 #[derive(Default)]
-struct InnerTree<'a> {
-    tree: Forest<'a>,
+struct InnerTree {
+    tree: Forest,
     places: Vec<InnerPlace>,
     roots: Vec<usize>,
 }
 
-impl<'a> InnerTree<'a> {
-    /// Index each child once. Intern fold contents from the leaves up so
-    /// neither the text nor its hash has to be copied to each ancestor.
-    fn read(
+impl InnerTree {
+    /// Index each node once from `raw.nodes`, interning nested content from the
+    /// leaves up so neither text nor its hash is copied or recomputed per round.
+    fn read<'a>(
         texts: &'a [std::rc::Rc<crate::rawview::RawTexts>],
-        signatures: &mut HashMap<FoldSig<'a>, usize>,
+        signatures: &mut HashMap<InnerSig<'a>, usize>,
+        summaries: &mut HashMap<&'a str, usize>,
     ) -> Self {
-        use crate::rawview::HtmlSlotKind;
+        use crate::rawview::{RawContainerKind, RawTreeNode};
         let mut out = Self::default();
         for (root, raw) in texts.iter().enumerate() {
-            let top = out.tree.push(None, Content::Root);
-            out.roots.push(top);
-            out.places.push(InnerPlace { root, slot: 0, span: 0..0 });
-            let mut spans = raw.inner_spans.iter();
-            let mut parents = vec![top; raw.fold_count()];
-            let mut bodies: Vec<FoldSig<'a>> = vec![((false, ""), Vec::new()); raw.fold_count()];
-            for (slot, text) in raw.in_order() {
-                let parent = text.enclosing_details.last().map(|&(index, _)| index);
-                let value = text.flat.text.as_str();
-                let fold = text.details_summary.map(|(index, _)| index);
-                if let Some(p) = parent {
-                    bodies[p].1.push((text.kind, value, fold));
-                }
-                let container = parent.map_or(top, |p| parents[p]);
-                let slot = if let Some(ix) = fold {
-                    bodies[ix].0 = (text.written, value);
-                    parents[ix] = out.tree.push(Some(container), Content::Fold(ix));
-                    ix
-                } else if text.kind == HtmlSlotKind::Code {
-                    out.tree.push(Some(container), Content::Code(text.lang.as_deref(), value));
-                    slot
-                } else {
-                    continue;
-                };
-                out.places.push(InnerPlace { root, slot, span: spans.next().cloned().unwrap_or(0..0) });
+            let nodes = &raw.nodes;
+            if nodes.is_empty() {
+                let top = out.tree.push(None, NodeKind::Root, 0, None);
+                out.roots.push(top);
+                out.places.push(InnerPlace { root, slot: 0, span: 0..0 });
+                continue;
             }
-            for (i, mut sig) in bodies.into_iter().enumerate().rev() {
-                if parents[i] == top {
-                    continue;
-                }
-                for (_, _, child) in &mut sig.1 {
-                    if let Some(ix) = *child
-                        && let Content::Fold(key) = out.tree.keys[parents[ix]]
-                    {
-                        *child = Some(key);
+            let mut map: Vec<Option<usize>> = vec![None; nodes.len()];
+            let mut child_sigs: Vec<Vec<(Option<usize>, InnerChild<'a>)>> = vec![Vec::new(); nodes.len()];
+            for (ni, node) in nodes.iter().enumerate() {
+                match node {
+                    RawTreeNode::Container { parent, kind } => {
+                        let parent_f = parent.and_then(|p| map[p]);
+                        let nk = if *kind == RawContainerKind::Root {
+                            NodeKind::Root
+                        } else {
+                            NodeKind::RawContainer(*kind)
+                        };
+                        let fi = out.tree.push(parent_f, nk, 0, None);
+                        map[ni] = Some(fi);
+                        if *kind == RawContainerKind::Root {
+                            out.roots.push(fi);
+                        }
+                        out.places.push(InnerPlace { root, slot: 0, span: 0..0 });
+                        if let Some(p) = *parent {
+                            child_sigs[p].push((Some(fi), InnerChild::Node(0)));
+                        }
+                    }
+                    RawTreeNode::Fold { parent, index, span, .. } => {
+                        let parent_f = map[*parent];
+                        let fi = out.tree.push(parent_f, NodeKind::RawFold, 0, None);
+                        map[ni] = Some(fi);
+                        out.places.push(InnerPlace { root, slot: *index, span: span.clone() });
+                        child_sigs[*parent].push((Some(fi), InnerChild::Node(0)));
+                    }
+                    RawTreeNode::Code { parent, slot, span } => {
+                        let parent_f = map[*parent];
+                        let fi = out.tree.push(parent_f, NodeKind::RawCode, 0, None);
+                        map[ni] = Some(fi);
+                        out.places.push(InnerPlace { root, slot: *slot, span: span.clone() });
+                        child_sigs[*parent].push((Some(fi), InnerChild::Node(0)));
+                    }
+                    RawTreeNode::Text { parent, slot } => {
+                        if let Some(ts) = raw.get(*slot) {
+                            child_sigs[*parent].push((None, InnerChild::Text(ts.kind, ts.flat.text.as_str())));
+                        }
                     }
                 }
-                let next = signatures.len();
-                out.tree.keys[parents[i]] = Content::Fold(*signatures.entry(sig).or_insert(next));
+            }
+            for ni in (0..nodes.len()).rev() {
+                let Some(fi) = map[ni] else { continue };
+                let children: Vec<InnerChild<'a>> = child_sigs[ni]
+                    .iter()
+                    .map(|&(child_fi, ch)| match child_fi {
+                        Some(cfi) => InnerChild::Node(out.tree.keys[cfi]),
+                        None => ch,
+                    })
+                    .collect();
+                match &nodes[ni] {
+                    RawTreeNode::Container { kind: RawContainerKind::Root, .. } => {
+                        out.tree.keys[fi] = 0;
+                    }
+                    RawTreeNode::Container { kind, .. } => {
+                        let sig = InnerSig::Container { kind: *kind, children };
+                        let next = signatures.len() + 1;
+                        out.tree.keys[fi] = *signatures.entry(sig).or_insert(next);
+                    }
+                    RawTreeNode::Fold { written, summary_slot, .. } => {
+                        let summary = summary_slot
+                            .and_then(|s| raw.get(s))
+                            .map_or("", |t| t.flat.text.as_str());
+                        if *written && !summary.is_empty() {
+                            let next = summaries.len() + 1;
+                            out.tree.labels[fi] = Some(*summaries.entry(summary).or_insert(next));
+                        }
+                        let sig = InnerSig::Fold { written: *written, summary, children };
+                        let next = signatures.len() + 1;
+                        out.tree.keys[fi] = *signatures.entry(sig).or_insert(next);
+                    }
+                    RawTreeNode::Code { slot, .. } => {
+                        let (lang, text) = raw
+                            .get(*slot)
+                            .map_or((None, ""), |t| (t.lang.as_deref(), t.flat.text.as_str()));
+                        let sig = InnerSig::Code(lang, text);
+                        let next = signatures.len() + 1;
+                        out.tree.keys[fi] = *signatures.entry(sig).or_insert(next);
+                    }
+                    RawTreeNode::Text { .. } => {}
+                }
             }
         }
         out
-    }
-
-    fn nodes(&self, root: usize) -> Range<usize> {
-        self.roots[root] + 1..self.roots.get(root + 1).copied().unwrap_or(self.places.len())
     }
 }
 
@@ -721,45 +1294,36 @@ fn pair_raw_inner_batch(
         .map(|&(kind, src)| Document::read_raw_texts_with_refs(new_refs, kind, src))
         .collect();
     let mut signatures = HashMap::new();
-    let a = InnerTree::read(&old_texts, &mut signatures);
-    let b = InnerTree::read(&new_texts, &mut signatures);
-    let mut seeds = Vec::new();
-    for &(i, j) in paired_roots {
-        seeds.push((a.roots[i], b.roots[j]));
-        let (old, new) = (old_raws[i].1, new_raws[j].1);
-        let changed = edit.clone().unwrap_or_else(|| changed_bytes(old, new).0);
-        let mut by_span: HashMap<_, _> = b.nodes(j)
-            .map(|k| (b.places[k].span.clone(), k)).collect();
-        for k in a.nodes(i) {
-            let r = &a.places[k].span;
-            if r.is_empty() || r.end > old.len() {
-                continue;
-            }
-            let target = if r.end <= changed.start {
-                r.clone()
-            } else if r.start >= changed.end {
-                new.len() - (old.len() - r.start)..new.len() - (old.len() - r.end)
-            } else {
-                continue;
-            };
-            if let Some(&l) = by_span.get(&target)
-                && a.tree.keys[k] == b.tree.keys[l]
-            {
-                by_span.remove(&target);
-                seeds.push((k, l));
-            }
-        }
-    }
+    let mut summaries = HashMap::new();
+    let a = InnerTree::read(&old_texts, &mut signatures, &mut summaries);
+    let b = InnerTree::read(&new_texts, &mut signatures, &mut summaries);
+    let seeds: Vec<(usize, usize)> = paired_roots
+        .iter()
+        .map(|&(i, j)| (a.roots[i], b.roots[j]))
+        .collect();
+    let root_edits: HashMap<(usize, usize), (Range<usize>, usize, usize)> = paired_roots
+        .iter()
+        .map(|&(i, j)| {
+            let (old_s, new_s) = (old_raws[i].1, new_raws[j].1);
+            let changed = edit.clone().unwrap_or_else(|| changed_bytes(old_s, new_s).0);
+            ((i, j), (changed, old_s.len(), new_s.len()))
+        })
+        .collect();
+    let span_ctx = SpanContext {
+        old_places: &a.places,
+        new_places: &b.places,
+        root_edits: &root_edits,
+    };
 
     let mut out = vec![RawInner::default(); new_raws.len()];
-    for (k, target) in pair_containers(&a.tree, &b.tree, seeds).into_iter().enumerate() {
+    for (k, target) in pair_containers(&a.tree, &b.tree, seeds, Some(&span_ctx)).into_iter().enumerate() {
         let Some(l) = target else { continue };
         let from = &a.places[k];
         let to = &b.places[l];
         let Some(ids) = old_raws[from.root].3 else { continue };
-        let fold = match a.tree.keys[k] {
-            Content::Fold(_) => true,
-            Content::Code(..) => false,
+        let fold = match a.tree.kinds[k] {
+            NodeKind::RawFold => true,
+            NodeKind::RawCode => false,
             _ => continue,
         };
         let map = if fold { &ids.folds } else { &ids.codes };
@@ -1166,13 +1730,6 @@ fn check_dup_block(block: &Block, seen: &mut HashSet<BlockId>) -> Option<BlockId
             cols.iter().flat_map(|col| &col.blocks).find_map(|c| check_dup_block(c, seen))
         }
         Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => None,
-    }
-}
-
-fn same_kind(a: &Block, b: &Block) -> bool {
-    match (a, b) {
-        (Block::Raw { kind: a, .. }, Block::Raw { kind: b, .. }) => a == b,
-        _ => discriminant(a) == discriminant(b),
     }
 }
 
@@ -3143,5 +3700,109 @@ mod tests {
         assert_eq!(doc.ref_defs().get("ref").map(|(d, _)| d), Some("https://old.example"));
         assert_eq!(link_dest(&doc, &para_path), "https://old.example");
         assert_eq!(link_dest(&doc, &cell_path), "https://old.example");
+    }
+
+    #[test]
+    fn raw_inner_swap_multi_block_list_split_and_gap_move() {
+        use crate::edit::Step;
+        use crate::imglayout::{Gap, ImagePlace, move_to_gap};
+        let p = TextPath::top(0);
+        let code_slots = |d: &Document, raw: &TextPath| -> Vec<usize> {
+            d.raw_texts(raw)
+                .unwrap()
+                .in_order()
+                .filter(|(_, s)| s.kind == crate::rawview::HtmlSlotKind::Code)
+                .map(|(ix, _)| ix)
+                .collect()
+        };
+
+        // A (point 2): whole-text reload swapping two folds with equal code keeps each code with its fold.
+        let same_code = "<pre><code>same</code></pre>";
+        let fa = format!("<details><summary>A</summary>{same_code}</details>");
+        let fb = format!("<details><summary>B</summary>{same_code}</details>");
+        let mut old = Document::open(&format!("<div>\n{fa}\n{fb}\n</div>\n"));
+        let cs = code_slots(&old, &p);
+        let id_a = old.ensure_code_key(&Document::raw_html_path(&p, cs[0])).unwrap();
+        let id_b = old.ensure_code_key(&Document::raw_html_path(&p, cs[1])).unwrap();
+        assert!(old.toggle_html_details(&p, 1, false));
+        let mut reloaded = Document::open(&format!("<div>\n{fb}\n{fa}\n</div>\n"));
+        reloaded.adopt_from(&mut old);
+        assert_eq!(reloaded.duplicate_block_id(), None);
+        assert_eq!(reloaded.html_details_overrides(&p), HashMap::from([(0, true)]));
+        let cs2 = code_slots(&reloaded, &p);
+        assert_eq!(reloaded.code_key(&Document::raw_html_path(&p, cs2[0])), Some(id_b));
+        assert_eq!(reloaded.code_key(&Document::raw_html_path(&p, cs2[1])), Some(id_a));
+
+        // B (point 3): swapping HTML <li> items with equal code/fold keeps IDs with their items.
+        let li_a = "<li><p>A</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>";
+        let li_b = "<li><p>B</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>";
+        let mut old_ul = Document::open(&format!("<div>\n<ul>\n{li_a}\n{li_b}\n</ul>\n</div>\n"));
+        let ucs = code_slots(&old_ul, &p);
+        let uid_a = old_ul.ensure_code_key(&Document::raw_html_path(&p, ucs[0])).unwrap();
+        let uid_b = old_ul.ensure_code_key(&Document::raw_html_path(&p, ucs[1])).unwrap();
+        assert!(old_ul.toggle_html_details(&p, 1, false));
+        let mut new_ul = Document::open(&format!("<div>\n<ul>\n{li_b}\n{li_a}\n</ul>\n</div>\n"));
+        new_ul.adopt_from(&mut old_ul);
+        assert_eq!(new_ul.duplicate_block_id(), None);
+        assert_eq!(new_ul.html_details_overrides(&p), HashMap::from([(0, true)]));
+        let ucs2 = code_slots(&new_ul, &p);
+        assert_eq!(new_ul.code_key(&Document::raw_html_path(&p, ucs2[0])), Some(uid_b));
+        assert_eq!(new_ul.code_key(&Document::raw_html_path(&p, ucs2[1])), Some(uid_a));
+
+        // B (point 3): one replacement across three inner blocks keeps all three IDs.
+        let before3 = "<div>\n<details><summary>A</summary><p>a1</p></details><pre><code>c1</code></pre><details><summary>B</summary><p>b1</p></details>\n</div>\n";
+        let after3 = "<div>\n<details><summary>A</summary><p>a2</p></details><pre><code>c2</code></pre><details><summary>B</summary><p>b2</p></details>\n</div>\n";
+        let mut doc3 = Document::open(before3);
+        let c3_slot = code_slots(&doc3, &p)[0];
+        let c3_id = doc3.ensure_code_key(&Document::raw_html_path(&p, c3_slot)).unwrap();
+        assert!(doc3.toggle_html_details(&p, 0, false));
+        assert!(doc3.toggle_html_details(&p, 1, false));
+        doc3.set_open_raw_block(Some(p.clone()));
+        let len3 = doc3.flat(&p).unwrap().text.len();
+        doc3.replace_raw_range(&p, 0, len3, after3);
+        doc3.set_open_raw_block(None);
+        assert_eq!(doc3.duplicate_block_id(), None);
+        assert_eq!(doc3.html_details_overrides(&p), HashMap::from([(0, true), (1, true)]));
+        let c3_slot2 = code_slots(&doc3, &p)[0];
+        assert_eq!(doc3.code_key(&Document::raw_html_path(&p, c3_slot2)), Some(c3_id));
+
+        // E (rare #7): splitting a list item holding two equal code blocks keeps both IDs in order
+        // and never steals across another list.
+        let list_before = "- one\n\n  ```\n  X\n  ```\n\n  two\n\n  ```\n  X\n  ```\n";
+        let list_after = "- one\n\n  ```\n  X\n  ```\n\n- two\n\n  ```\n  X\n  ```\n";
+        let mut old_list = Document::open(list_before);
+        let x0 = old_list.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id().unwrap();
+        let x1 = old_list.node(&TextPath { block: 0, steps: vec![Step::List(0, 3)], cell: None }).unwrap().id().unwrap();
+        assert_ne!(x0, x1);
+        let mut new_list = Document::open(list_after);
+        new_list.adopt_from(&mut old_list);
+        assert_eq!(new_list.duplicate_block_id(), None);
+        assert_eq!(new_list.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), Some(x0));
+        assert_eq!(new_list.node(&TextPath { block: 0, steps: vec![Step::List(1, 1)], cell: None }).unwrap().id(), Some(x1));
+
+        // Separate list does not steal duplicate code ID from the first list.
+        let two_lists_before = "- a\n\n  ```\n  X\n  ```\n\nMid\n\n* b\n\n  ```\n  X\n  ```\n";
+        let two_lists_after = "- a\n\n  ```\n  changed\n  ```\n\nMid\n\n* b\n\n  ```\n  X\n  ```\n";
+        let mut old_two = Document::open(two_lists_before);
+        let first_x = old_two.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id().unwrap();
+        let second_x = old_two.node(&TextPath { block: 2, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id().unwrap();
+        let mut new_two = Document::open(two_lists_after);
+        new_two.adopt_from(&mut old_two);
+        assert_eq!(new_two.duplicate_block_id(), None);
+        assert_eq!(new_two.node(&TextPath { block: 2, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), Some(second_x));
+        assert_ne!(new_two.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), Some(second_x));
+        assert_eq!(new_two.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), Some(first_x));
+
+        // C (gaps): moving one image out of a 3-image HTML row inside a fold keeps the remaining row's ID.
+        let img_src = "<details open>\n<summary>S</summary>\n\n<img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\">\n\n</details>\n";
+        let mut img_doc = Document::open(img_src);
+        let row_path = TextPath { block: 0, steps: vec![Step::Details(1)], cell: None };
+        let row_id = img_doc.node(&row_path).unwrap().id().unwrap();
+        let edit = move_to_gap(&img_doc, ImagePlace { line: row_path.clone(), index: 0 }, &Gap::in_note(0), Document::open)
+            .expect("gap move");
+        edit.apply(&mut img_doc);
+        assert_eq!(img_doc.duplicate_block_id(), None);
+        let kept_path = TextPath { block: 1, steps: vec![Step::Details(1)], cell: None };
+        assert_eq!(img_doc.node(&kept_path).unwrap().id(), Some(row_id));
     }
 }

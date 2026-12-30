@@ -718,12 +718,7 @@ impl Document {
         if next.text.ends_with('\n') {
             written.push('\n');
         }
-        if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            crate::edit::replace_source(source, None, &written, None);
-            true
-        } else {
-            false
-        }
+        self.node_mut(p).and_then(|b| b.replace_raw_source(None, &written)).is_some()
     }
 
     /// Updates the info string (`params`, e.g., language) of the code block at `p`,
@@ -788,12 +783,7 @@ impl Document {
         if extra_nl && !written.ends_with('\n') {
             written.push('\n');
         }
-        if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            crate::edit::replace_source(source, None, &written, None);
-            true
-        } else {
-            false
-        }
+        self.node_mut(p).and_then(|b| b.replace_raw_source(None, &written)).is_some()
     }
 
     /// Enter at the end of a paragraph reading ```` ```lang ```` or `~~~lang`
