@@ -2167,6 +2167,8 @@ impl NotePeek {
         if next == cur {
             return;
         }
+        self.close_ctx_menu(cx);
+        crate::smooth_scroll::note_scroll_effect();
         if let Err(e) = crate::settings::save_preview_size(&self.host.settings_path, next) {
             (self.host.on_toast)(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }

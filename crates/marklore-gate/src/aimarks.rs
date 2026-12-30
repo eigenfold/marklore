@@ -3909,6 +3909,11 @@ mod tests {
             store
                 .change_marks(file, |list| {
                     list.push(serde_json::json!({"id": id, "quote": "Beta text.", "text": "Explain this"}));
+                    if file == &gone {
+                        for i in 0..20 {
+                            list.push(serde_json::json!({"id": format!("extra-{i}"), "quote": "Gone text.", "text": "More context to overflow panel"}));
+                        }
+                    }
                     Ok(())
                 })
                 .unwrap();
@@ -4041,6 +4046,25 @@ mod tests {
         assert_eq!(shown(vcx), Some(Some(ContentsSurface::AiMarks)));
         vcx.simulate_event(ScrollEvent {
             position: heading.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (Some(Some(ContentsSurface::AiMarks)), true), "Ctrl+touchpad keeps card open");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: heading.center(),
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (Some(Some(ContentsSurface::AiMarks)), true), "upward wheel at top keeps card open");
+        vcx.simulate_event(ScrollEvent {
+            position: heading.center(),
             delta: ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
@@ -4048,6 +4072,14 @@ mod tests {
         });
         vcx.run_until_parked();
         assert_eq!((shown(vcx), has_panel(vcx)), (None, true));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.panel_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
 
         // A press on the card leaves the panel open; the card closes with it.
         hover(vcx, heading.center());

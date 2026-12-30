@@ -14,6 +14,8 @@ pub(crate) use viewer::viewer_shot_bounds;
 #[cfg(feature = "shot")]
 pub(crate) use zoom::{diagram_ctrl_wheel_step, set_inline_zoom};
 pub(crate) use zoom::{diagram_takes_scroll, inline_zoom, with_error};
+#[cfg(test)]
+pub(crate) use zoom::inline_scroll_x;
 
 use std::cell::RefCell;
 #[cfg(any(feature = "shot", test))]

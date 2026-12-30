@@ -718,46 +718,50 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
-}
-
-fn dismiss_floating_on_editor_scroll(zoomer: &Entity<Editor>, window: &mut Window, cx: &mut App) {
-    if zoomer.read(cx).has_peek_wait() {
-        zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
-    }
-    if {
-        let e = zoomer.read(cx);
-        e.link_hover.is_pointer_active()
-            || e.is_preview_visible(cx)
-            || e.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
-    } {
-        zoomer.update(cx, |e, cx| {
-            e.dismiss_link_tooltip(false, cx);
-            e.dismiss_link_preview(false, cx);
-            if e.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
-                e.close_backlinks_card(cx);
+    /// Closes every transient editor float after the page under them actually
+    /// scrolled or changed size (text zoom or inline diagram zoom).
+    pub(crate) fn dismiss_floating_on_viewport_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::smooth_scroll::note_scroll_effect();
+        if self.has_peek_wait() {
+            self.stop_peek_waits(cx);
+        }
+        if let Some(pk) = self.note_peek().cloned() {
+            let page = cx.entity_id();
+            pk.update(cx, |p, cx| p.close_contents(Some(page), cx));
+        }
+        if self.link_hover.is_pointer_active()
+            || self.is_preview_visible(cx)
+            || self.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
+        {
+            self.dismiss_link_tooltip(false, cx);
+            self.dismiss_link_preview(false, cx);
+            if self.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
+                self.close_backlinks_card(cx);
             }
-        });
-    }
-    if zoomer.read(cx).ctx_menu.is_some() {
-        zoomer.update(cx, |e, cx| e.close_ctx_menu(true, window, cx));
-    }
-    if zoomer.read(cx).breadcrumb.has_open_menu() {
-        zoomer.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
-    }
-    if zoomer.read(cx).link_box.is_some() {
-        zoomer.update(cx, |e, cx| e.close_link_box(true, window, cx));
-    }
-    if zoomer.read(cx).color_picker.open.is_some() {
-        zoomer.update(cx, |e, cx| e.close_color_picker(true, window, cx));
-    }
-    if zoomer.read(cx).bubble.is_shown() {
-        zoomer.update(cx, |e, cx| {
-            if e.bubble.focus.is_focused(window) {
-                window.focus(&e.focus, cx);
+        }
+        if self.ctx_menu.is_some() {
+            self.close_ctx_menu(true, window, cx);
+        }
+        if self.breadcrumb.has_open_menu() {
+            self.close_breadcrumb_menu(cx);
+        }
+        if self.link_box.is_some() {
+            self.close_link_box(true, window, cx);
+        }
+        if self.color_picker.open.is_some() {
+            self.close_color_picker(true, window, cx);
+        }
+        if self.bubble.is_shown() {
+            if self.bubble.focus.is_focused(window) {
+                window.focus(&self.focus, cx);
             }
-            e.bubble.clear_shown();
+            self.bubble.clear_shown();
             cx.notify();
-        });
+        }
     }
 }
 
@@ -775,6 +779,20 @@ impl Render for Editor {
         self.sync_math_pop_focus(window, cx);
         self.reconcile_breadcrumb_focus(window, cx);
         self.sync_focus_origin_subs(window, cx);
+        if self.drag.leave_subs.is_none() {
+            let focus = self.focus.clone();
+            let blur = cx.on_blur(&focus, window, |e, _, cx| {
+                if e.stop_drag() {
+                    cx.notify();
+                }
+            });
+            let activation = cx.observe_window_activation(window, |e, window, cx| {
+                if !window.is_window_active() && e.stop_drag() {
+                    cx.notify();
+                }
+            });
+            self.drag.leave_subs = Some([blur, activation]);
+        }
         if !self.doc.blocks.is_empty() {
             self.smooth_scroll.warm_ahead_if_idle(window);
         }
@@ -1041,6 +1059,10 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
+                if e.stop_drag() {
+                    cx.notify();
+                    return;
+                }
                 if e.cancel_image_gesture(cx) {
                     return;
                 }
@@ -1248,6 +1270,25 @@ impl Render for Editor {
                         });
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
+                        let esc_ed = ctx_mouse.clone();
+                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || ev.keystroke.key != "escape"
+                                || ev.keystroke.modifiers.modified()
+                                || !esc_ed.read(cx).focus.is_focused(window)
+                            {
+                                return;
+                            }
+                            if esc_ed.update(cx, |e, cx| {
+                                let stopped = e.stop_drag();
+                                if stopped {
+                                    cx.notify();
+                                }
+                                stopped
+                            }) {
+                                cx.stop_propagation();
+                            }
+                        });
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 if mover.read(cx).index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
@@ -1264,17 +1305,21 @@ impl Render for Editor {
                             if !crate::smooth_scroll::is_capture(phase) {
                                 return;
                             }
-                            let wheel = crate::smooth_scroll::ctrl_wheel_action(ev);
-                            if wheel == crate::smooth_scroll::CtrlWheel::Pass
-                                && zoomer.read(cx).has_peek_wait()
-                            {
-                                zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
-                            }
+                            let wheel = crate::smooth_scroll::ctrl_wheel_action_at(
+                                ev,
+                                cx.background_executor().now(),
+                            );
                             // The diagram viewer takes the wheel itself (zoom).
                             if zoomer.read(cx).diagram_viewer.is_some() {
                                 return;
                             }
                             if zoomer.read(cx).preview_contains(ev.position, cx) {
+                                return;
+                            }
+                            if zoomer.read(cx).backlinks.repair_dialog.as_ref().is_some_and(|dlg| {
+                                dlg.bounds.get().is_some_and(|b| b.contains(&ev.position))
+                                    || dlg.scroll.bounds().contains(&ev.position)
+                            }) {
                                 return;
                             }
                             if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
@@ -1309,17 +1354,15 @@ impl Render for Editor {
                                         return;
                                     }
                                     cx.stop_propagation();
-                                    let changed = zoomer.update(cx, |e, cx| {
+                                    zoomer.update(cx, |e, cx| {
                                         let before = e.body_size;
                                         e.step_body_size(step, cx);
-                                        e.body_size != before
+                                        if e.body_size != before {
+                                            e.dismiss_floating_on_viewport_change(window, cx);
+                                        }
                                     });
-                                    if changed {
-                                        dismiss_floating_on_editor_scroll(&zoomer, window, cx);
-                                    }
                                 }
                                 crate::smooth_scroll::CtrlWheel::Pass => {
-                                    dismiss_floating_on_editor_scroll(&zoomer, window, cx);
                                     // The narrow library overlays this editor. Its wheel must reach the tree.
                                     if !editor_hit.should_handle_scroll(window) {
                                         return;
@@ -1334,8 +1377,12 @@ impl Render for Editor {
                                     if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                         cx.stop_propagation();
                                         let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                        zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
-                                        smooth.scroll_wheel(delta, motion, window, cx);
+                                        if smooth.scroll_wheel(delta, motion, window, cx) {
+                                            zoomer.update(cx, |e, cx| {
+                                                e.note_manual_scroll(cx);
+                                                e.dismiss_floating_on_viewport_change(window, cx);
+                                            });
+                                        }
                                     }
                                 }
                             }

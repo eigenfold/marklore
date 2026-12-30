@@ -2325,10 +2325,14 @@ impl Editor {
                     .on_click(cx.listener(|e, _, _, cx| e.show_more_backlinks(cx))),
             );
         }
+        let bl_wait_ed = cx.weak_entity();
+        let on_bl_scroll: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |_, cx| {
+            let _ = bl_wait_ed.update(cx, |e, _| e.stop_backlinks_wait());
+        });
         list = list.child(crate::smooth_scroll::wheel_for_handle(
             "backlinks-list-smooth",
             open.scroll.clone(),
-            None,
+            Some(on_bl_scroll),
         ));
 
         let card_focus = open.focus.clone();
