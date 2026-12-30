@@ -2514,6 +2514,19 @@ mod suite {
             vcx.run_until_parked();
         }
 
+        // The bubble learns where its selection stands from the frame after a
+        // zoom, and is drawn in the next one.
+        fn bubble_shown_again(
+            vcx: &mut gpui::VisualTestContext,
+            ed: &gpui::Entity<crate::editor::Editor>,
+        ) -> bool {
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| ed.read(cx).bubble.is_shown())
+        }
+
         fn list_top(list: &gpui::ListState) -> (usize, f32) {
             let t = list.logical_scroll_top();
             (t.item_ix, f32::from(t.offset_in_item))
@@ -2703,11 +2716,13 @@ mod suite {
                             let want_size = (default_size as i16 + step) as u16;
                             assert_eq!(e.body_size, want_size, "body {}: size stepped", row.case);
                             assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
-                            assert!(e.bubble.is_shown(), "body {}: bubble stays with its selection after zoom", row.case);
                             assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after zoom", row.case);
                         }
                     }
                 });
+                if matches!(row.want, crate::smooth_scroll::CtrlWheel::Zoom(_)) {
+                    assert!(bubble_shown_again(vcx, &ed), "body {}: bubble stays with its selection after zoom", row.case);
+                }
             }
 
             // Max-size no-op keeps floats open.
@@ -3021,10 +3036,12 @@ mod suite {
                             }
                             assert_eq!(e.body_size, default_size, "diagram {}: body size unchanged", row.case);
                             assert_eq!(list_top(&e.list), top_before, "diagram {}: scroll unchanged", row.case);
-                            assert!(e.bubble.is_shown(), "diagram {}: bubble stays with its selection after zoom", row.case);
                         }
                     }
                 });
+                if matches!(row.want, crate::smooth_scroll::CtrlWheel::Zoom(_)) {
+                    assert!(bubble_shown_again(vcx, &ed), "diagram {}: bubble stays with its selection after zoom", row.case);
+                }
             }
 
             // At ZOOM_MAX, Ctrl+wheel up does not change zoom and keeps bubble open.

@@ -1413,6 +1413,7 @@ mod tests {
         // Escape and move_no_button on MathInput stop drag without closing the input.
         {
             let mut app = TestAppContext::single();
+            app.update(|cx| crate::mathpop::bind_keys(cx));
             let text = "x+1".repeat(120);
             let (math, cx) = app.add_window_view(|_, cx| {
                 MathInput::new(WeakEntity::new_invalid(), text, false, font("sans"), px(16.0), Default::default(), cx)
