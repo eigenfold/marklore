@@ -1,19 +1,19 @@
 //! Demand-driven animated GIF decoding, forward worker, and shared memory budget.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, Weak, OnceLock, mpsc};
 use std::time::Duration;
 
 use gpui::{
     AnimatedImageFrame, AnimatedImageSource, AnimatedImageStep, BackgroundExecutor, ImageId,
-    ImageRepeat, Instant, RenderImage, Task, image_frame_at, normalize_gif_delay,
+    ImageRepeat, Instant, RenderImage, Task, ImageTimeline, normalize_gif_delay,
 };
 
 use crate::images::raster_cache::MAX_GPU_TEXTURE_DIM;
-use crate::imgdecode::resize_bgra_u8;
+use crate::imgdecode::{gif_dimensions, needs_downsampling, raster_want_dims, resize_bgra_u8};
+use gpui::{DevicePixels, Size, size};
 
 /// Shared decoded-pixel budget accounting between static images and animated streams.
 ///
@@ -24,6 +24,7 @@ pub(crate) struct AnimBudget {
     budget: usize,
     static_bytes: AtomicUsize,
     anim_bytes: AtomicUsize,
+    pressure: OnceLock<async_channel::Sender<()>>,
 }
 
 impl AnimBudget {
@@ -32,6 +33,7 @@ impl AnimBudget {
             budget,
             static_bytes: AtomicUsize::new(0),
             anim_bytes: AtomicUsize::new(0),
+            pressure: OnceLock::new(),
         })
     }
 
@@ -47,29 +49,25 @@ impl AnimBudget {
         self.static_bytes.store(bytes, Ordering::Relaxed);
     }
 
-    pub(crate) fn add_anim_bytes(&self, delta: usize) {
+    pub(crate) fn pressure(&self) -> async_channel::Receiver<()> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.pressure.set(tx).expect("one cache per budget");
+        rx
+    }
+
+    fn add_anim_bytes(&self, delta: usize) {
         if delta > 0 {
-            self.anim_bytes.fetch_add(delta, Ordering::Relaxed);
+            let used = self.anim_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+            if used + self.static_bytes.load(Ordering::Relaxed) > self.budget
+                && let Some(tx) = self.pressure.get()
+            {
+                let _ = tx.try_send(());
+            }
         }
     }
 
-    pub(crate) fn sub_anim_bytes(&self, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        let mut cur = self.anim_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(delta);
-            match self.anim_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+    fn sub_anim_bytes(&self, delta: usize) {
+        self.anim_bytes.fetch_sub(delta, Ordering::Relaxed);
     }
 
     /// Asks the one retention question against the existing cache budget:
@@ -103,28 +101,32 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
     if packed & 0x80 != 0 {
         pos = pos.saturating_add(3usize << ((packed & 0x07) + 1));
     }
-    let skip_sub_blocks = |mut p: usize| -> usize {
+    let skip_sub_blocks = |mut p: usize| -> Option<usize> {
         while p < bytes.len() {
             let n = bytes[p] as usize;
             p += 1;
             if n == 0 {
-                return p;
+                return Some(p);
             }
             if p + n > bytes.len() {
-                return bytes.len();
+                return None;
             }
             p += n;
         }
-        bytes.len()
+        None
     };
 
     let mut repeat: Option<ImageRepeat> = None;
     let mut pending_delay: Option<Duration> = None;
     let mut delays = Vec::new();
 
+    let mut complete = false;
     while pos < bytes.len() {
         match bytes[pos] {
-            0x3B => break,
+            0x3B => {
+                complete = true;
+                break;
+            }
             0x21 => {
                 pos += 1;
                 if pos >= bytes.len() {
@@ -136,7 +138,8 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
                     let delay_cs = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
                     let raw = Duration::from_millis(u64::from(delay_cs).saturating_mul(10));
                     pending_delay = Some(normalize_gif_delay(raw));
-                    pos = skip_sub_blocks(pos);
+                    let Some(end) = skip_sub_blocks(pos) else { break };
+                    pos = end;
                 } else if label == 0xFF
                     && pos + 12 <= bytes.len()
                     && bytes[pos] == 11
@@ -148,7 +151,11 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
                     while pos < bytes.len() {
                         let sub_len = bytes[pos] as usize;
                         pos += 1;
-                        if sub_len == 0 || pos + sub_len > bytes.len() {
+                        if pos + sub_len > bytes.len() {
+                            pos = bytes.len();
+                            break;
+                        }
+                        if sub_len == 0 {
                             break;
                         }
                         if first && repeat.is_none() && sub_len >= 3 && bytes[pos] == 1 {
@@ -163,7 +170,8 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
                         pos += sub_len;
                     }
                 } else {
-                    pos = skip_sub_blocks(pos);
+                    let Some(end) = skip_sub_blocks(pos) else { break };
+                    pos = end;
                 }
             }
             0x2C => {
@@ -178,12 +186,13 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
                 if pos >= bytes.len() {
                     break;
                 }
+                let Some(end) = skip_sub_blocks(pos + 1) else { break };
                 delays.push(
                     pending_delay
                         .take()
                         .unwrap_or_else(|| normalize_gif_delay(Duration::ZERO)),
                 );
-                pos = skip_sub_blocks(pos + 1);
+                pos = end;
             }
             _ => break,
         }
@@ -193,7 +202,7 @@ pub(crate) fn parse_gif_header(bytes: &[u8]) -> Option<GifHeaderInfo> {
         width,
         height,
         delays,
-        repeat: repeat.unwrap_or(ImageRepeat::Finite(1)),
+        repeat: if complete { repeat.unwrap_or(ImageRepeat::Finite(1)) } else { ImageRepeat::Finite(1) },
     })
 }
 
@@ -210,51 +219,7 @@ impl AsRef<[u8]> for SharedBytes {
 struct ActiveDecoder {
     next_index: usize,
     frames: image::Frames<'static>,
-}
-
-pub(crate) enum DecodeOutcome {
-    Frame {
-        index: usize,
-        frame: image::Frame,
-    },
-    Broken {
-        failed_index: usize,
-        last_good: Option<(usize, image::Frame)>,
-    },
-    Eof {
-        eof_count: usize,
-        last_good: Option<(usize, image::Frame)>,
-    },
-}
-
-enum WorkerCmd {
-    Decode {
-        stream_id: u64,
-        raw_bytes: Arc<[u8]>,
-        target_index: usize,
-        max_alloc: u64,
-        reply: mpsc::SyncSender<DecodeOutcome>,
-    },
-    Drop(u64),
-}
-
-static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-
-fn alloc_stream_id() -> u64 {
-    NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn gif_worker_tx() -> Option<&'static mpsc::Sender<WorkerCmd>> {
-    static TX: OnceLock<Option<mpsc::Sender<WorkerCmd>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<WorkerCmd>();
-        std::thread::Builder::new()
-            .name("marklore-gif-decode".into())
-            .spawn(move || gif_worker_loop(rx))
-            .ok()
-            .map(|_| tx)
-    })
-    .as_ref()
+    last_good: Option<(usize, image::Frame)>,
 }
 
 fn open_gif_frames(raw_bytes: Arc<[u8]>, max_alloc: u64) -> Option<image::Frames<'static>> {
@@ -269,142 +234,13 @@ fn open_gif_frames(raw_bytes: Arc<[u8]>, max_alloc: u64) -> Option<image::Frames
     Some(decoder.into_frames())
 }
 
-fn gif_worker_loop(rx: mpsc::Receiver<WorkerCmd>) {
-    let mut decoders: HashMap<u64, ActiveDecoder> = HashMap::new();
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            WorkerCmd::Drop(stream_id) => {
-                decoders.remove(&stream_id);
-            }
-            WorkerCmd::Decode {
-                stream_id,
-                raw_bytes,
-                target_index,
-                max_alloc,
-                reply,
-            } => {
-                let needs_reopen = decoders
-                    .get(&stream_id)
-                    .is_none_or(|d| d.next_index > target_index);
-                if needs_reopen {
-                    decoders.remove(&stream_id);
-                    let Some(frames) = open_gif_frames(raw_bytes, max_alloc) else {
-                        let _ = reply.send(DecodeOutcome::Broken {
-                            failed_index: 0,
-                            last_good: None,
-                        });
-                        continue;
-                    };
-                    decoders.insert(
-                        stream_id,
-                        ActiveDecoder {
-                            next_index: 0,
-                            frames,
-                        },
-                    );
-                }
-
-                let Some(slot) = decoders.get_mut(&stream_id) else {
-                    let _ = reply.send(DecodeOutcome::Broken {
-                        failed_index: target_index,
-                        last_good: None,
-                    });
-                    continue;
-                };
-
-                let mut last_good: Option<(usize, image::Frame)> = None;
-                let mut outcome: Option<DecodeOutcome> = None;
-                while slot.next_index <= target_index {
-                    let idx = slot.next_index;
-                    match slot.frames.next() {
-                        Some(Ok(frame)) => {
-                            slot.next_index += 1;
-                            if idx == target_index {
-                                outcome = Some(DecodeOutcome::Frame { index: idx, frame });
-                                break;
-                            }
-                            last_good = Some((idx, frame));
-                        }
-                        Some(Err(_)) => {
-                            outcome = Some(DecodeOutcome::Broken {
-                                failed_index: idx,
-                                last_good: last_good.take(),
-                            });
-                            break;
-                        }
-                        None => {
-                            outcome = Some(DecodeOutcome::Eof {
-                                eof_count: idx,
-                                last_good: last_good.take(),
-                            });
-                            break;
-                        }
-                    }
-                }
-                let final_outcome = outcome.unwrap_or(DecodeOutcome::Broken {
-                    failed_index: target_index,
-                    last_good,
-                });
-                if !matches!(final_outcome, DecodeOutcome::Frame { .. }) {
-                    decoders.remove(&stream_id);
-                }
-                let _ = reply.send(final_outcome);
-            }
-        }
-    }
-}
-
-pub(crate) fn drop_gif_worker_decoder(stream_id: u64) {
-    if stream_id == 0 {
-        return;
-    }
-    if let Some(tx) = gif_worker_tx() {
-        let _ = tx.send(WorkerCmd::Drop(stream_id));
-    }
-}
-
-pub(crate) fn gif_worker_decode(
-    stream_id: u64,
-    raw_bytes: Arc<[u8]>,
-    target_index: usize,
-    max_alloc: u64,
-) -> DecodeOutcome {
-    let Some(tx) = gif_worker_tx() else {
-        return DecodeOutcome::Broken {
-            failed_index: target_index,
-            last_good: None,
-        };
-    };
-    let (reply, rx) = mpsc::sync_channel(1);
-    if tx
-        .send(WorkerCmd::Decode {
-            stream_id,
-            raw_bytes,
-            target_index,
-            max_alloc,
-            reply,
-        })
-        .is_err()
-    {
-        return DecodeOutcome::Broken {
-            failed_index: target_index,
-            last_good: None,
-        };
-    }
-    rx.recv().unwrap_or(DecodeOutcome::Broken {
-        failed_index: target_index,
-        last_good: None,
-    })
-}
-
 /// Converts a decoded RGBA frame to a straight-BGRA `RenderImage` at `(out_w, out_h)`.
-pub(crate) fn frame_to_render_image(
+fn frame_to_render_image(
     mut frame: image::Frame,
     out_w: u32,
     out_h: u32,
-) -> Option<(Arc<RenderImage>, Duration)> {
+) -> Option<Arc<RenderImage>> {
     let delay = frame.delay();
-    let norm_delay = normalize_gif_delay(Duration::from(delay));
     let (fw, fh) = frame.buffer().dimensions();
     for pixel in frame.buffer_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -417,459 +253,501 @@ pub(crate) fn frame_to_render_image(
     let img = Arc::new(RenderImage::new(vec![image::Frame::from_parts(
         buf, 0, 0, delay,
     )]));
-    Some((img, norm_delay))
+    Some(img)
 }
 
-pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
+type Dimensions = (u32, u32);
+
+fn pixels((w, h): Dimensions) -> usize {
+    w as usize * h as usize * 4
 }
 
-/// Result of decoding frame 0 of an animated GIF off the UI thread.
+struct Decoder {
+    id: u64,
+    queue: Arc<mpsc::Sender<Work>>,
+}
+
+impl Decoder {
+    fn new() -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // The last stream releases the sender. A later load starts a fresh thread.
+        static THREAD: Mutex<Weak<mpsc::Sender<Work>>> = Mutex::new(Weak::new());
+        let mut slot = THREAD.lock().unwrap();
+        let queue = if let Some(queue) = slot.upgrade() {
+            queue
+        } else {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new().name("marklore-gif-decode".into())
+                .spawn(move || worker(rx)).ok()?;
+            let tx = Arc::new(tx);
+            *slot = Arc::downgrade(&tx);
+            tx
+        };
+        Some(Self { id: NEXT.fetch_add(1, Ordering::Relaxed), queue })
+    }
+
+    fn release(&self) {
+        let _ = self.queue.send(Work::Release(self.id));
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+enum Work {
+    Open {
+        id: u64,
+        raw: Arc<[u8]>,
+        max_alloc: u64,
+        size: Dimensions,
+        reply: async_channel::Sender<Arc<RenderImage>>,
+    },
+    Turn(Weak<GifAnimStream>),
+    Release(u64),
+}
+
+fn worker(rx: mpsc::Receiver<Work>) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let mut decoders = HashMap::new();
+    while let Ok(work) = rx.recv() {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        match work {
+            Work::Open { id, raw, max_alloc, size, reply } => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let mut frames = open_gif_frames(raw, max_alloc)?;
+                    let first = frame_to_render_image(frames.next()?.ok()?, size.0, size.1)?;
+                    Some((first, ActiveDecoder { frames, next_index: 1, last_good: None }))
+                }));
+                if let Ok(Some((first, decoder))) = result
+                    && reply.try_send(first).is_ok()
+                {
+                    decoders.insert(id, decoder);
+                }
+            }
+            Work::Release(id) => { decoders.remove(&id); }
+            Work::Turn(stream) => {
+                let Some(stream) = stream.upgrade() else { continue };
+                let id = stream.decoder.id;
+                let Some(target) = stream.begin_turn() else {
+                    if let Some(decoder) = decoders.get_mut(&id) {
+                        decoder.last_good = None;
+                    }
+                    continue;
+                };
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    stream.decode_one(&mut decoders, target)
+                }));
+                let outcome = result.ok().flatten().unwrap_or(Outcome::Stopped(None));
+                if matches!(outcome, Outcome::Stopped(_)) {
+                    decoders.remove(&id);
+                }
+                stream.finish_turn(outcome);
+            }
+        }
+    }
+}
+
 pub(crate) struct DecodedGif {
-    pub(crate) stream_id: u64,
+    decoder: Decoder,
     pub(crate) frame0: Arc<RenderImage>,
     pub(crate) raw_bytes: Arc<[u8]>,
-    pub(crate) raw_hash: u64,
     pub(crate) out_w: u32,
     pub(crate) out_h: u32,
-    pub(crate) max_alloc: u64,
+    natural: Dimensions,
+    max_alloc: u64,
     pub(crate) delays: Vec<Duration>,
     pub(crate) repeat: ImageRepeat,
+    timeline: ImageTimeline,
 }
 
 impl DecodedGif {
-    pub(crate) fn open(
+    pub(crate) async fn open(
         raw_bytes: Arc<[u8]>,
         out_w: u32,
         out_h: u32,
         max_alloc: u64,
-        mut delays: Vec<Duration>,
-        repeat: ImageRepeat,
+        header: GifHeaderInfo,
     ) -> Option<Self> {
-        let stream_id = alloc_stream_id();
-        let DecodeOutcome::Frame { index: 0, frame } =
-            gif_worker_decode(stream_id, Arc::clone(&raw_bytes), 0, max_alloc)
-        else {
-            drop_gif_worker_decoder(stream_id);
-            return None;
-        };
-        let Some((frame0, delay0)) = frame_to_render_image(frame, out_w, out_h) else {
-            drop_gif_worker_decoder(stream_id);
-            return None;
-        };
-        if let Some(first) = delays.first_mut() {
-            *first = delay0;
-        } else {
-            delays.push(delay0);
-        }
-        let raw_hash = hash_bytes(&raw_bytes);
-        Some(Self {
-            stream_id,
-            frame0,
-            raw_bytes,
-            raw_hash,
-            out_w,
-            out_h,
+        let decoder = Decoder::new()?;
+        let (reply, rx) = async_channel::bounded(1);
+        decoder.queue.send(Work::Open {
+            id: decoder.id,
+            raw: raw_bytes.clone(),
+            size: (out_w, out_h),
             max_alloc,
-            delays,
-            repeat,
+            reply,
+        }).ok()?;
+        let frame0 = rx.recv().await.ok()?;
+        let timeline = ImageTimeline::new(header.delays.iter().copied());
+        Some(Self {
+            decoder, frame0, raw_bytes, out_w, out_h, max_alloc, timeline,
+            natural: (header.width, header.height),
+            delays: header.delays,
+            repeat: header.repeat,
         })
     }
 
-    pub(crate) fn frame_bytes(&self) -> usize {
-        (self.out_w as usize)
-            .saturating_mul(self.out_h as usize)
-            .saturating_mul(4)
-    }
-
-    pub(crate) fn round_total_bytes(&self) -> usize {
-        self.raw_bytes
-            .len()
-            .saturating_add(self.delays.len().saturating_mul(self.frame_bytes()))
-    }
-
-    pub(crate) fn into_stream(mut self, budget: Arc<AnimBudget>) -> Arc<GifAnimStream> {
-        let stream_id = self.stream_id;
-        self.stream_id = 0;
-        let frame_bytes = self.frame_bytes();
-        let raw_len = self.raw_bytes.len();
-        let initial_bytes = raw_len.saturating_add(frame_bytes);
-        let round_bytes = raw_len.saturating_add(self.delays.len().saturating_mul(frame_bytes));
-        let image_id = self.frame0.id;
-        let retaining_round = budget.may_keep_round(0, round_bytes);
-        budget.add_anim_bytes(initial_bytes);
-        let inner = AnimInner {
-            current: FrameEntry {
-                index: 0,
-                image: Arc::clone(&self.frame0),
-            },
-            next: None,
-            next_is_fresh: false,
-            kept: HashMap::new(),
-            retaining_round,
-            all_kept: false,
-            delays: std::mem::take(&mut self.delays),
-            repeat: self.repeat,
-            broken_at: None,
-            started_at: None,
-            in_flight: false,
-            dropped: false,
-            reported_bytes: initial_bytes,
-            out_w: self.out_w,
-            out_h: self.out_h,
-            frame_bytes,
-            decoded_frames: 1,
+    pub(crate) fn into_stream(self, budget: Arc<AnimBudget>) -> Arc<GifAnimStream> {
+        let current = Picture {
+            key: Target { index: 0, size: (self.out_w, self.out_h) },
+            image: self.frame0,
         };
-        Arc::new(GifAnimStream {
-            stream_id,
-            image_id,
-            raw_bytes: Arc::clone(&self.raw_bytes),
-            raw_hash: self.raw_hash,
+        let count = self.delays.len();
+        let stream = Arc::new_cyclic(|weak| GifAnimStream {
+            weak: weak.clone(),
+            id: current.image.id,
+            decoder: self.decoder,
+            raw: self.raw_bytes,
+            natural: self.natural,
             max_alloc: self.max_alloc,
+            timeline: self.timeline,
+            count,
             budget,
-            inner: Arc::new(Mutex::new(inner)),
-        })
+            #[cfg(all(test, feature = "shot"))]
+            idle: std::sync::Condvar::new(),
+            state: Mutex::new(Playback {
+                current,
+                repeat: self.repeat,
+                decoder_live: true,
+                started: None,
+                stopped: None,
+                next: None,
+                kept: HashMap::new(),
+                placements: Vec::new(),
+                request: None,
+                scratch: 0,
+                bytes: 0,
+                decoded: 1,
+                #[cfg(all(test, feature = "shot"))]
+                hook: None,
+            }),
+        });
+        stream.account(&mut stream.state.lock().unwrap());
+        stream
     }
 }
 
-impl Drop for DecodedGif {
-    fn drop(&mut self) {
-        if self.stream_id != 0 {
-            drop_gif_worker_decoder(self.stream_id);
-        }
-    }
-}
-
-/// Why a decode gave no frame at the place asked for.
-enum Stop {
-    /// The file holds this many frames.
-    End(usize),
-    /// This frame cannot be read.
-    Broken(usize),
-}
-
-struct FrameEntry {
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Target {
     index: usize,
+    size: Dimensions,
+}
+
+#[derive(Clone)]
+struct Picture {
+    key: Target,
     image: Arc<RenderImage>,
 }
 
-struct AnimInner {
-    current: FrameEntry,
-    next: Option<FrameEntry>,
-    next_is_fresh: bool,
+enum Outcome {
+    Progress,
+    Ready(Picture),
+    Stopped(Option<Picture>),
+}
+
+struct Request {
+    target: Target,
+    waiters: Vec<async_channel::Sender<()>>,
+}
+
+impl Request {
+    fn wanted(&mut self) -> bool {
+        self.waiters.retain(|tx| !tx.is_closed());
+        !self.waiters.is_empty()
+    }
+}
+
+struct Playback {
+    current: Picture,
+    next: Option<Picture>,
     kept: HashMap<usize, Arc<RenderImage>>,
-    retaining_round: bool,
-    all_kept: bool,
-    delays: Vec<Duration>,
+    started: Option<Instant>,
     repeat: ImageRepeat,
-    broken_at: Option<usize>,
-    started_at: Option<Instant>,
-    in_flight: bool,
-    dropped: bool,
-    reported_bytes: usize,
-    out_w: u32,
-    out_h: u32,
-    frame_bytes: usize,
-    decoded_frames: u64,
+    stopped: Option<usize>,
+    placements: Vec<Weak<Size<DevicePixels>>>,
+    request: Option<Request>,
+    decoder_live: bool,
+    scratch: usize,
+    bytes: usize,
+    decoded: u64,
+    #[cfg(all(test, feature = "shot"))]
+    hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
-impl AnimInner {
-    fn effective_repeat(&self) -> ImageRepeat {
-        if self.broken_at.is_some() {
-            ImageRepeat::Finite(1)
-        } else {
-            self.repeat
-        }
-    }
-
-    fn round_total_bytes(&self, raw_len: usize) -> usize {
-        raw_len.saturating_add(self.delays.len().saturating_mul(self.frame_bytes))
-    }
-
-    fn distinct_frame_count(&self) -> usize {
-        let mut count = self.kept.len();
-        if !self.kept.contains_key(&self.current.index) {
-            count += 1;
-        }
-        if let Some(ref next) = self.next
-            && next.index != self.current.index
-            && !self.kept.contains_key(&next.index)
-        {
-            count += 1;
-        }
-        count
-    }
-
-    fn frame_at_index(&self, index: usize) -> Option<Arc<RenderImage>> {
-        if self.current.index == index {
-            return Some(Arc::clone(&self.current.image));
-        }
-        if let Some(ref next) = self.next
-            && next.index == index
-        {
-            return Some(Arc::clone(&next.image));
-        }
-        self.kept.get(&index).cloned()
-    }
-}
-
-fn sync_reported_bytes(budget: &AnimBudget, raw_len: usize, inner: &mut AnimInner) {
-    if inner.dropped {
-        return;
-    }
-    let new_bytes = raw_len.saturating_add(inner.distinct_frame_count().saturating_mul(inner.frame_bytes));
-    if new_bytes > inner.reported_bytes {
-        budget.add_anim_bytes(new_bytes - inner.reported_bytes);
-    } else if new_bytes < inner.reported_bytes {
-        budget.sub_anim_bytes(inner.reported_bytes - new_bytes);
-    }
-    inner.reported_bytes = new_bytes;
-}
-
-struct InFlightGuard {
-    inner: Arc<Mutex<AnimInner>>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = false;
-    }
-}
-
-/// Demand-driven animated GIF stream implementing [`AnimatedImageSource`].
 pub(crate) struct GifAnimStream {
-    stream_id: u64,
-    image_id: ImageId,
-    raw_bytes: Arc<[u8]>,
-    raw_hash: u64,
+    weak: Weak<Self>,
+    decoder: Decoder,
+    id: ImageId,
+    raw: Arc<[u8]>,
+    natural: Dimensions,
     max_alloc: u64,
     budget: Arc<AnimBudget>,
-    inner: Arc<Mutex<AnimInner>>,
+    timeline: ImageTimeline,
+    count: usize,
+    #[cfg(all(test, feature = "shot"))]
+    idle: std::sync::Condvar,
+    state: Mutex<Playback>,
 }
 
 impl Drop for GifAnimStream {
     fn drop(&mut self) {
-        let released = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.dropped = true;
-            let bytes = inner.reported_bytes;
-            inner.reported_bytes = 0;
-            inner.kept.clear();
-            inner.next = None;
-            bytes
-        };
-        self.budget.sub_anim_bytes(released);
-        drop_gif_worker_decoder(self.stream_id);
+        self.budget.sub_anim_bytes(self.state.get_mut().unwrap().bytes);
     }
 }
 
 impl GifAnimStream {
     pub(crate) fn image_id(&self) -> ImageId {
-        self.image_id
+        self.id
     }
 
-    pub(crate) fn raw_hash(&self) -> u64 {
-        self.raw_hash
-    }
-
-    pub(crate) fn current_size(&self) -> gpui::Size<gpui::DevicePixels> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        gpui::size(
-            gpui::DevicePixels(inner.out_w as i32),
-            gpui::DevicePixels(inner.out_h as i32),
-        )
+    pub(crate) fn raw_bytes(&self) -> Arc<[u8]> {
+        self.raw.clone()
     }
 
     #[cfg(feature = "shot")]
     pub(crate) fn current_render_image(&self) -> Arc<RenderImage> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&inner.current.image)
+        self.state.lock().unwrap().current.image.clone()
     }
 
     pub(crate) fn has_kept_frames(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        !inner.kept.is_empty()
+        !self.state.lock().unwrap().kept.is_empty()
+    }
+
+    pub(crate) fn evict_kept_frames(&self) -> bool {
+        let mut p = self.state.lock().unwrap();
+        let had = !p.kept.is_empty();
+        p.kept.clear();
+        self.account(&mut p);
+        had
+    }
+
+    fn fixed_bytes(&self) -> usize {
+        self.raw.len() + self.count * std::mem::size_of::<Duration>()
+    }
+
+    // Reserve both copies of displayed pictures (CPU and atlas). The fetched
+    // frame has no atlas allocation until it replaces the displayed frame.
+    fn account(&self, p: &mut Playback) {
+        let current = p.current.key;
+        let history = p.kept.len() - usize::from(p.kept.contains_key(&current.index));
+        let fetched = p.next.as_ref().map(|n| n.key)
+            .or_else(|| p.request.as_ref().map(|r| r.target));
+        let bytes = self.fixed_bytes()
+            + (1 + history) * pixels(current.size) * 2
+            + fetched.map_or(0, |target| pixels(target.size))
+            + usize::from(p.decoder_live) * pixels(self.natural)
+            + p.scratch;
+        if bytes > p.bytes {
+            self.budget.add_anim_bytes(bytes - p.bytes);
+        } else {
+            self.budget.sub_anim_bytes(p.bytes - bytes);
+        }
+        p.bytes = bytes;
+        #[cfg(all(test, feature = "shot"))]
+        if p.request.is_none() {
+            self.idle.notify_all();
+        }
+    }
+
+    fn release_decoder(&self, p: &mut Playback) {
+        if p.decoder_live {
+            self.decoder.release();
+            p.decoder_live = false;
+        }
+    }
+
+    fn begin_turn(&self) -> Option<Target> {
+        let mut p = self.state.lock().unwrap();
+        if !p.request.as_mut().is_some_and(Request::wanted) {
+            p.request = None;
+            if p.scratch != 0 {
+                self.release_decoder(&mut p);
+            }
+            p.scratch = 0;
+            self.account(&mut p);
+            return None;
+        }
+        let target = p.request.as_ref()?.target;
+        // The compositing canvas is charged for the decoder's lifetime.
+        // During next() allow for the local rectangle and the full output,
+        // in addition to a skipped frame held until the next one succeeds.
+        p.decoder_live = true;
+        p.scratch += 2 * pixels(self.natural);
+        self.account(&mut p);
+        Some(target)
+    }
+
+    fn decode_one(
+        &self,
+        decoders: &mut HashMap<u64, ActiveDecoder>,
+        target: Target,
+    ) -> Option<Outcome> {
+        #[cfg(all(test, feature = "shot"))]
+        {
+            let hook = self.state.lock().unwrap().hook.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let id = self.decoder.id;
+        if decoders.get(&id).is_none_or(|d| d.next_index > target.index) {
+            decoders.remove(&id);
+            decoders.insert(id, ActiveDecoder {
+                frames: open_gif_frames(self.raw.clone(), self.max_alloc)?,
+                next_index: 0,
+                last_good: None,
+            });
+        }
+        let d = decoders.get_mut(&id)?;
+        let convert = |index, frame| {
+            Some(Picture {
+                key: Target { index, ..target },
+                image: frame_to_render_image(frame, target.size.0, target.size.1)?,
+            })
+        };
+        let index = d.next_index;
+        let Some(Ok(frame)) = d.frames.next() else {
+            return Some(Outcome::Stopped(d.last_good.take().and_then(|(i, f)| convert(i, f))));
+        };
+        d.next_index += 1;
+        if index == target.index {
+            d.last_good = None;
+            Some(Outcome::Ready(convert(index, frame)?))
+        } else {
+            d.last_good = Some((index, frame));
+            Some(Outcome::Progress)
+        }
+    }
+
+    fn enqueue(&self, p: &mut Playback) {
+        if self.decoder.queue.send(Work::Turn(self.weak.clone())).is_err() {
+            p.stopped = Some(p.current.key.index);
+            p.request = None;
+            p.decoder_live = false;
+        }
+    }
+
+    fn finish_turn(&self, outcome: Outcome) {
+        let mut p = self.state.lock().unwrap();
+        p.scratch = 0;
+        match outcome {
+            Outcome::Stopped(last) => {
+                p.decoder_live = false;
+                p.stopped = Some(last.as_ref().map_or(p.current.key.index, |pic| pic.key.index));
+                p.repeat = ImageRepeat::Finite(1);
+                p.next = last;
+                p.kept.clear();
+                p.request = None;
+            }
+            Outcome::Ready(pic) => {
+                p.decoded += 1;
+                if p.request.as_ref().is_some_and(|r| r.target == pic.key) {
+                    p.next = Some(pic);
+                    // Dropping all senders notifies every window, including a
+                    // window which joined while this frame was being decoded.
+                    p.request = None;
+                } else if p.request.is_some() {
+                    self.enqueue(&mut p);
+                }
+            }
+            Outcome::Progress => {
+                p.decoded += 1;
+                if p.request.is_some() {
+                    p.scratch = pixels(self.natural);
+                    self.enqueue(&mut p);
+                }
+            }
+        }
+        self.account(&mut p);
+    }
+
+    fn subscribe(&self, p: &mut Playback, target: Target, executor: &BackgroundExecutor) -> Task<()> {
+        let (tx, rx) = async_channel::bounded(1);
+        if let Some(r) = &mut p.request {
+            r.target = target;
+            r.waiters.retain(|t| !t.is_closed());
+            r.waiters.push(tx);
+        } else {
+            p.request = Some(Request { target, waiters: vec![tx] });
+            self.enqueue(p);
+        }
+        executor.spawn(async move { let _ = rx.recv().await; })
+    }
+
+    fn wanted_size(&self, p: &Playback) -> Dimensions {
+        let current = p.current.key.size;
+        let mut largest = Size::<DevicePixels>::default();
+        for placement in p.placements.iter().filter_map(Weak::upgrade) {
+            largest.width.0 = largest.width.0.max(placement.width.0);
+            largest.height.0 = largest.height.0.max(placement.height.0);
+        }
+        let (w, h) = self.natural;
+        let (x, y, dim) = raster_want_dims(largest, w, h);
+        let old = size(DevicePixels(current.0 as i32), DevicePixels(current.1 as i32));
+        if old.width.0 + 1 < x || old.height.0 + 1 < y || needs_downsampling(old, largest) {
+            let (width, height, _) = gif_dimensions(w, h, dim);
+            if pixels((width, height)) <= self.budget.budget() {
+                return (width, height);
+            }
+        }
+        current
+    }
+
+    fn due(&self, p: &Playback, now: Instant) -> (usize, Option<Duration>) {
+        if let Some(last) = p.stopped {
+            return (last, None);
+        }
+        let Some(start) = p.started else { return (0, None) };
+        self.timeline.at(p.repeat, now.saturating_duration_since(start))
+    }
+
+    fn show(&self, p: &mut Playback, target: Target) {
+        if p.current.key == target {
+            return;
+        }
+        let image = if p.next.as_ref().is_some_and(|pic| pic.key == target) {
+            p.next.take().map(|pic| pic.image)
+        } else if p.current.key.size == target.size {
+            p.kept.get(&target.index).cloned()
+        } else {
+            None
+        };
+        let Some(image) = image else { return };
+        let previous = std::mem::replace(&mut p.current, Picture { key: target, image });
+        let round = self.fixed_bytes() + 2 * self.count * pixels(target.size)
+            + usize::from(p.decoder_live) * pixels(self.natural);
+        if previous.key.size == target.size && self.budget.may_keep_round(p.bytes, round) {
+            p.kept.insert(previous.key.index, previous.image);
+            p.kept.insert(target.index, p.current.image.clone());
+            if p.kept.len() == self.count {
+                self.release_decoder(p);
+            }
+        } else {
+            p.kept.clear();
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn reported_bytes(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.reported_bytes
-    }
-
-    pub(crate) fn evict_kept_frames(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let had = !inner.kept.is_empty();
-        inner.kept.clear();
-        inner.retaining_round = false;
-        inner.all_kept = false;
-        sync_reported_bytes(&self.budget, self.raw_bytes.len(), &mut inner);
-        had
-    }
-
-    pub(crate) fn copy_playback_clock_from(&self, old: &GifAnimStream) {
-        let started_at = old.inner.lock().unwrap_or_else(|e| e.into_inner()).started_at;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.started_at = started_at;
-    }
-
-    #[cfg(all(test, feature = "shot"))]
-    pub(crate) fn decoded_frame_count(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).decoded_frames
-    }
-
-    #[cfg(all(test, feature = "shot"))]
-    pub(crate) fn current_frame_index(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).current.index
-    }
-
-    #[cfg(all(test, feature = "shot"))]
-    pub(crate) fn kept_frame_count(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).kept.len()
-    }
-
-    #[cfg(all(test, feature = "shot"))]
-    pub(crate) fn repeat(&self) -> ImageRepeat {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).effective_repeat()
-    }
-
-    fn finish_leaving_frame(&self, inner: &mut AnimInner, prev: FrameEntry) {
-        let raw_len = self.raw_bytes.len();
-        if inner.retaining_round {
-            let round = inner.round_total_bytes(raw_len);
-            if self.budget.may_keep_round(inner.reported_bytes, round) {
-                inner.kept.insert(prev.index, prev.image);
-                if inner.delays.len() > 1 && inner.kept.len() >= inner.delays.len() {
-                    inner.all_kept = true;
-                    drop_gif_worker_decoder(self.stream_id);
-                }
-            } else {
-                inner.kept.clear();
-                inner.retaining_round = false;
-                inner.all_kept = false;
-            }
-        }
-        sync_reported_bytes(&self.budget, raw_len, inner);
-    }
-
-    fn spawn_decode(
-        &self,
-        inner: &mut AnimInner,
-        target_index: usize,
-        executor: &BackgroundExecutor,
-    ) -> Task<()> {
-        inner.in_flight = true;
-        let inner_arc = Arc::clone(&self.inner);
-        let budget = Arc::clone(&self.budget);
-        let raw_bytes = Arc::clone(&self.raw_bytes);
-        let stream_id = self.stream_id;
-        let max_alloc = self.max_alloc;
-        let out_w = inner.out_w;
-        let out_h = inner.out_h;
-        let guard = InFlightGuard {
-            inner: Arc::clone(&inner_arc),
-        };
-        executor.spawn(async move {
-            let _guard = guard;
-            {
-                let inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.dropped {
-                    return;
-                }
-            }
-            let outcome = gif_worker_decode(stream_id, raw_bytes.clone(), target_index, max_alloc);
-            let converted = match outcome {
-                DecodeOutcome::Frame { index, frame } => {
-                    frame_to_render_image(frame, out_w, out_h)
-                        .map(|(img, delay)| (Some((index, img, delay)), None, None))
-                }
-                DecodeOutcome::Broken {
-                    failed_index,
-                    last_good,
-                } => {
-                    let lg = last_good
-                        .and_then(|(i, f)| frame_to_render_image(f, out_w, out_h).map(|(img, d)| (i, img, d)));
-                    Some((None, Some(Stop::Broken(failed_index)), lg))
-                }
-                DecodeOutcome::Eof {
-                    eof_count,
-                    last_good,
-                } => {
-                    let lg = last_good
-                        .and_then(|(i, f)| frame_to_render_image(f, out_w, out_h).map(|(img, d)| (i, img, d)));
-                    Some((None, Some(Stop::End(eof_count)), lg))
-                }
-            };
-            let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.dropped {
-                drop_gif_worker_decoder(stream_id);
-                return;
-            }
-            let Some((frame_res, stop, last_good)) = converted else {
-                inner.broken_at = Some(inner.current.index);
-                let stop_len = inner.current.index.saturating_add(1).min(inner.delays.len());
-                inner.delays.truncate(stop_len.max(1));
-                drop_gif_worker_decoder(stream_id);
-                sync_reported_bytes(&budget, raw_bytes.len(), &mut inner);
-                return;
-            };
-            if let Some((index, image, delay)) = frame_res {
-                if index < inner.delays.len() {
-                    inner.delays[index] = delay;
-                }
-                inner.next = Some(FrameEntry { index, image });
-                inner.next_is_fresh = true;
-                inner.decoded_frames = inner.decoded_frames.saturating_add(1);
-                sync_reported_bytes(&budget, raw_bytes.len(), &mut inner);
-            } else if let Some(stop) = stop {
-                if let Some((lg_idx, lg_img, lg_delay)) = last_good {
-                    if lg_idx < inner.delays.len() {
-                        inner.delays[lg_idx] = lg_delay;
-                    }
-                    if inner.current.index < lg_idx {
-                        inner.next = Some(FrameEntry {
-                            index: lg_idx,
-                            image: lg_img,
-                        });
-                        inner.next_is_fresh = true;
-                        inner.decoded_frames = inner.decoded_frames.saturating_add(1);
-                    }
-                }
-                match stop {
-                    Stop::End(count) => {
-                        inner.delays.truncate(count.max(1));
-                        if inner.delays.len() > 1 && inner.kept.len() >= inner.delays.len() {
-                            inner.all_kept = true;
-                            drop_gif_worker_decoder(stream_id);
-                        }
-                    }
-                    Stop::Broken(failed_index) => {
-                        let stop_at = failed_index.saturating_sub(1);
-                        inner.broken_at = Some(stop_at);
-                        inner.delays.truncate(stop_at + 1);
-                        drop_gif_worker_decoder(stream_id);
-                    }
-                }
-                sync_reported_bytes(&budget, raw_bytes.len(), &mut inner);
-            }
-        })
-    }
-
-    fn current_animated_frame(inner: &AnimInner) -> AnimatedImageFrame {
-        AnimatedImageFrame {
-            frame_index: inner.current.index,
-            image: Arc::clone(&inner.current.image),
-            image_frame_index: 0,
-        }
+        self.state.lock().unwrap().bytes
     }
 }
 
 impl AnimatedImageSource for GifAnimStream {
     fn image_id(&self) -> ImageId {
-        self.image_id
+        self.id
+    }
+
+    fn display_size(&self, placement: &Arc<Size<DevicePixels>>) {
+        let mut p = self.state.lock().unwrap();
+        p.placements.retain(|size| size.strong_count() != 0);
+        p.placements.push(Arc::downgrade(placement));
     }
 
     fn step(
@@ -878,208 +756,96 @@ impl AnimatedImageSource for GifAnimStream {
         reduce_motion: bool,
         executor: Option<&BackgroundExecutor>,
     ) -> AnimatedImageStep {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if reduce_motion {
-            if inner.current.index != 0 {
-                if let Some(frame0) = inner.frame_at_index(0) {
-                    inner.current = FrameEntry {
-                        index: 0,
-                        image: frame0,
-                    };
-                    inner.next = None;
-                    inner.next_is_fresh = false;
-                    sync_reported_bytes(&self.budget, self.raw_bytes.len(), &mut inner);
-                } else {
-                    let (out_w, out_h) = (inner.out_w, inner.out_h);
-                    let outcome = gif_worker_decode(
-                        self.stream_id,
-                        Arc::clone(&self.raw_bytes),
-                        0,
-                        self.max_alloc,
-                    );
-                    if let DecodeOutcome::Frame { index: 0, frame } = outcome
-                        && let Some((frame0, delay0)) = frame_to_render_image(frame, out_w, out_h)
-                    {
-                        if let Some(first) = inner.delays.first_mut() {
-                            *first = delay0;
-                        }
-                        inner.current = FrameEntry {
-                            index: 0,
-                            image: frame0,
-                        };
-                        inner.next = None;
-                        inner.next_is_fresh = false;
-                        inner.decoded_frames = inner.decoded_frames.saturating_add(1);
-                        sync_reported_bytes(&self.budget, self.raw_bytes.len(), &mut inner);
-                    }
-                }
-            }
-            return AnimatedImageStep {
-                frame: Self::current_animated_frame(&inner),
-                next_delay: None,
-                decode_ready: None,
-            };
+        let mut p = self.state.lock().unwrap();
+        if !reduce_motion && executor.is_some() {
+            p.started.get_or_insert(now);
         }
-
-        let Some(started_at) = inner.started_at.or_else(|| {
-            if executor.is_some() {
-                inner.started_at = Some(now);
-                Some(now)
-            } else {
-                None
-            }
-        }) else {
-            return AnimatedImageStep {
-                frame: Self::current_animated_frame(&inner),
-                next_delay: None,
-                decode_ready: None,
-            };
-        };
-
-        if let Some(stop_at) = inner.broken_at
-            && inner.current.index == stop_at
-        {
-            return AnimatedImageStep {
-                frame: Self::current_animated_frame(&inner),
-                next_delay: None,
-                decode_ready: None,
-            };
-        }
-
-        let elapsed = now.saturating_duration_since(started_at);
-        let repeat = inner.effective_repeat();
-        let (target, rem) = image_frame_at(&inner.delays, repeat, elapsed);
-        let total_frames = inner.delays.len().max(1);
-        let target = target.min(total_frames - 1);
+        let (index, next_delay) = if reduce_motion { (0, None) } else { self.due(&p, now) };
+        let target = Target { index, size: self.wanted_size(&p) };
         let mut decode_ready = None;
-        let mut next_delay = rem;
-
-        if target == inner.current.index {
-            if let Some(executor) = executor
-                && rem.is_some()
-                && !inner.in_flight
-                && total_frames > 1
+        if let Some(executor) = executor {
+            self.show(&mut p, target);
+            let fetch = if p.current.key != target {
+                Some(target)
+            } else if next_delay.is_some() {
+                let upcoming = (index + 1) % self.count;
+                (!p.kept.contains_key(&upcoming)).then_some(Target { index: upcoming, ..target })
+            } else {
+                p.kept.clear();
+                p.request = None;
+                self.release_decoder(&mut p);
+                None
+            };
+            if p.next.as_ref().is_some_and(|next| Some(next.key) != fetch) {
+                p.next = None;
+            }
+            if let Some(fetch) = fetch
+                && p.next.is_none()
             {
-                let upcoming = (inner.current.index + 1) % total_frames;
-                let have_upcoming = inner.kept.contains_key(&upcoming)
-                    || inner.next.as_ref().is_some_and(|n| n.index == upcoming);
-                if !have_upcoming {
-                    decode_ready = Some(self.spawn_decode(&mut inner, upcoming, executor));
-                }
+                decode_ready = Some(self.subscribe(&mut p, fetch, executor));
             }
-        } else if let Some(img) = inner.kept.get(&target).cloned() {
-            let prev = std::mem::replace(
-                &mut inner.current,
-                FrameEntry {
-                    index: target,
-                    image: img,
-                },
-            );
-            inner.next_is_fresh = false;
-            let wrapped = target == 0 && prev.index > 0;
-            self.finish_leaving_frame(&mut inner, prev);
-            if wrapped && !inner.all_kept {
-                let round = inner.round_total_bytes(self.raw_bytes.len());
-                inner.retaining_round = self.budget.may_keep_round(inner.reported_bytes, round);
-            }
-            if let Some(executor) = executor
-                && rem.is_some()
-                && !inner.in_flight
-                && total_frames > 1
-            {
-                let upcoming = (target + 1) % total_frames;
-                let have_upcoming = inner.kept.contains_key(&upcoming)
-                    || inner.next.as_ref().is_some_and(|n| n.index == upcoming);
-                if !have_upcoming {
-                    decode_ready = Some(self.spawn_decode(&mut inner, upcoming, executor));
-                }
-            }
-        } else if inner
-            .next
-            .as_ref()
-            .is_some_and(|n| n.index == target || inner.next_is_fresh)
-        {
-            let next_entry = inner.next.take().unwrap();
-            let landed_on_target = next_entry.index == target;
-            let landed_index = next_entry.index;
-            let prev = std::mem::replace(&mut inner.current, next_entry);
-            inner.next_is_fresh = false;
-            let wrapped = landed_index == 0 && prev.index > 0;
-            self.finish_leaving_frame(&mut inner, prev);
-            if wrapped && !inner.all_kept {
-                let round = inner.round_total_bytes(self.raw_bytes.len());
-                inner.retaining_round = self.budget.may_keep_round(inner.reported_bytes, round);
-            }
-            if let Some(executor) = executor
-                && !inner.in_flight
-                && total_frames > 1
-            {
-                if landed_on_target {
-                    if rem.is_some() && inner.broken_at != Some(landed_index) {
-                        let upcoming = (landed_index + 1) % total_frames;
-                        if !inner.kept.contains_key(&upcoming) {
-                            decode_ready = Some(self.spawn_decode(&mut inner, upcoming, executor));
-                        }
-                    }
-                } else {
-                    decode_ready = Some(self.spawn_decode(&mut inner, target, executor));
-                    next_delay = None;
-                }
-            } else if !landed_on_target {
-                next_delay = None;
-            }
-        } else {
-            if inner.next.take().is_some() {
-                inner.next_is_fresh = false;
-                sync_reported_bytes(&self.budget, self.raw_bytes.len(), &mut inner);
-            }
-            next_delay = None;
-            if let Some(executor) = executor
-                && !inner.in_flight
-            {
-                decode_ready = Some(self.spawn_decode(&mut inner, target, executor));
-            }
+            self.account(&mut p);
         }
-
         AnimatedImageStep {
-            frame: Self::current_animated_frame(&inner),
+            frame: AnimatedImageFrame {
+                frame_index: p.current.key.index,
+                image: p.current.image.clone(),
+                image_frame_index: 0,
+            },
             next_delay,
             decode_ready,
         }
     }
 
     fn next_delay(&self, now: Instant) -> Option<Duration> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let started_at = inner.started_at?;
-        if let Some(stop_at) = inner.broken_at
-            && inner.current.index == stop_at
-        {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(started_at);
-        let repeat = inner.effective_repeat();
-        let (target, rem) = image_frame_at(&inner.delays, repeat, elapsed);
-        let target = target.min(inner.delays.len().saturating_sub(1));
-        if target != inner.current.index {
-            let ready = inner.kept.contains_key(&target)
-                || inner
-                    .next
-                    .as_ref()
-                    .is_some_and(|n| n.index == target || inner.next_is_fresh);
-            if ready {
-                Some(Duration::ZERO)
-            } else if inner.in_flight {
-                None
-            } else {
-                Some(Duration::ZERO)
-            }
+        let p = self.state.lock().unwrap();
+        let (target, delay) = self.due(&p, now);
+        if target != p.current.key.index && p.request.is_none() {
+            Some(Duration::ZERO)
         } else {
-            rem
+            delay
         }
     }
 
     fn is_frame_retained(&self, frame_index: usize) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.current.index == frame_index || inner.kept.contains_key(&frame_index)
+        let p = self.state.lock().unwrap();
+        p.current.key.index == frame_index || p.kept.contains_key(&frame_index)
+    }
+}
+
+#[cfg(all(test, feature = "shot"))]
+impl GifAnimStream {
+    pub(crate) fn on_decode(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().hook = Some(Box::new(hook));
+    }
+
+    pub(crate) fn wait_for_decode(&self, timeout: Duration) -> bool {
+        let p = self.state.lock().unwrap();
+        let waited = p.request.is_some();
+        let (p, _) = self.idle.wait_timeout_while(p, timeout,
+            |p| p.request.is_some()).unwrap();
+        assert!(p.request.is_none(), "decoder did not finish");
+        waited
+    }
+
+    pub(crate) fn decoded_frame_count(&self) -> u64 {
+        self.state.lock().unwrap().decoded
+    }
+
+    pub(crate) fn current_frame_index(&self) -> usize {
+        self.state.lock().unwrap().current.key.index
+    }
+
+    pub(crate) fn kept_frame_count(&self) -> usize {
+        self.state.lock().unwrap().kept.len()
+    }
+
+    pub(crate) fn repeat(&self) -> ImageRepeat {
+        self.state.lock().unwrap().repeat
+    }
+
+    pub(crate) fn only_current(&self) -> bool {
+        let p = self.state.lock().unwrap();
+        p.request.is_none() && !p.decoder_live && p.next.is_none() && p.kept.is_empty()
     }
 }

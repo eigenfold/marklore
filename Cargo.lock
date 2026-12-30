@@ -3025,8 +3025,10 @@ dependencies = [
 name = "marklore-gate"
 version = "0.7.0-preview.4"
 dependencies = [
+ "async-channel",
  "fast_image_resize",
  "flate2",
+ "futures-lite",
  "gpui-fast",
  "gpui-fast-platform",
  "gpui-fast-wgpu",

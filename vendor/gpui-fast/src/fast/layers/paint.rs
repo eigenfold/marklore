@@ -867,9 +867,6 @@ fn insert_image(
         && let Some(animation) = animation
     {
         scene.insert_animated_image(sprite, animation.clone());
-    } else {
-        sprite.pad = 0;
-        scene.insert_primitive(sprite);
     }
 }
 

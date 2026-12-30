@@ -29,7 +29,7 @@ use crate::{
     Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, image_frame_at,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     point, prelude::*, px, rems, size, transparent_black,
 };
 
@@ -1689,7 +1689,9 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     image_animation_timer: Option<Task<()>>,
-    anim_atlas_frames: FxHashMap<ImageId, FxHashSet<usize>>,
+    anim_atlas_frames: FxHashMap<ImageId, FxHashMap<usize, ImageId>>,
+    image_placements: FxHashMap<ImageId, ImagePlacements>,
+    image_source_timers: FxHashMap<ImageId, Task<()>>,
     image_decode_waiters: FxHashMap<ImageId, Task<()>>,
     #[cfg(any(test, feature = "test-support"))]
     anim_atlas_upload_count: Cell<usize>,
@@ -2922,6 +2924,8 @@ impl Window {
             long_press_capture: None,
             image_animation_timer: None,
             anim_atlas_frames: FxHashMap::default(),
+            image_placements: FxHashMap::default(),
+            image_source_timers: FxHashMap::default(),
             image_decode_waiters: FxHashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             anim_atlas_upload_count: Cell::new(0),
@@ -3023,7 +3027,7 @@ impl Window {
                 self.invalidator.wake_platform();
             }
             if !visibility.is_visible() && !self.is_script_active() {
-                self.image_decode_waiters.clear();
+                self.pause_image_sources();
             }
             self.schedule_image_animation_timer(cx);
         }
@@ -3579,6 +3583,12 @@ impl Window {
         };
         #[cfg(any(test, feature = "test-support"))]
         let uploads = &self.anim_atlas_upload_count;
+        if self.anim_atlas_frames.get(&image_id)
+            .and_then(|frames| frames.get(&frame.frame_index))
+            .is_some_and(|id| *id != frame.image.id)
+        {
+            self.sprite_atlas.remove(&AtlasKey::from(params));
+        }
         let tile = self
             .sprite_atlas
             .get_or_insert_with(params.into(), &mut || {
@@ -3598,18 +3608,17 @@ impl Window {
         self.anim_atlas_frames
             .entry(image_id)
             .or_default()
-            .insert(frame.frame_index);
+            .insert(frame.frame_index, frame.image.id);
         Ok(tile)
     }
 
     pub(crate) fn advance_image_animations(&mut self, cx: &App) -> bool {
-        self.advance_image_animations_at(cx.background_executor().now(), cx.reduce_motion(), Some(cx))
+        self.advance_image_animations_at(cx.background_executor().now(), cx.reduce_motion(), cx)
     }
 
-    pub(crate) fn reset_image_animations_for_reduce_motion(&mut self, now: Instant) {
+    pub(crate) fn reset_image_animations_for_reduce_motion(&mut self, cx: &App) {
         self.image_animation_timer = None;
-        self.image_decode_waiters.clear();
-        if self.advance_image_animations_at(now, true, None) {
+        if self.advance_image_animations(cx) {
             self.needs_present.set(true);
             self.platform_window.schedule_frame();
             self.invalidator.wake_platform();
@@ -3620,193 +3629,141 @@ impl Window {
         &mut self,
         now: Instant,
         reduce_motion: bool,
-        cx: Option<&App>,
+        cx: &App,
     ) -> bool {
-        if !self.rendered_frame.scene.has_active_image_animations() {
-            self.image_decode_waiters.clear();
-            return false;
-        }
+        self.pause_image_sources();
         let visible = self.visibility.is_visible() || self.is_script_active();
-        if !visible && !reduce_motion {
-            self.image_decode_waiters.clear();
-            return false;
-        }
-        let decode_executor =
-            (visible && !reduce_motion).then(|| cx.map(|cx| cx.background_executor())).flatten();
-        let mut static_targets: SmallVec<
-            [(usize, usize, Arc<RenderImage>, usize, Option<[f32; 4]>); 4],
-        > = SmallVec::new();
-        let mut source_targets: SmallVec<
-            [(usize, usize, ImageId, AnimatedImageFrame, Option<[f32; 4]>); 4],
-        > = SmallVec::new();
-        let mut active_ids = FxHashSet::default();
-        let mut active_sources: FxHashMap<ImageId, Arc<dyn AnimatedImageSource>> =
-            FxHashMap::default();
-        let mut new_waiters: SmallVec<[(ImageId, Task<()>); 4]> = SmallVec::new();
-        let mut scene_idx = 0usize;
+        let mut placements = FxHashMap::<ImageId, ImagePlacements>::default();
+        let mut updates = Vec::new();
+        let mut scene_number = 0;
         self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
-            let cur_scene = scene_idx;
-            scene_idx += 1;
-            for (anim_ix, anim) in scene.image_animations.iter().enumerate() {
-                if anim.sprite_index >= scene.polychrome_sprites.len() {
+            for (ix, anim) in scene.image_animations.iter().enumerate() {
+                let Some(sprite) = scene.polychrome_sprites.get(anim.sprite_index) else {
                     continue;
-                }
-                let image_id = anim.image_id();
-                active_ids.insert(image_id);
+                };
                 match &anim.kind {
-                    ImageAnimationKind::Static {
-                        data,
-                        delays,
-                        repeat,
-                        epoch,
-                        base_elapsed,
-                    } => {
-                        let max_frame = data.frame_count().saturating_sub(1);
-                        let elapsed =
-                            base_elapsed.saturating_add(now.saturating_duration_since(*epoch));
-                        let target_frame = if reduce_motion {
-                            0
-                        } else {
-                            image_frame_at(delays, *repeat, elapsed)
-                                .0
-                                .min(max_frame)
+                    ImageAnimationKind::Static { data, timeline, repeat, epoch, base_elapsed } => {
+                        let elapsed = base_elapsed.saturating_add(now.saturating_duration_since(*epoch));
+                        let target = if reduce_motion { 0 } else {
+                            timeline.at(*repeat, elapsed).0.min(data.frame_count() - 1)
                         };
-                        if target_frame != anim.current_frame {
-                            static_targets.push((
-                                cur_scene,
-                                anim_ix,
-                                Arc::clone(data),
-                                target_frame,
-                                anim.sub_tile_ratios,
-                            ));
+                        if let Ok(tile) = self.upload_render_image_frame(data, target) {
+                            updates.push((scene_number, ix, target, tile));
                         }
                     }
                     ImageAnimationKind::Source(source) => {
-                        active_sources
-                            .entry(image_id)
-                            .or_insert_with(|| Arc::clone(source));
-                        let step = source.step(now, reduce_motion, decode_executor);
-                        if let Some(task) = step.decode_ready {
-                            new_waiters.push((image_id, task));
-                        }
-                        if step.frame.frame_index != anim.current_frame {
-                            source_targets.push((
-                                cur_scene,
-                                anim_ix,
-                                image_id,
-                                step.frame,
-                                anim.sub_tile_ratios,
-                            ));
-                        }
+                        let p = placements.entry(anim.image_id()).or_insert_with(|| ImagePlacements {
+                            source: source.clone(),
+                            size: Arc::new(Size::default()),
+                            sprites: Vec::new(),
+                            displayed: anim.current_frame,
+                        });
+                        let size = Arc::make_mut(&mut p.size);
+                        size.width.0 = size.width.0.max(sprite.bounds.size.width.0.round() as i32);
+                        size.height.0 = size.height.0.max(sprite.bounds.size.height.0.round() as i32);
+                        p.sprites.push((scene_number, ix));
                     }
                 }
             }
+            scene_number += 1;
         });
-        let mut updates: SmallVec<[(usize, usize, usize, AtlasTile); 4]> = SmallVec::new();
-        for (cur_scene, anim_ix, data, target_frame, sub_tile_ratios) in static_targets {
-            if let Ok(tile) = self.upload_render_image_frame(&data, target_frame) {
-                updates.push((
-                    cur_scene,
-                    anim_ix,
-                    target_frame,
-                    compute_image_sub_tile(tile, sub_tile_ratios),
-                ));
+        let mut changed = self.apply_image_tiles(&updates);
+        for (id, p) in placements {
+            if visible {
+                p.source.display_size(&p.size);
             }
+            self.image_placements.insert(id, p);
+            changed |= self.advance_source(id, now, reduce_motion, visible.then_some(cx));
         }
-        for (cur_scene, anim_ix, image_id, frame, sub_tile_ratios) in source_targets {
-            if let Ok(tile) = self.upload_animated_frame(image_id, &frame) {
-                updates.push((
-                    cur_scene,
-                    anim_ix,
-                    frame.frame_index,
-                    compute_image_sub_tile(tile, sub_tile_ratios),
-                ));
+        changed
+    }
+
+    fn pause_image_sources(&mut self) {
+        self.image_decode_waiters.clear();
+        self.image_source_timers.clear();
+        self.image_placements.clear();
+    }
+
+    fn apply_image_tiles(&mut self, updates: &[(usize, usize, usize, AtlasTile)]) -> bool {
+        let mut changed = false;
+        let mut iter = updates.iter().peekable();
+        let mut number = 0;
+        self.rendered_frame.scene.for_each_animation_scene_mut(&mut |scene| {
+            while iter.peek().is_some_and(|item| item.0 == number) {
+                let &(_, ix, target, tile) = iter.next().unwrap();
+                let anim = &mut scene.image_animations[ix];
+                let sprite = &mut scene.polychrome_sprites[anim.sprite_index];
+                let tile = compute_image_sub_tile(tile, anim.sub_tile_ratios);
+                changed |= anim.current_frame != target || sprite.tile != tile;
+                anim.current_frame = target;
+                sprite.tile = tile;
             }
+            number += 1;
+        });
+        changed
+    }
+
+    fn advance_source(
+        &mut self,
+        id: ImageId,
+        now: Instant,
+        reduced: bool,
+        cx: Option<&App>,
+    ) -> bool {
+        let Some(mut p) = self.image_placements.remove(&id) else { return false };
+        let step = p.source.step(now, reduced, cx.map(|app| app.background_executor()));
+        let mut changed = false;
+        if let Ok(tile) = self.upload_animated_frame(id, &step.frame) {
+            p.displayed = step.frame.frame_index;
+            let updates: SmallVec<[(usize, usize, usize, AtlasTile); 4]> = p.sprites.iter()
+                .map(|&(scene, ix)| (scene, ix, p.displayed, tile)).collect();
+            changed = self.apply_image_tiles(&updates);
         }
-        updates.sort_unstable_by_key(|&(cur_scene, anim_ix, _, _)| (cur_scene, anim_ix));
-        let mut cur_scene = 0usize;
-        let mut up_pos = 0usize;
-        self.rendered_frame
-            .scene
-            .for_each_animation_scene_mut(&mut |scene| {
-                while up_pos < updates.len() && updates[up_pos].0 == cur_scene {
-                    let (_, anim_ix, target_frame, new_tile) = updates[up_pos];
-                    up_pos += 1;
-                    if let Some(anim) = scene.image_animations.get_mut(anim_ix) {
-                        anim.current_frame = target_frame;
-                        if let Some(sprite) = scene.polychrome_sprites.get_mut(anim.sprite_index) {
-                            sprite.tile = new_tile;
-                        }
-                    }
-                }
-                cur_scene += 1;
-            });
-        self.image_decode_waiters
-            .retain(|id, _| active_ids.contains(id));
+        let source = p.source.clone();
+        self.image_placements.insert(id, p);
+        self.prune_animated_image_frames(source.as_ref());
+        self.image_decode_waiters.remove(&id);
+        self.image_source_timers.remove(&id);
         if let Some(cx) = cx {
-            let handle = self.handle;
-            let window_id = handle.window_id();
-            for (image_id, task) in new_waiters {
-                let waiter = cx.spawn(async move |cx| {
-                    task.await;
-                    cx.update(|cx| {
-                        if !cx.windows.contains_key(window_id) {
-                            return;
-                        }
-                        handle
-                            .update(cx, |_, window, cx| {
-                                window.image_decode_waiters.remove(&image_id);
-                                if (!window.visibility.is_visible() && !window.is_script_active())
-                                    || window.invalidator.is_dirty()
-                                    || cx.reduce_motion()
-                                {
-                                    return;
-                                }
-                                if window.advance_image_animations(cx) {
-                                    window.needs_present.set(true);
-                                    window.platform_window.schedule_frame();
-                                    window.invalidator.wake_platform();
-                                }
-                                window.schedule_image_animation_timer(cx);
-                            })
-                            .log_err();
-                    });
-                });
-                self.image_decode_waiters.insert(image_id, waiter);
+            if let Some(task) = step.decode_ready {
+                let waiter = self.on_image_ready(id, task, cx);
+                self.image_decode_waiters.insert(id, waiter);
+            }
+            if !reduced && let Some(delay) = step.next_delay {
+                let timer = cx.background_executor().timer(delay.max(Duration::from_millis(1)));
+                let waiter = self.on_image_ready(id, timer, cx);
+                self.image_source_timers.insert(id, waiter);
             }
         }
-        if !active_sources.is_empty() {
-            let mut displayed = FxHashSet::default();
-            self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
-                for anim in &scene.image_animations {
-                    if anim.sprite_index < scene.polychrome_sprites.len() {
-                        displayed.insert((anim.image_id(), anim.current_frame));
-                    }
+        changed
+    }
+
+    fn on_image_ready(
+        &self,
+        id: ImageId,
+        ready: impl std::future::Future<Output = ()> + 'static,
+        cx: &App,
+    ) -> Task<()> {
+        let handle = self.handle;
+        cx.spawn(async move |cx| {
+            ready.await;
+            cx.update(|cx| {
+                if !cx.windows.contains_key(handle.window_id()) {
+                    return;
                 }
+                handle.update(cx, |_, window, cx| {
+                    if !window.visibility.is_visible() && !window.is_script_active() {
+                        return;
+                    }
+                    let now = cx.background_executor().now();
+                    if window.advance_source(id, now, cx.reduce_motion(), Some(cx)) {
+                        window.needs_present.set(true);
+                        window.platform_window.schedule_frame();
+                        window.invalidator.wake_platform();
+                    }
+                }).log_err();
             });
-            let sprite_atlas = self.sprite_atlas.as_ref();
-            for (image_id, source) in active_sources {
-                if let Some(frames) = self.anim_atlas_frames.get_mut(&image_id) {
-                    frames.retain(|&frame_idx| {
-                        if source.is_frame_retained(frame_idx)
-                            || displayed.contains(&(image_id, frame_idx))
-                        {
-                            true
-                        } else {
-                            sprite_atlas.remove(&AtlasKey::from(RenderImageParams {
-                                image_id,
-                                frame_index: frame_idx,
-                            }));
-                            false
-                        }
-                    });
-                    if frames.is_empty() {
-                        self.anim_atlas_frames.remove(&image_id);
-                    }
-                }
-            }
-        }
-        up_pos > 0
+        })
     }
 
     pub(crate) fn schedule_image_animation_timer(&mut self, cx: &App) {
@@ -3815,7 +3772,7 @@ impl Window {
             return;
         }
         let now = cx.background_executor().now();
-        let Some(delay) = self.rendered_frame.scene.next_image_animation_delay(now) else {
+        let Some(delay) = self.rendered_frame.scene.next_image_animation_delay(now, false) else {
             return;
         };
         let handle = self.handle;
@@ -3871,12 +3828,12 @@ impl Window {
                 }
             }
         });
-        let next = self.rendered_frame.scene.next_image_animation_delay(now);
+        let next = self.rendered_frame.scene.next_image_animation_delay(now, true);
         (
             frames.len(),
             frames,
             next,
-            self.image_animation_timer.is_some(),
+            self.image_animation_timer.is_some() || !self.image_source_timers.is_empty(),
         )
     }
 
@@ -6748,7 +6705,7 @@ impl Window {
         corner_radii: Corners<Pixels>,
         source: Arc<dyn AnimatedImageSource>,
         grayscale: bool,
-        cx: &App,
+        _cx: &App,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
@@ -6767,11 +6724,6 @@ impl Window {
             return Ok(());
         }
 
-        let image_id = source.image_id();
-        // Never pass a background executor during paint so off-screen overscan
-        // rows painted into scroll layers cannot trigger decoding.
-        let step = source.step(cx.background_executor().now(), cx.reduce_motion(), None);
-        let tile = self.upload_animated_frame(image_id, &step.frame)?;
         let sub_tile_ratios = (visible_bounds != image_bounds).then(|| {
             [
                 (visible_bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width,
@@ -6780,7 +6732,6 @@ impl Window {
                 visible_bounds.size.height / image_bounds.size.height,
             ]
         });
-        let sub_tile = compute_image_sub_tile(tile, sub_tile_ratios);
         let corner_radii = corner_radii
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
@@ -6794,13 +6745,13 @@ impl Window {
                 bounds: visible_bounds_snapped,
                 content_mask,
                 corner_radii,
-                tile: sub_tile,
+                tile: crate::scene::unresolved_image_tile(),
                 opacity,
             },
             ImageAnimation {
                 kind: ImageAnimationKind::Source(source),
                 sub_tile_ratios,
-                current_frame: step.frame.frame_index,
+                current_frame: 0,
                 sprite_index: usize::MAX,
             },
         );
@@ -6812,11 +6763,29 @@ impl Window {
         self.rendered_frame.scene.drop_image_animations(image_id);
         self.next_frame.scene.drop_image_animations(image_id);
         self.image_decode_waiters.remove(&image_id);
+        self.image_source_timers.remove(&image_id);
+        self.image_placements.remove(&image_id);
+        // Removing an animation compacts the scene's table.
+        for p in self.image_placements.values_mut() {
+            p.sprites.clear();
+        }
+        let mut number = 0;
+        let placements = &mut self.image_placements;
+        self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
+            for (ix, anim) in scene.image_animations.iter().enumerate() {
+                if anim.sprite_index < scene.polychrome_sprites.len()
+                    && let Some(p) = placements.get_mut(&anim.image_id())
+                {
+                    p.sprites.push((number, ix));
+                }
+            }
+            number += 1;
+        });
         if !self.rendered_frame.scene.has_active_image_animations() {
             self.image_animation_timer = None;
         }
         if let Some(frames) = self.anim_atlas_frames.remove(&image_id) {
-            for frame_index in frames {
+            for frame_index in frames.into_keys() {
                 self.sprite_atlas.remove(&AtlasKey::from(RenderImageParams {
                     image_id,
                     frame_index,
@@ -6828,37 +6797,18 @@ impl Window {
     /// Removes atlas frames of `source` that are neither retained nor currently displayed.
     pub fn prune_animated_image_frames(&mut self, source: &dyn AnimatedImageSource) {
         let image_id = source.image_id();
-        if !self.anim_atlas_frames.contains_key(&image_id) {
-            return;
-        }
-        let mut displayed = FxHashSet::default();
-        for scene in [&self.rendered_frame.scene, &self.next_frame.scene] {
-            scene.for_each_animation_scene(&mut |scene| {
-                for anim in &scene.image_animations {
-                    if anim.image_id() == image_id {
-                        displayed.insert(anim.current_frame);
-                    }
+        let displayed = self.image_placements.get(&image_id).map(|p| p.displayed);
+        if let Some(frames) = self.anim_atlas_frames.get_mut(&image_id) {
+            frames.retain(|&frame_index, _| {
+                if displayed == Some(frame_index) || source.is_frame_retained(frame_index) {
+                    return true;
                 }
+                self.sprite_atlas.remove(&AtlasKey::from(RenderImageParams { image_id, frame_index }));
+                false
             });
-        }
-        let empty = {
-            let frames = self.anim_atlas_frames.get_mut(&image_id).unwrap();
-            let sprite_atlas = self.sprite_atlas.as_ref();
-            frames.retain(|&frame_index| {
-                if source.is_frame_retained(frame_index) || displayed.contains(&frame_index) {
-                    true
-                } else {
-                    sprite_atlas.remove(&AtlasKey::from(RenderImageParams {
-                        image_id,
-                        frame_index,
-                    }));
-                    false
-                }
-            });
-            frames.is_empty()
-        };
-        if empty {
-            self.anim_atlas_frames.remove(&image_id);
+            if frames.is_empty() {
+                self.anim_atlas_frames.remove(&image_id);
+            }
         }
     }
 
@@ -6898,10 +6848,11 @@ impl Window {
             return Ok(());
         }
 
+        let timeline = crate::ImageTimeline::new(delays.iter().copied());
         let frame_index = if cx.reduce_motion() {
             0
         } else {
-            image_frame_at(&delays, repeat, elapsed)
+            timeline.at(repeat, elapsed)
                 .0
                 .min(data.frame_count().saturating_sub(1))
         };
@@ -6934,7 +6885,7 @@ impl Window {
             ImageAnimation {
                 kind: ImageAnimationKind::Static {
                     data,
-                    delays,
+                    timeline,
                     repeat,
                     epoch: cx.background_executor().now(),
                     base_elapsed: elapsed,
@@ -13795,13 +13746,7 @@ mod inspector_tests {
             }
         }
 
-        let drain_ready = |cx: &TestAppContext| {
-            for _ in 0..256 {
-                if !cx.executor().tick() {
-                    break;
-                }
-            }
-        };
+        let drain_ready = |cx: &TestAppContext| cx.executor().run_until_parked();
 
         let window = cx.add_window(|_, _| AnimView {
             data,
@@ -13939,13 +13884,7 @@ mod inspector_tests {
             }
         }
 
-        let drain_ready = |cx: &TestAppContext| {
-            for _ in 0..256 {
-                if !cx.executor().tick() {
-                    break;
-                }
-            }
-        };
+        let drain_ready = |cx: &TestAppContext| cx.executor().run_until_parked();
 
         let window = cx.add_window(|_, _| AnimView { data, delays });
         let test_window = cx.test_window(window.into());
@@ -13981,7 +13920,7 @@ mod inspector_tests {
     ) {
         use crate::{
             AnimatedImageFrame, AnimatedImageSource, AnimatedImageStep, BackgroundExecutor,
-            ImageId, ImageRepeat, Instant, WindowVisibility, image_frame_at,
+            ImageId, ImageRepeat, Instant, WindowVisibility, canvas, image_frame_at,
         };
         use image::{Delay, Frame, ImageBuffer, Rgba};
         use std::sync::Mutex;
@@ -14114,13 +14053,7 @@ mod inspector_tests {
             }
         }
 
-        let drain_ready = |cx: &TestAppContext| {
-            for _ in 0..256 {
-                if !cx.executor().tick() {
-                    break;
-                }
-            }
-        };
+        let drain_ready = |cx: &TestAppContext| cx.executor().run_until_parked();
 
         let src_view = Arc::clone(&source);
         let window = cx.add_window(|_, _| SourceView { source: src_view });
@@ -14192,6 +14125,67 @@ mod inspector_tests {
             })
             .unwrap();
     }
+}
+
+/// Single animated row for exercising the list recording and replay paths.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct RecordedImageRow {
+    sprite: PolychromeSprite,
+    animations: Vec<ImageAnimation>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Extract the image using the list's actual operation remapping.
+    pub fn record_image_row(&self) -> RecordedImageRow {
+        use crate::{Primitive, scene::PaintOperation};
+        let scene = &self.rendered_frame.scene;
+        let sprite = scene.paint_operations.iter().find_map(|op| match op {
+            PaintOperation::Primitive(Primitive::PolychromeSprite(sprite))
+                if crate::scene::image_animation_index(sprite.pad).is_some() => Some(*sprite),
+            _ => None,
+        }).expect("animated row");
+        let mut operations = [PaintOperation::Primitive(Primitive::PolychromeSprite(sprite))];
+        let animations = crate::fast::layers::lists::take_row_animations(
+            &scene.image_animations, &mut operations,
+        );
+        let [PaintOperation::Primitive(Primitive::PolychromeSprite(sprite))] = operations
+            else { unreachable!() };
+        RecordedImageRow { sprite, animations }
+    }
+
+    /// The test atlas assigns monotonically increasing ids. Model reuse by
+    /// redirecting the old slot to an allocation containing different pixels.
+    pub fn recycle_recorded_tile(&self, row: &mut RecordedImageRow, other: &RenderImage) {
+        row.sprite.tile = self.upload_render_image_frame(other, 0).unwrap();
+    }
+
+    /// Composite the captured list row with the current viewport.
+    pub fn replay_image_row(&mut self, row: &RecordedImageRow) {
+        let operations = [crate::scene::PaintOperation::Primitive(row.sprite.into())];
+        crate::fast::layers::paint::draw_parts_into_frame(
+            self, [(operations.as_slice(), row.animations.as_slice())], Point::default(),
+        );
+    }
+
+    /// Compare the sprite with a lookup that cannot insert a missing tile.
+    pub fn image_sprite_matches_atlas(&self, image_id: ImageId, frame_index: usize) -> bool {
+        let params = RenderImageParams { image_id, frame_index };
+        let tile = self.sprite_atlas.get_or_insert_with(params.into(), &mut || Ok(None)).unwrap();
+        let scene = &self.rendered_frame.scene;
+        scene.image_animations.iter().any(|a| {
+            a.image_id() == image_id && a.current_frame == frame_index
+                && scene.polychrome_sprites.get(a.sprite_index).is_some_and(|s| Some(s.tile) == tile)
+        })
+    }
+}
+
+struct ImagePlacements {
+    source: Arc<dyn AnimatedImageSource>,
+    size: Arc<Size<DevicePixels>>,
+    sprites: Vec<(usize, usize)>,
+    displayed: usize,
 }
 
 fn compute_image_sub_tile(tile: AtlasTile, ratios: Option<[f32; 4]>) -> AtlasTile {

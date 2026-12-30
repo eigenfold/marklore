@@ -19,6 +19,7 @@ path = "src/main.rs"
 shot = ["gpui_fast/test-support", "gpui_fast_platform/test-support", "marklore-core/test-support"]
 
 [dependencies]
+async-channel = "2"
 marklore-ai = { path = "../marklore-ai" }
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -44,6 +45,7 @@ icu_segmenter = "2.4.0"
 gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.24" }
 
 [dev-dependencies]
+futures-lite = "2"
 marklore-core = { path = "../marklore-core", features = ["lang-per-thread"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

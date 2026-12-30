@@ -332,7 +332,10 @@ gpui-fast crates goes with them.
   `AnimatedImageStep` interface (`Window::paint_animated_image_source`,
   `App`/`Window::{drop_animated_image, prune_animated_image_frames}`,
   `anim_atlas_frames` eviction of unretained atlas tiles, `image_decode_waiters`
-  for background-decoded frames, and `test-support`
+  for per-window subscriptions, per-picture deadlines and placement sizes,
+  cumulative `ImageTimeline` lookup and atlas resolution after scene/row
+  replay. The `test-support` row capture uses the list recorder and compositor.
+  Also exposes `test-support`
   `Window::anim_atlas_upload_count`).
 - `src/platform.rs`, `src/window.rs`, `src/text_system.rs`,
   `src/text_system/line_layout.rs`, `src/fast/text.rs` (marklore, `test-support`

@@ -1558,11 +1558,12 @@ impl App {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
             if reduce_motion {
-                let now = self.background_executor().now();
-                for window in self.windows.values_mut() {
-                    if let Some(window) = window.as_deref_mut() {
-                        window.reset_image_animations_for_reduce_motion(now);
-                    }
+                for handle in self.windows() {
+                    // A window already on the update stack picks up the change
+                    // on refresh. Other windows can request frame zero now.
+                    let _ = handle.update(self, |_, window, cx| {
+                        window.reset_image_animations_for_reduce_motion(cx);
+                    });
                 }
             }
             self.refresh_windows();

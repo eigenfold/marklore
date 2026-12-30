@@ -13,8 +13,6 @@ pub(super) struct ImageCache {
     pub(super) max_parsed_svgs: Option<usize>,
     pub(super) active_preview_key: Option<String>,
     pub(super) preview_owner_keys: HashMap<String, HashSet<ImageKey>>,
-    pub(super) anim_painted_max: HashMap<ImageKey, (i32, i32)>,
-    pub(super) prev_anim_painted_max: HashMap<ImageKey, (i32, i32)>,
     pub(super) paint_frame: u64,
     pub(super) screen_epoch: u64,
     pub(super) last_screen_sig: u64,
@@ -48,8 +46,6 @@ impl ImageCache {
             max_parsed_svgs,
             active_preview_key: None,
             preview_owner_keys: HashMap::new(),
-            anim_painted_max: HashMap::new(),
-            prev_anim_painted_max: HashMap::new(),
             paint_frame: 1,
             screen_epoch: 0,
             last_screen_sig: 0,
@@ -85,12 +81,6 @@ impl ImageCache {
         self.set_static_bytes(self.static_decoded_bytes.saturating_sub(delta));
     }
 
-    pub(super) fn record_anim_painted_size(&mut self, key: &ImageKey, size: (i32, i32)) {
-        let entry = self.anim_painted_max.entry(key.clone()).or_insert(size);
-        entry.0 = entry.0.max(size.0);
-        entry.1 = entry.1.max(size.1);
-    }
-
     pub(super) fn decoded_budget(&self) -> usize {
         self.anim_budget.budget()
     }
@@ -105,7 +95,6 @@ impl ImageCache {
         }
         self.last_screen_sig = screen_sig;
         self.paint_frame = self.paint_frame.saturating_add(1);
-        self.prev_anim_painted_max = std::mem::take(&mut self.anim_painted_max);
         self.bitmaps.begin_frame(self.screen_epoch);
         #[cfg(any(feature = "shot", test))]
         {
@@ -267,8 +256,6 @@ impl ImageCache {
                     let image_id = stream.image_id();
                     drop(stream);
                     drop_image(DroppedImage::AnimDrop(image_id));
-                    self.anim_painted_max.remove(&k);
-                    self.prev_anim_painted_max.remove(&k);
                     #[cfg(any(feature = "shot", test))]
                     self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
                     self.entries.insert(k, Entry::Evicted { meta });
@@ -368,8 +355,6 @@ impl ImageCache {
         raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
         mut drop_image: impl FnMut(DroppedImage),
     ) -> (Option<ImageMeta>, HashSet<usize>) {
-        self.anim_painted_max.remove(key);
-        self.prev_anim_painted_max.remove(key);
         let mut raster_pic = None;
         let left = match self.entries.remove(key) {
             Some(Entry::Loaded { image, meta, bytes, .. }) => {

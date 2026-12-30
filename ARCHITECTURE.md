@@ -61,6 +61,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 ## Invariants
 
 - **Versioned derived data.** Layouts, hit maps, rename plans and caches carry the revision or epoch they were built from and are checked against the live one before use; stale ones are rebuilt or dropped, never applied to newer text. (review)
+- **Animated images.** Retained operations identify a source, never an atlas allocation. Resolve tiles and aggregate visible sizes after replay. Each visible placement shares its source clock and can independently resume waiting for a decode. Charge file, timeline, decoder surfaces, pixels and textures against the store budget before retaining a round. (review, `images_tests.rs`)
 - **No reentrancy.** A callback never re-enters the entity that is calling it; defer with `window.defer` / `cx.defer`. (review)
 - **Check, then act on the same object.** File identity is checked at the write, not only in planning. (review)
 - **Round trip.** Every note reads and writes back byte for byte. (checked by `regress.sh` and `treeops-rich`)

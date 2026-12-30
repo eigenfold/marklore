@@ -160,7 +160,7 @@ fn decode_error() -> String {
     marklore_core::i18n::t("图片解码失败，请检查文件内容或同步状态。").to_string()
 }
 
-pub(super) fn load_local(
+pub(super) async fn load_local(
     source: &LocalImage,
     grants: &ImageGrants,
     renderer: SvgRenderer,
@@ -200,7 +200,7 @@ pub(super) fn load_local(
     let decoded = if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
         svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0))
     } else {
-        decode_local_raster(renderer, bytes, target, decoded_budget)
+        decode_local_raster(renderer, bytes, target, decoded_budget).await
     };
     decoded.map_err(|reason| {
         // No decoder for AVIF is built in.
@@ -213,7 +213,7 @@ pub(super) fn load_local(
 }
 
 /// Decodes the picture the data URI `src` holds.
-pub(super) fn load_data(
+pub(super) async fn load_data(
     src: &str,
     renderer: &SvgRenderer,
     target: DecodeTarget,
@@ -230,7 +230,7 @@ pub(super) fn load_data(
                 DataMime::Gif => image::ImageFormat::Gif,
                 DataMime::Webp => image::ImageFormat::WebP,
             };
-            decode_raster_bytes(format, bytes, target, decoded_budget)
+            decode_raster_bytes(format, bytes, target, decoded_budget).await
         }
         ImageSource::Invalid { reason } => Err(reason.into()),
         ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
@@ -247,17 +247,17 @@ pub(super) struct Reread {
 }
 
 /// Compares what was read with the picture shown (`old` for one of pixels,
-/// `old_anim_hash` for an animated GIF) and draws it at `sizes`. `None` when both are the same picture.
+/// `old_anim_bytes` for an animated GIF) and draws it at `sizes`. `None` when both are the same picture.
 pub(super) fn reread(
     old: Option<&RenderImage>,
-    old_anim_hash: Option<u64>,
+    old_anim_bytes: Option<&[u8]>,
     old_meta: ImageMeta,
     (image, meta, max_dim): (DecodedImage, ImageMeta, u32),
     mut sizes: Vec<(i32, i32)>,
     renderer: &SvgRenderer,
 ) -> Option<Reread> {
     if let DecodedImage::Animated(ref gif) = image {
-        if old_meta == meta && old_anim_hash == Some(gif.raw_hash) {
+        if old_meta == meta && old_anim_bytes == Some(gif.raw_bytes.as_ref()) {
             return None;
         }
         return Some(Reread { image, meta, max_dim, bitmaps: Vec::new() });
@@ -317,7 +317,7 @@ pub(super) fn reread(
     Some(Reread { image, meta, max_dim, bitmaps })
 }
 
-pub(super) fn decode_local_raster(
+pub(super) async fn decode_local_raster(
     renderer: SvgRenderer,
     bytes: Vec<u8>,
     target: DecodeTarget,
@@ -326,7 +326,7 @@ pub(super) fn decode_local_raster(
     let Ok(format) = image::guess_format(&bytes) else {
         return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
     };
-    decode_raster_bytes(format, bytes, target, decoded_budget)
+    decode_raster_bytes(format, bytes, target, decoded_budget).await
 }
 
 #[cfg(test)]
@@ -334,13 +334,22 @@ pub(super) fn parse_gif_repeat(bytes: &[u8]) -> ImageRepeat {
     crate::imganim::parse_gif_header(bytes).map_or(ImageRepeat::Finite(1), |h| h.repeat)
 }
 
-fn decode_gif_initial(
+pub(crate) fn gif_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u32, u32) {
+    if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
+        let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
+        let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
+        let th = (nat_h as f32 * scale).round().max(1.0) as u32;
+        (tw, th, max_dim)
+    } else {
+        (nat_w, nat_h, u32::MAX)
+    }
+}
+
+async fn decode_gif_initial(
     bytes: Vec<u8>,
     target: DecodeTarget,
     decoded_budget: usize,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
-    use image::{AnimationDecoder as _, ImageDecoder as _};
-
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     let header = crate::imganim::parse_gif_header(&bytes).ok_or_else(decode_error)?;
     let (nat_w, nat_h) = (header.width, header.height);
@@ -354,14 +363,7 @@ fn decode_gif_initial(
         return Err(decode_error());
     }
     let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
-    let (out_w, out_h, decoded_max_dim) = if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
-        let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
-        let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
-        let th = (nat_h as f32 * scale).round().max(1.0) as u32;
-        (tw, th, max_dim)
-    } else {
-        (nat_w, nat_h, u32::MAX)
-    };
+    let (out_w, out_h, decoded_max_dim) = gif_dimensions(nat_w, nat_h, max_dim);
     let frame_bytes = (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4);
     if frame_bytes > decoded_budget {
         return Err(decode_error());
@@ -373,46 +375,24 @@ fn decode_gif_initial(
         .max(decoded_budget as u64)
         .min(MAX_IMAGE_PIXELS * 4);
 
-    if header.delays.len() <= 1 {
-        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-            .map_err(|_| decode_error())?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_GPU_TEXTURE_DIM);
-        limits.max_image_height = Some(MAX_GPU_TEXTURE_DIM);
-        limits.max_alloc = Some(max_alloc);
-        decoder.set_limits(limits).map_err(|_| decode_error())?;
-        let frame = decoder
-            .into_frames()
-            .next()
-            .ok_or_else(decode_error)?
-            .map_err(|_| decode_error())?;
-        let (frame0, _) = crate::imganim::frame_to_render_image(frame, out_w, out_h)
-            .ok_or_else(decode_error)?;
-        return raster_content_with_natural(frame0, nat_w, nat_h, density, decoded_max_dim);
-    }
-
-    let raw_bytes: Arc<[u8]> = Arc::from(bytes);
     let gif = crate::imganim::DecodedGif::open(
-        raw_bytes,
-        out_w,
-        out_h,
-        max_alloc,
-        header.delays,
-        header.repeat,
-    )
-    .ok_or_else(decode_error)?;
+        bytes.into(), out_w, out_h, max_alloc, header,
+    ).await.ok_or_else(decode_error)?;
+    if gif.delays.len() == 1 {
+        return raster_content_with_natural(gif.frame0, nat_w, nat_h, density, decoded_max_dim);
+    }
     let meta = ImageMeta::Raster { nat_w, nat_h, density };
     Ok((DecodedImage::Animated(gif), meta, decoded_max_dim))
 }
 
-fn decode_raster_bytes(
+async fn decode_raster_bytes(
     format: image::ImageFormat,
     bytes: Vec<u8>,
     target: DecodeTarget,
     decoded_budget: usize,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
     if format == image::ImageFormat::Gif {
-        return decode_gif_initial(bytes, target, decoded_budget);
+        return decode_gif_initial(bytes, target, decoded_budget).await;
     }
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     if format == image::ImageFormat::WebP {

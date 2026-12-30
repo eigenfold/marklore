@@ -149,7 +149,7 @@ mod suite {
             let local = resolve_local_for_note(&base.join("note.md"), None, name)
                 .unwrap_or_else(|_| panic!("expected a local picture"));
             let (renderer, target) = (SvgRenderer::new(Arc::new(())), DecodeTarget::DeviceDim(100));
-            load_local(&local, &ImageGrants::default(), renderer, target, usize::MAX).err().expect("no picture")
+            futures_lite::future::block_on(load_local(&local, &ImageGrants::default(), renderer, target, usize::MAX)).err().expect("no picture")
         };
         let avif = load("a.avif");
         assert!(avif.unsupported && !avif.needs_grant);
@@ -710,12 +710,12 @@ mod suite {
             .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .unwrap();
 
-        let (content, meta, decoded_max_dim) = decode_local_raster(
+        let (content, meta, decoded_max_dim) = futures_lite::future::block_on(decode_local_raster(
             renderer,
             png_bytes,
             DecodeTarget::DeviceDim(640),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("decode");
         assert_eq!(decoded_max_dim, 640);
         match (&content, meta) {
@@ -828,12 +828,12 @@ mod suite {
             .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .unwrap();
 
-        let (c1, m1, d1) = decode_local_raster(
+        let (c1, m1, d1) = futures_lite::future::block_on(decode_local_raster(
             renderer.clone(),
             png_bytes.clone(),
             DecodeTarget::DeviceDim(640),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("decode 640");
         assert_eq!(d1, 640);
         let mut store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
@@ -851,14 +851,14 @@ mod suite {
         // Grow displayed size to 1600x800: wants 1600 > 640.
         let (want_w, want_h, want_max) = raster_want_dims(size(DevicePixels(1600), DevicePixels(800)), 2400, 1200);
         assert_eq!((want_w, want_h, want_max), (1600, 800, 1600));
-        let up = decode_local_raster(
+        let up = futures_lite::future::block_on(decode_local_raster(
             renderer.clone(),
             png_bytes.clone(),
             DecodeTarget::DeviceDim(want_max),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .map_err(Into::into);
-        assert!(store.apply_upgrade(&key, true, false, up, |_| {}));
+        assert!(store.apply_upgrade(&key, true, up, |_| {}));
         match store.cache.borrow().entries.get(&key) {
             Some(Entry::Loaded { image: ImageContent::Raster(img), decoded_max_dim, .. }) => {
                 assert_eq!(*decoded_max_dim, 1600);
@@ -868,14 +868,14 @@ mod suite {
         }
 
         // Monotonic: smaller target never downgrades.
-        let down = decode_local_raster(
+        let down = futures_lite::future::block_on(decode_local_raster(
             renderer,
             png_bytes,
             DecodeTarget::DeviceDim(400),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .map_err(Into::into);
-        assert!(!store.apply_upgrade(&key, true, false, down, |_| {}));
+        assert!(!store.apply_upgrade(&key, true, down, |_| {}));
         match store.cache.borrow().entries.get(&key) {
             Some(Entry::Loaded { decoded_max_dim, .. }) => assert_eq!(*decoded_max_dim, 1600),
             _ => panic!("expected raster"),
@@ -1026,12 +1026,12 @@ mod suite {
     fn gif_decode_normalizes_delays_and_streams_over_budget() {
         let renderer = SvgRenderer::new(Arc::new(()));
         let gif3 = make_test_gif(4, 4, &[(0, 0), (1, 1), (5, 0)], Some(0));
-        let (content, meta, _) = decode_local_raster(
+        let (content, meta, _) = futures_lite::future::block_on(decode_local_raster(
             renderer.clone(),
             gif3,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("decode 3-frame gif");
         assert_eq!(meta.display_size(None, 680.0, 800.0), (4.0, 4.0));
         match content {
@@ -1055,19 +1055,20 @@ mod suite {
         let frames60: Vec<(u16, u8)> = (0..60).map(|i| (10, (i & 1) as u8)).collect();
         let gif60 = make_test_gif(640, 360, &frames60, Some(0));
         let raw_len = gif60.len();
-        let (content, _, _) = decode_local_raster(
+        let (content, _, _) = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif60,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("decode 60-frame gif");
         match content {
             DecodedImage::Animated(gif) => {
                 assert_eq!(gif.delays.len(), 60);
                 let budget = AnimBudget::new(DECODED_BUDGET_BYTES);
                 let stream = gif.into_stream(budget);
-                assert_eq!(stream.reported_bytes(), raw_len + 640 * 360 * 4);
+                assert_eq!(stream.reported_bytes(),
+                    raw_len + 60 * std::mem::size_of::<std::time::Duration>() + 3 * 640 * 360 * 4);
                 assert!(stream.reported_bytes() <= DECODED_BUDGET_BYTES);
             }
             _ => panic!("expected streaming animated gif"),
@@ -1080,19 +1081,19 @@ mod suite {
         // 12 frames of 640x360 = 11,059,200 B (< 16 MiB each, > 16 MiB combined).
         let frames12: Vec<(u16, u8)> = (0..12).map(|i| (10, (i & 1) as u8)).collect();
         let gif12 = make_test_gif(640, 360, &frames12, Some(0));
-        let res1 = decode_local_raster(
+        let res1 = futures_lite::future::block_on(decode_local_raster(
             renderer.clone(),
             gif12.clone(),
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("gif1");
-        let res2 = decode_local_raster(
+        let res2 = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif12,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("gif2");
 
         let mut store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
@@ -1112,10 +1113,11 @@ mod suite {
         }
         assert!(store.cache.borrow().decoded_bytes() <= DECODED_BUDGET_BYTES);
         for k in [&k1, &k2] {
-            assert!(matches!(
-                store.cache.borrow().entries.get(k),
-                Some(Entry::Loaded { image: ImageContent::Animated(_), .. })
-            ));
+            let cache = store.cache.borrow();
+            let Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) =
+                cache.entries.get(k) else { panic!("expected animated image") };
+            #[cfg(feature = "shot")]
+            check_later_frame(stream, 1, 100, 640, 360);
         }
     }
 
@@ -1123,7 +1125,7 @@ mod suite {
     fn a_data_uri_is_decoded_by_its_load_not_at_layout() {
         let renderer = SvgRenderer::new(Arc::new(()));
         let load = |src: &str| {
-            load_data(src, &renderer, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES)
+            futures_lite::future::block_on(load_data(src, &renderer, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES))
         };
         for (src, reason) in [
             ("data:image/png;base64,QUJD*A==", "图片解码失败，请检查文件内容或同步状态。"), // i18n-key
@@ -1163,7 +1165,7 @@ mod suite {
     fn a_picture_over_the_pixel_budget_is_refused_by_its_header() {
         let problem = |bytes| {
             let renderer = SvgRenderer::new(Arc::new(()));
-            decode_local_raster(renderer, bytes, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES).err()
+            futures_lite::future::block_on(decode_local_raster(renderer, bytes, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES)).err()
         };
         let too_many = marklore_core::i18n::t("图片像素太多，无法显示");
         assert_eq!(problem(png_header(16_384, 8_193, 1, 0)).as_deref(), Some(too_many));
@@ -1188,12 +1190,12 @@ mod suite {
             116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255,
             32, 63, 226, 23, 123, 32, 48, 0,
         ];
-        let (content, meta, _) = decode_local_raster(
+        let (content, meta, _) = futures_lite::future::block_on(decode_local_raster(
             SvgRenderer::new(Arc::new(())),
             webp.to_vec(),
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("animated webp");
         assert_eq!(meta.display_size(None, 680.0, 800.0), (1.0, 1.0));
         let DecodedImage::Raster(img) = content else { panic!("expected a still picture") };
@@ -1222,12 +1224,12 @@ mod suite {
         // 65535x65535 header would attempt ~16 GiB without decoder limits.
         let t0 = std::time::Instant::now();
         let hostile_huge = make_raw_gif(u16::MAX, u16::MAX, &[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0, 0x3B]);
-        let res = decode_local_raster(
+        let res = futures_lite::future::block_on(decode_local_raster(
             renderer.clone(),
             hostile_huge,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        );
+        ));
         assert!(res.is_err(), "65535x65535 GIF must be rejected");
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
 
@@ -1236,12 +1238,12 @@ mod suite {
         let two_frames = make_test_gif(1, 1, &[(10, 0), (10, 1)], Some(0));
         let mut hostile_wide = make_raw_gif(20000, 50, &two_frames[19..]);
         hostile_wide[10] = 0x80;
-        let res_wide = decode_local_raster(
+        let res_wide = futures_lite::future::block_on(decode_local_raster(
             renderer,
             hostile_wide,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        );
+        ));
         assert!(res_wide.is_err(), "20000x50 GIF over texture limit must be rejected");
         assert!(t1.elapsed() < std::time::Duration::from_secs(2));
     }
@@ -1251,12 +1253,12 @@ mod suite {
         let renderer = SvgRenderer::new(Arc::new(()));
         // 64x64 frame 0 = 16,384 B > tiny 4,096 B budget.
         let gif = make_test_gif(64, 64, &[(10, 1)], None);
-        let res = decode_local_raster(
+        let res = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             4096,
-        );
+        ));
         assert!(res.is_err(), "frame 0 exceeding decoded budget must be rejected");
     }
 
@@ -1266,18 +1268,20 @@ mod suite {
         let frames: Vec<(u16, u8)> = (0..700).map(|i| (5, (i & 1) as u8)).collect();
         let gif = make_test_gif(1, 1, &frames, Some(0));
         let t0 = std::time::Instant::now();
-        let (content, _, _) = decode_local_raster(
+        let (content, _, _) = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("1x1 700-frame gif should decode without hitting old 512-frame cap");
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         match content {
             DecodedImage::Animated(gif) => {
                 assert_eq!(gif.delays.len(), 700);
                 assert_eq!(gif.repeat, gpui::ImageRepeat::Infinite);
+                #[cfg(feature = "shot")]
+                check_later_frame(&gif.into_stream(AnimBudget::new(DECODED_BUDGET_BYTES)), 699, 34950, 1, 1);
             }
             _ => panic!("expected streaming animated gif"),
         }
@@ -1289,12 +1293,12 @@ mod suite {
         // Truncated frame 0 must fail cleanly instead of panicking.
         let trunc0 = make_raw_gif(4, 4, &[0x2C, 0, 0, 0, 0, 4, 0, 4, 0, 0, 2, 2, 0xFF]);
         assert!(
-            decode_local_raster(
+            futures_lite::future::block_on(decode_local_raster(
                 renderer,
                 trunc0,
                 DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
                 DECODED_BUDGET_BYTES,
-            )
+            ))
             .is_err()
         );
     }
@@ -1315,7 +1319,7 @@ mod suite {
         let stream = load_gif_into_store(&mut cx, &store, 2050, trunc3);
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2050)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         // t=100ms: advances to frame 1, prefetches broken frame 2 and stops.
@@ -1343,12 +1347,12 @@ mod suite {
     fn gif_multiframe_downsamples_like_stills() {
         let renderer = SvgRenderer::new(Arc::new(()));
         let gif = make_test_gif(400, 100, &[(10, 0), (10, 1)], Some(0));
-        let (content, meta, decoded_max_dim) = decode_local_raster(
+        let (content, meta, decoded_max_dim) = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif,
             DecodeTarget::DeviceDim(100),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("multiframe downsample");
         assert_eq!(meta.display_size(None, 680.0, 800.0), (400.0, 100.0));
         assert_eq!(decoded_max_dim, 100);
@@ -1357,6 +1361,8 @@ mod suite {
                 assert_eq!((gif.out_w, gif.out_h), (100, 25));
                 assert_eq!(gif.frame0.size(0), size(DevicePixels(100), DevicePixels(25)));
                 assert_eq!(gif.delays.len(), 2);
+                #[cfg(feature = "shot")]
+                check_later_frame(&gif.into_stream(AnimBudget::new(DECODED_BUDGET_BYTES)), 1, 100, 100, 25);
             }
             _ => panic!("expected downsampled animated gif"),
         }
@@ -1386,12 +1392,54 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
+    const DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[cfg(feature = "shot")]
     fn drain_anim_tasks(cx: &mut gpui::TestAppContext) {
-        for _ in 0..256 {
-            if !cx.executor().tick() {
+        let executor = cx.executor();
+        loop {
+            executor.run_until_parked();
+            let waited = STREAMS.with(|streams| {
+                let mut waited = false;
+                streams.borrow_mut().retain(|weak| {
+                    let Some(stream) = weak.upgrade() else { return false };
+                    waited |= stream.wait_for_decode(DECODE_TIMEOUT);
+                    true
+                });
+                waited
+            });
+            // A completion may already have scheduled a foreground callback
+            // while the first drain observed an empty executor.
+            if !waited && !executor.tick() {
                 break;
             }
         }
+    }
+
+    #[cfg(feature = "shot")]
+    fn check_later_frame(
+        stream: &Arc<GifAnimStream>, index: usize, ms: u64, w: i32, h: i32,
+    ) {
+        use gpui::AnimatedImageSource;
+        let cx = gpui::TestAppContext::single();
+        let executor = cx.executor();
+        let placement = Arc::new(size(DevicePixels(w), DevicePixels(h)));
+        stream.display_size(&placement);
+        let start = executor.now();
+        let first = stream.step(start, false, Some(&executor));
+        assert_eq!(first.frame.frame_index, 0);
+        stream.wait_for_decode(DECODE_TIMEOUT);
+        let now = start + std::time::Duration::from_millis(ms);
+        let mut step = stream.step(now, false, Some(&executor));
+        if step.frame.frame_index != index {
+            assert!(step.decode_ready.is_some());
+            stream.wait_for_decode(DECODE_TIMEOUT);
+            step = stream.step(now, false, Some(&executor));
+        }
+        assert_eq!(step.frame.frame_index, index);
+        assert_eq!(step.frame.image.size(0), *placement);
+        assert!(step.frame.image.as_bytes(0).unwrap().chunks_exact(4)
+            .all(|pixel| pixel == [255, 255, 255, 255]));
     }
 
     #[cfg(feature = "shot")]
@@ -1426,6 +1474,8 @@ mod suite {
 
     #[cfg(feature = "shot")]
     thread_local! {
+        static STREAMS: std::cell::RefCell<Vec<std::sync::Weak<GifAnimStream>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         static TEST_GIF_PAINTS: std::cell::RefCell<Vec<std::rc::Rc<ImagePaint>>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1438,12 +1488,12 @@ mod suite {
         gif_bytes: Vec<u8>,
     ) -> Arc<crate::imganim::GifAnimStream> {
         let renderer = SvgRenderer::new(Arc::new(()));
-        let decoded = decode_local_raster(
+        let decoded = futures_lite::future::block_on(decode_local_raster(
             renderer,
             gif_bytes,
             DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
             DECODED_BUDGET_BYTES,
-        )
+        ))
         .expect("decode gif");
         let key = ImageKey::DataHash(key_id);
         store.update(cx, |s, cx| {
@@ -1458,10 +1508,12 @@ mod suite {
             s.finish_load(key.clone(), Ok(decoded), cx);
         });
         cx.run_until_parked();
-        store.update(cx, |s, _| match s.cache.borrow().entries.get(&key) {
+        let stream = store.update(cx, |s, _| match s.cache.borrow().entries.get(&key) {
             Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) => Arc::clone(stream),
             _ => panic!("expected loaded animated stream for {key_id}"),
-        })
+        });
+        STREAMS.with(|streams| streams.borrow_mut().push(Arc::downgrade(&stream)));
+        stream
     }
 
     #[cfg(feature = "shot")]
@@ -1490,7 +1542,7 @@ mod suite {
         let image_id = stream.image_id();
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2001)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         let mut bytes_at_2 = 0usize;
@@ -1531,7 +1583,7 @@ mod suite {
         let image_id = stream.image_id();
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2002)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         // Complete round 1 and wrap to frame 0 so frame 3 is also kept.
@@ -1572,7 +1624,7 @@ mod suite {
         let stream = load_gif_into_store(&mut cx, &store, 2003, gif);
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2003)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         // Complete round 1 and advance to frame 2 of round 2.
@@ -1608,6 +1660,8 @@ mod suite {
         });
         drain_anim_tasks(&mut cx);
         assert!(!stream.has_kept_frames());
+        assert_eq!(store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes()),
+            DECODED_BUDGET_BYTES + stream.reported_bytes());
         let image_id = stream.image_id();
         assert!(!window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(image_id, 0)).unwrap());
         assert_eq!(stream.current_frame_index(), 2);
@@ -1623,30 +1677,34 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
-    fn multiple_over_budget_gifs_play_together_within_budget() {
+    fn multiple_over_budget_gifs_play_together_without_optional_frames() {
         use std::time::Duration;
         let mut cx = gpui::TestAppContext::single();
         let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
         let mut paints = Vec::new();
         let mut streams = Vec::new();
+        let mut expected_bytes = 0;
         for i in 0..3u64 {
             let frames: Vec<(u16, u8)> = (0..20).map(|f| (10, ((f + i as usize) & 1) as u8)).collect();
             let gif = make_test_gif(640, 360, &frames, Some(0));
+            expected_bytes += gif.len() + 20 * std::mem::size_of::<Duration>() + 4 * 640 * 360 * 4;
             let key_id = 2010 + i;
             streams.push(load_gif_into_store(&mut cx, &store, key_id, gif));
             paints.push(make_gif_paint(&store, key_id));
         }
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = paints);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         for expected in [1usize, 2, 3] {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
             let used = store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes());
-            assert!(used <= DECODED_BUDGET_BYTES);
+            assert_eq!(used, expected_bytes);
+            assert!(used > DECODED_BUDGET_BYTES);
             for stream in &streams {
+                assert!(!stream.has_kept_frames());
                 assert_eq!(stream.current_frame_index(), expected);
             }
         }
@@ -1664,7 +1722,7 @@ mod suite {
         let stream = load_gif_into_store(&mut cx, &store, 2020, gif);
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2020)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: false });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         let (count, _, _, timer_armed) = window
@@ -1697,7 +1755,7 @@ mod suite {
         let stream = load_gif_into_store(&mut cx, &store, 2030, gif);
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2030)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         let (_, frames_shown, _, timer_armed) = window
@@ -1713,7 +1771,7 @@ mod suite {
 
         // Enabling playback advances; turning reduced motion back on resets to frame 0.
         cx.update(|cx| cx.set_reduce_motion(false));
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
         cx.executor().advance_clock(Duration::from_millis(100));
         drain_anim_tasks(&mut cx);
@@ -1739,7 +1797,7 @@ mod suite {
         let stream = load_gif_into_store(&mut cx, &store, 2040, gif);
         TEST_GIF_PAINTS.with(|cell| *cell.borrow_mut() = vec![make_gif_paint(&store, 2040)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
-        window.update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
 
         for expected in [1usize, 2, 0, 1, 2] {
@@ -1751,6 +1809,336 @@ mod suite {
             .update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx))
             .unwrap();
         assert_eq!((frames_shown.as_slice(), next_delay, timer_armed), (&[2][..], None, false));
+        assert!(stream.only_current());
+        for index in [0, 1] {
+            assert!(!window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(stream.image_id(), index)).unwrap());
+        }
         TEST_GIF_PAINTS.with(|cell| cell.borrow_mut().clear());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn replayed_row_resolves_a_recycled_tile_even_at_the_recorded_frame() {
+        use std::time::Duration;
+        struct Row(Option<gpui::RecordedImageRow>, std::rc::Rc<ImagePaint>);
+        impl gpui::Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let row = self.0.clone();
+                let paint = self.1.clone();
+                gpui::canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                    if let Some(row) = row {
+                        window.replay_image_row(&row);
+                    } else {
+                        paint.paint(bounds, window, cx);
+                    }
+                }).size(px(64.0))
+            }
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+        let gif = make_test_gif(64, 64, &[(10, 0), (10, 1)], Some(0));
+        let stream = load_gif_into_store(&mut cx, &store, 2100, gif);
+        let id = stream.image_id();
+        let window = cx.add_window(|_, _| Row(None, make_gif_paint(&store, 2100)));
+        let mut row = gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.record_image_row()
+        }).unwrap();
+        drain_anim_tasks(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        drain_anim_tasks(&mut cx);
+        stream.evict_kept_frames();
+        window.update(&mut cx, |_, w, _| {
+            w.prune_animated_image_frames(stream.as_ref());
+            assert!(!w.has_image_frame_atlas_entry(id, 0));
+            let other = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 255, 0, 255]));
+            let other = Arc::new(RenderImage::new(vec![image::Frame::new(other)]));
+            w.recycle_recorded_tile(&mut row, &other);
+        }).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        drain_anim_tasks(&mut cx);
+        window.update(&mut cx, |view, _, cx| {
+            view.0 = Some(row);
+            cx.notify();
+        }).unwrap();
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| {
+            w.draw(cx).clear(cx);
+            assert_eq!(w.image_animation_debug_state(cx).1, vec![0]);
+            assert!(w.image_sprite_matches_atlas(id, 0));
+        }).unwrap();
+    }
+
+    #[cfg(feature = "shot")]
+    fn hold_decode(stream: &GifAnimStream) -> (
+        std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>,
+    ) {
+        let (arrived, started) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        stream.on_decode(move || {
+            arrived.send(()).unwrap();
+            gate.recv_timeout(DECODE_TIMEOUT).expect("release decoder");
+        });
+        (started, release)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn interrupted_decode_resumes_in_a_window_and_a_scrolled_row() {
+        use gpui::WindowVisibility;
+        use std::time::Duration;
+        for hide in [true, false] {
+            for finish_hidden in [true, false] {
+                let mut cx = gpui::TestAppContext::single();
+                let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+                let gif = make_test_gif(32, 32, &[(10, 0), (10, 1), (10, 0), (10, 1)], Some(0));
+                let stream = load_gif_into_store(&mut cx, &store, 2110, gif);
+                let (started, release) = hold_decode(&stream);
+                TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![make_gif_paint(&store, 2110)]);
+                let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
+                gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+                started.recv_timeout(DECODE_TIMEOUT).unwrap();
+                let set_visible = |cx: &mut gpui::TestAppContext, visible: bool| {
+                    if hide {
+                        cx.simulate_window_visibility_change(window.into(),
+                            if visible { WindowVisibility::Visible } else { WindowVisibility::Hidden });
+                    } else {
+                        window.update(cx, |view, _, cx| {
+                            view.visible = visible;
+                            cx.notify();
+                        }).unwrap();
+                        gpui::AnyWindowHandle::from(window).update(cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+                    }
+                    cx.executor().run_until_parked();
+                };
+                set_visible(&mut cx, false);
+                assert!(!window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).3).unwrap());
+                cx.executor().advance_clock(Duration::from_millis(210));
+                if finish_hidden {
+                    release.send(()).unwrap();
+                    drain_anim_tasks(&mut cx);
+                    assert_eq!(stream.decoded_frame_count(), 2);
+                    assert_eq!(stream.current_frame_index(), 0);
+                    set_visible(&mut cx, true);
+                } else {
+                    set_visible(&mut cx, true);
+                    assert_eq!(stream.current_frame_index(), 0);
+                    release.send(()).unwrap();
+                }
+                drain_anim_tasks(&mut cx);
+                assert_eq!(stream.current_frame_index(), 2);
+                assert_eq!(window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![2]);
+                cx.executor().advance_clock(Duration::from_millis(100));
+                drain_anim_tasks(&mut cx);
+                assert_eq!(stream.current_frame_index(), 3);
+                TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+            }
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn reduced_motion_does_not_wait_for_the_busy_decoder() {
+        use std::time::Duration;
+        let mut cx = gpui::TestAppContext::single();
+        let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+        let gif = make_test_gif(64, 64, &[(10, 0), (10, 1), (10, 0)], Some(0));
+        let stream = load_gif_into_store(&mut cx, &store, 2111, gif);
+        TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![make_gif_paint(&store, 2111)]);
+        let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        drain_anim_tasks(&mut cx);
+        let (started, release) = hold_decode(&stream);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.executor().run_until_parked();
+        started.recv_timeout(DECODE_TIMEOUT).unwrap();
+        assert!(stream.evict_kept_frames());
+        cx.update(|cx| cx.set_reduce_motion(true));
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| {
+            w.draw(cx).clear(cx);
+            let (_, frames, _, timer) = w.image_animation_debug_state(cx);
+            assert_eq!((frames, timer), (vec![1], false));
+        }).unwrap();
+        release.send(()).unwrap();
+        drain_anim_tasks(&mut cx);
+        assert_eq!(stream.current_frame_index(), 0);
+        assert!(stream.only_current());
+        assert!(window.update(&mut cx, |_, w, _| w.image_sprite_matches_atlas(stream.image_id(), 0)).unwrap());
+        TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn largest_placement_wins_and_resize_preserves_the_due_frame() {
+        use std::time::Duration;
+        struct Pair(std::rc::Rc<ImagePaint>, bool);
+        impl gpui::Render for Pair {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paint = self.0.clone();
+                let large = self.1;
+                gpui::canvas(|_, _, _| (), move |mut bounds, _, w, cx| {
+                    if large {
+                        paint.paint(bounds, w, cx);
+                    }
+                    bounds.size = size(px(80.0), px(20.0));
+                    paint.paint(bounds, w, cx);
+                }).w(px(400.0)).h(px(100.0))
+            }
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+        let gif = make_test_gif(400, 100, &[(10, 0), (10, 1), (10, 0), (10, 1)], Some(0));
+        let stream = load_gif_into_store(&mut cx, &store, 2112, gif);
+        let window = cx.add_window(|_, _| Pair(make_gif_paint(&store, 2112), true));
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        drain_anim_tasks(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        drain_anim_tasks(&mut cx);
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| {
+            w.draw(cx).clear(cx);
+            assert_eq!(w.image_animation_debug_state(cx).1, vec![1, 1]);
+        }).unwrap();
+        drain_anim_tasks(&mut cx);
+        assert_eq!(stream.decoded_frame_count(), 3);
+        assert_eq!(stream.current_render_image().size(0), size(DevicePixels(400), DevicePixels(100)));
+        for (large, width) in [(false, 80), (true, 400)] {
+            let old = stream.current_render_image();
+            let (started, release) = hold_decode(&stream);
+            window.update(&mut cx, |view, _, cx| {
+                view.1 = large;
+                cx.notify();
+            }).unwrap();
+            gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+            started.recv_timeout(DECODE_TIMEOUT).unwrap();
+            assert_eq!(stream.current_render_image().id, old.id);
+            release.send(()).unwrap();
+            drain_anim_tasks(&mut cx);
+            assert_eq!(stream.current_frame_index(), 1);
+            let image = stream.current_render_image();
+            assert_eq!(image.size(0), size(DevicePixels(width), DevicePixels(width / 4)));
+            assert_eq!(&image.as_bytes(0).unwrap()[..4], &[255; 4]);
+            assert!(window.update(&mut cx, |_, w, _| w.image_sprite_matches_atlas(stream.image_id(), 1)).unwrap());
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn visible_pixels_alone_exceed_the_main_and_preview_budgets() {
+        use std::time::Duration;
+        for (target, budget) in [(WakeTarget::Main, DECODED_BUDGET_BYTES),
+                                 (WakeTarget::Preview, PREVIEW_DECODED_BUDGET_BYTES)] {
+            let mut cx = gpui::TestAppContext::single();
+            let store = cx.update(|cx| ImageStore::new_with_target(
+                ImageOwner::Editor(WeakEntity::new_invalid()), target, cx));
+            let frame = 640 * 360 * 4;
+            let count = budget / frame + 1;
+            let mut streams = Vec::new();
+            let mut paints = Vec::new();
+            // Small local rectangles on a full logical canvas.
+            let mut gif = make_test_gif(1, 1, &[(10, 0), (10, 1), (10, 0)], Some(0));
+            gif[6..8].copy_from_slice(&640u16.to_le_bytes());
+            gif[8..10].copy_from_slice(&360u16.to_le_bytes());
+            for n in 0..count {
+                let key = 2200 + n as u64;
+                streams.push(load_gif_into_store(&mut cx, &store, key, gif.clone()));
+                paints.push(make_gif_paint(&store, key));
+            }
+            TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = paints);
+            let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
+            gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+            drain_anim_tasks(&mut cx);
+            for expected in [1, 2, 0] {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                drain_anim_tasks(&mut cx);
+                assert_eq!(window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(),
+                    vec![expected; count]);
+                let used = store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes());
+                assert_eq!(used, count * (gif.len() + 3 * std::mem::size_of::<Duration>() + 4 * frame));
+                for stream in &streams {
+                    assert!(!stream.has_kept_frames());
+                    assert_eq!(stream.current_frame_index(), expected);
+                    assert!(!window.update(&mut cx, |_, w, _|
+                        w.has_image_frame_atlas_entry(stream.image_id(), (expected + 2) % 3)).unwrap());
+                }
+            }
+            TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn truncated_descriptor_or_local_palette_stops_at_the_good_prefix() {
+        use std::time::Duration;
+        for tail in [
+            &[0x2c, 0, 0][..],
+            &[0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0x80, 255, 0][..],
+        ] {
+            let mut gif = make_test_gif(2, 2, &[(10, 0), (10, 1)], Some(0));
+            gif.pop();
+            gif.extend_from_slice(tail);
+            let mut cx = gpui::TestAppContext::single();
+            let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+            let stream = load_gif_into_store(&mut cx, &store, 2113, gif);
+            TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![make_gif_paint(&store, 2113)]);
+            let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
+            gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+            drain_anim_tasks(&mut cx);
+            cx.executor().advance_clock(Duration::from_millis(400));
+            drain_anim_tasks(&mut cx);
+            assert_eq!(stream.current_frame_index(), 1);
+            assert!(stream.only_current());
+            assert!(!window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).3).unwrap());
+            TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn second_window_can_take_over_a_pending_final_frame_without_a_timer() {
+        use std::time::Duration;
+        let mut cx = gpui::TestAppContext::single();
+        let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+        let gif = make_test_gif(32, 32, &[(10, 0), (10, 1)], None);
+        let stream = load_gif_into_store(&mut cx, &store, 2300, gif);
+        let (started, release) = hold_decode(&stream);
+        TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![make_gif_paint(&store, 2300)]);
+        let first = cx.add_window(|_, _| GifPaintTestView { visible: true });
+        gpui::AnyWindowHandle::from(first).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        started.recv_timeout(DECODE_TIMEOUT).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(110));
+        let second = cx.add_window(|_, _| GifPaintTestView { visible: true });
+        gpui::AnyWindowHandle::from(second).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        cx.simulate_window_visibility_change(first.into(), gpui::WindowVisibility::Hidden);
+        cx.executor().run_until_parked();
+        assert!(!second.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).3).unwrap());
+        release.send(()).unwrap();
+        drain_anim_tasks(&mut cx);
+        assert_eq!(stream.decoded_frame_count(), 2);
+        assert!(stream.only_current());
+        assert_eq!(second.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![1]);
+        TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_panicking_decoder_does_not_stop_the_next_picture() {
+        use std::time::Duration;
+        let mut cx = gpui::TestAppContext::single();
+        let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+        let gif = make_test_gif(32, 32, &[(10, 0), (10, 1)], Some(0));
+        let a = load_gif_into_store(&mut cx, &store, 2301, gif.clone());
+        let b = load_gif_into_store(&mut cx, &store, 2302, gif);
+        a.on_decode(|| panic!("test decoder failure"));
+        TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![
+            make_gif_paint(&store, 2301), make_gif_paint(&store, 2302),
+        ]);
+        let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
+        gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        drain_anim_tasks(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        drain_anim_tasks(&mut cx);
+        assert!(a.only_current());
+        assert_eq!(a.current_frame_index(), 0);
+        assert_eq!(b.current_frame_index(), 1);
+        TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
     }
 }
