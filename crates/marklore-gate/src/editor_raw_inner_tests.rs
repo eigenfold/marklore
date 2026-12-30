@@ -570,7 +570,8 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
         }));
     });
 
-    // C (imglayout/structure): edit_image_attrs and move_beside preserve Block::Raw ID + undo/redo.
+    // C (imglayout/structure): edit_image_attrs keeps the row's ID; move_beside writes the row as a
+    // paragraph, which has none, and undo brings the raw row back under its ID.
     let img_row = "<p align=\"center\"><img src=\"a.png\" width=\"45%\"> <img src=\"b.png\" width=\"45%\"></p>\n";
     in_note(img_row, Mode::Edit, |ed, vcx| {
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
@@ -601,17 +602,20 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
                 SideTarget::Image(ImagePlace { line: top(0), index: 1 }),
                 true,
             );
+            let before = e.doc.save();
             assert!(e.apply_image_layout(swap, cx));
             assert_eq!(e.doc.duplicate_block_id(), None);
-            assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
+            assert_eq!(e.doc.blocks[0].block.id(), None);
             let swapped = e.doc.save();
             assert!(swapped.find("b.png").unwrap() < swapped.find("c.png").unwrap(), "{swapped:?}");
             e.undo(&Undo, w, cx);
             assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), before);
             assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
             e.redo(&Redo, w, cx);
             assert_eq!(e.doc.duplicate_block_id(), None);
-            assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
+            assert_eq!(e.doc.save(), swapped);
+            assert_eq!(e.doc.blocks[0].block.id(), None);
         }));
     });
 
