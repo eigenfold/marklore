@@ -265,9 +265,7 @@ fn heading_display_text(inlines: &[Inline]) -> String {
                 }
                 Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
                 Inline::Raw { source } => {
-                    if source.trim_start().starts_with("![")
-                        && let Some(spec) = crate::images::parse_inline_image(source)
-                    {
+                    if let Some(spec) = crate::images::parse_inline_image(source) {
                         out.push_str(&spec.alt);
                     } else if !source.trim_start().starts_with('<') {
                         out.push_str(source);
@@ -284,14 +282,19 @@ fn heading_display_text(inlines: &[Inline]) -> String {
 
 /// [`heading_text`] with each picture read as its description.
 pub(crate) fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
-    fn push(inlines: &[Inline], out: &mut String) {
+    heading_text_with_alt_of(inlines, |_| true)
+}
+
+/// [`heading_text`] with the pictures `takes` accepts read as descriptions.
+fn heading_text_with_alt_of(inlines: &[Inline], takes: fn(&str) -> bool) -> String {
+    fn push(inlines: &[Inline], takes: fn(&str) -> bool, out: &mut String) {
         for i in inlines {
             match i {
                 Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
                 Inline::Math { tex, .. } => out.push_str(tex),
-                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
+                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, takes, out),
                 Inline::Raw { source } => {
-                    if source.trim_start().starts_with("![")
+                    if takes(source)
                         && let Some(spec) = crate::images::parse_inline_image(source)
                     {
                         out.push_str(&spec.alt);
@@ -302,7 +305,7 @@ pub(crate) fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
         }
     }
     let mut out = String::new();
-    push(inlines, &mut out);
+    push(inlines, takes, &mut out);
     out
 }
 
@@ -336,7 +339,7 @@ fn build_canonical(
 }
 
 /// Each block's bytes in `src`, the text `doc` was opened from.
-fn opened_ranges(doc: &Document, src: &str) -> Vec<Range<usize>> {
+pub(crate) fn opened_ranges(doc: &Document, src: &str) -> Vec<Range<usize>> {
     let slots = doc.slots();
     let untouched = doc.editable()
         && slots.len() == doc.blocks.len()
@@ -437,7 +440,9 @@ fn build_legacy(
                 if old_rust != headings[k].id {
                     insert(&mut legacy, old_rust, k);
                 }
-                let old_export = export_slugger.next(&heading_text_with_image_alt(content));
+                // Earlier exports left the pictures written in HTML out of names.
+                let old_text = heading_text_with_alt_of(content, |source| source.trim_start().starts_with("!["));
+                let old_export = export_slugger.next(&old_text);
                 if old_export != headings[k].id {
                     insert(&mut legacy, old_export, k);
                 }

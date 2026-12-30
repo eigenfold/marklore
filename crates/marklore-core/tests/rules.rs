@@ -1480,11 +1480,14 @@ fn html_anchors() {
             .collect();
         let doc = Document::open(&md);
         let taken = ctxanchor::collect_taken_anchor_ids(&doc);
-        let badges: Vec<String> = (0..doc.blocks.len()).flat_map(|b| backlinks::block_anchor_ids(&doc, b)).collect();
+        let places = htmltarget::HtmlTargets::of(&doc);
+        let placed = |name: &str| places.iter().find(|(n, _)| *n == name).map(|(_, place)| place.path.block);
+        let block = backlinks::block_for_line_col(&doc, &md, line, 1).unwrap();
         let big = format!("{md}\n\n{filler}\n");
         for (name, id) in &wanted {
             assert!(taken.contains(*name), "{what}: {name} is free");
-            assert!(badges.iter().any(|b| b == name), "{what}: no badge for {name} in {badges:?}");
+            assert_eq!(placed(name), Some(block), "{what}: the block of {name}");
+            assert!(htmltarget::block_has_target(&doc.blocks[block].block), "{what}: no badge for {name}");
             assert!(preview == "full" || htmltarget::html_has_target(&md, name), "{what}: {name} not read");
             match preview_scan::slice_for_preview(&big, Some(name)) {
                 preview_scan::ScanResult::Slice(s) => {
@@ -1497,7 +1500,7 @@ fn html_anchors() {
         }
         if no != "-" {
             assert!(!taken.contains(no), "{what}: {no} is taken");
-            assert!(!badges.iter().any(|b| b == no), "{what}: badge for {no}");
+            assert_eq!(placed(no), None, "{what}: badge for {no}");
             assert_eq!(
                 preview_scan::slice_for_preview(&big, Some(no)),
                 preview_scan::ScanResult::FallbackFull,
@@ -1506,7 +1509,7 @@ fn html_anchors() {
             none.push((ix, no.to_string()));
         }
         // A note's own links, in its own page.
-        let own: String = wanted.iter().map(|(name, _)| format!(" [own](#{name})")).collect();
+        let own: String = wanted.iter().map(|(name, _)| format!(" [to {name}](#{name})")).collect();
         let html = export::export_html_document(
             &format!("{md}\n\nlinks{own}\n"),
             &export::ExportOptions { name: "main.md".into(), ..Default::default() },
@@ -1517,7 +1520,10 @@ fn html_anchors() {
         .html;
         for (name, id) in &wanted {
             assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{what}: id {id} in {html}");
-            assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">own</a>")), "{what}: link to {name} in {html}");
+            assert!(
+                html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to {name}</a>")),
+                "{what}: link to {name} in {html}"
+            );
         }
         let path = src_dir.join(format!("r{ix}.md"));
         fs::write(&path, &md).unwrap();
@@ -1582,6 +1588,46 @@ fn html_anchors() {
             "folder: r{ix}#{name} in {links_html}"
         );
     }
+}
+
+/// A heading and an element may have one name: the first of them has it in
+/// the note, its export and the index of links alike. A name as earlier
+/// versions copied it still leads to its element.
+#[test]
+fn the_first_of_one_name_has_it() {
+    use marklore_core::{htmltarget::{HtmlTargets, Spot}, slug};
+    let element = "<a id=\"new\" name=\"old\"></a>x";
+    for (md, wanted) in [
+        (format!("## Old\n\n{element}\n"), "old"),
+        (format!("{element}\n\n## Old\n"), "new"),
+    ] {
+        let doc = Document::open(&md);
+        let headings = slug::HeadingTable::from_doc(&doc);
+        let targets = HtmlTargets::of(&doc);
+        let first = match targets.spot(&headings, "old") {
+            Some(Spot::Heading(h)) => h.id.clone(),
+            Some(Spot::Element(place)) => place.id.clone(),
+            None => panic!("{md}"),
+        };
+        assert_eq!(first, wanted, "{md}");
+        let html = exported(&format!("{md}\n[go](#old)\n"));
+        assert!(html.contains(&format!("<a href=\"#{wanted}\" rel=\"noreferrer\">go</a>")), "{html}");
+    }
+    let doc = Document::open("<a id=\"a&amp;b\"></a>x\n");
+    let targets = HtmlTargets::of(&doc);
+    assert_eq!(targets.by_old_name("a&amp;b").map(|place| place.id.as_str()), Some("a&b"));
+    assert_eq!(targets.by_old_name("a&b"), None);
+}
+
+fn exported(md: &str) -> String {
+    export::export_html_document(
+        md,
+        &export::ExportOptions { name: "main.md".into(), ..Default::default() },
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+    )
+    .unwrap()
+    .html
 }
 
 fn assert_unique_footnote_targets(html: &str, label: &str) {

@@ -160,10 +160,16 @@ enum BlockShape {
 
 impl BlockShape {
     fn of(b: &Block) -> Self {
+        // Only what stands aside of a note's text has one of these three shapes.
+        if TitleRole::of(b) == TitleRole::Aside {
+            return match b {
+                Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
+                b if is_anchor(b) => Self::Anchor,
+                _ => Self::RawDefinition,
+            };
+        }
         match b {
             Block::Heading { level, .. } => Self::Heading(*level),
-            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
-            b if is_anchor(b) => Self::Anchor,
             Block::Paragraph(inl) => {
                 if marklore_core::images::is_image_line(inl) {
                     Self::ImagePara
@@ -200,9 +206,7 @@ impl BlockShape {
                         Self::RawHtmlOther
                     }
                 }
-                RawKind::FrontMatter => Self::FrontMatter,
-                RawKind::Other if TitleRole::of(b) == TitleRole::Aside => Self::RawDefinition,
-                RawKind::IndexRun | RawKind::Other => Self::RawOther,
+                RawKind::FrontMatter | RawKind::IndexRun | RawKind::Other => Self::RawOther,
             },
         }
     }
@@ -219,6 +223,7 @@ impl BlockShape {
 }
 
 impl Sig {
+    /// The role `BlockShape::of` was given for the block.
     fn title_role(self) -> TitleRole {
         match self {
             Self::Head(level) => TitleRole::Heading(level),

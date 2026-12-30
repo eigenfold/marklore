@@ -20,7 +20,7 @@ use crate::export_css::{
     paper_size_css, reading_style_css, resolve_export_code_stack, resolve_export_family_stack,
     theme_css,
 };
-use crate::htmltarget::{ExportedTargets, is_only_link_targets};
+use crate::htmltarget::{HtmlTargets, is_only_link_targets};
 use crate::i18n::{is_en, t, tf};
 use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
@@ -610,7 +610,7 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) heading_table: Option<Arc<crate::slug::HeadingTable>>,
     pub(crate) body_line_base: usize,
     pub(crate) note_doc: Option<crate::Document>,
-    pub(crate) own_html_targets: ExportedTargets,
+    pub(crate) own_html_targets: HtmlTargets,
     pub(crate) headings: Vec<HeadingEntry>,
     pub(crate) warnings: Vec<String>,
     /// How many of `warnings`, all at its start, are about pictures left out
@@ -1494,7 +1494,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         ctx.heading_table = Some(Arc::new(crate::slug::HeadingTable::from_doc_and_source(body_doc, src)));
     }
     if ctx.link_resolver.is_none() {
-        ctx.own_html_targets = ExportedTargets::of(body_doc);
+        ctx.own_html_targets = HtmlTargets::of(body_doc);
     }
     let leading_h1 = crate::outline::doc_leading_h1(body_doc);
     ctx.starts_with_h1 = leading_h1.is_some();
@@ -2780,7 +2780,7 @@ pub fn export_html_document_with_assets(
         heading_table: Some(heading_table),
         body_line_base,
         note_doc: Some(doc),
-        own_html_targets: ExportedTargets::default(),
+        own_html_targets: HtmlTargets::default(),
         headings: Vec::new(),
         warnings: Vec::new(),
         left_out_images: 0,
@@ -4675,7 +4675,7 @@ mod tests {
                 heading_table: None,
                 body_line_base: 0,
                 note_doc: None,
-                own_html_targets: ExportedTargets::default(),
+                own_html_targets: HtmlTargets::default(),
                 headings: Vec::new(),
                 warnings: Vec::new(),
                 left_out_images: 0,
