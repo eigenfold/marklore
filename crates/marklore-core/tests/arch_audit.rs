@@ -764,7 +764,7 @@ fn gap_has_safety_note(src: &str, from: usize, to: usize) -> bool {
     };
     let Some(last_nl) = lines_part.rfind('\n') else { return false };
     let above = &lines_part[..last_nl];
-    for line in above.lines().rev() {
+    for line in above.split('\n').rev() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("//") else { return false };
         if rest.starts_with('!') { return false; }
