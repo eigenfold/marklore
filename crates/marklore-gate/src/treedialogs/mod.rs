@@ -38,7 +38,7 @@ use crate::shell::Shell;
 
 pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
 #[cfg(test)]
-pub(crate) use tests::tree_write_test_guard;
+pub(crate) use tests::suite::tree_write_test_guard;
 pub(crate) use queue::{
     AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten,
     PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,

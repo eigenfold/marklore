@@ -715,7 +715,6 @@ impl Editor {
         self.autoscroll.is_some() && self.autoscroll_frame
     }
 
-    #[cfg(test)]
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
