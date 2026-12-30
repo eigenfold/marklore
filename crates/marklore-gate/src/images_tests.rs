@@ -2073,7 +2073,7 @@ mod suite {
             assert_eq!(stream.current_frame_index(), 1);
             assert_eq!(stream.current_size(), (width, width / 4));
             assert_ne!(stream.current_version(), old_version);
-            assert_eq!(stream.last_decoded_sample(), Some(((width, width / 4), [255; 4])));
+            assert_eq!(stream.shown_sample(), Some(((width, width / 4), [255; 4])));
             assert!(!stream.has_cpu_pixels());
             assert!(window.update(&mut cx, |_, w, _| w.image_sprite_matches_atlas(stream.image_id(), 1)).unwrap());
         }
@@ -2302,11 +2302,16 @@ mod suite {
         }
         if out.len() + 1 < target_len {
             let mut need = target_len - (out.len() + 1);
-            assert!(need >= 3, "target_len too close for comment extension");
+            assert!(need == 3 || need >= 5, "target_len too close for comment extension");
             out.extend_from_slice(&[0x21, 0xFE]);
             need -= 2;
+            // Blocks of a length byte and up to 255 bytes; one byte stays for the
+            // end mark, and a rest of two would hold no block.
             while need > 1 {
-                let take = (need - 1).min(255);
+                let mut take = (need - 2).min(255);
+                if need - (take + 1) == 2 {
+                    take -= 1;
+                }
                 out.push(take as u8);
                 out.resize(out.len() + take, comment_byte);
                 need -= take + 1;
@@ -2564,9 +2569,11 @@ mod suite {
         let before_release = stream.decoded_frame_count();
         release.send(()).unwrap();
         drain_anim_tasks(&mut cx);
-        // Stale gen 1 answer (frame 1) must have been discarded and gen 2 (frame 2) ran cleanly once.
-        assert_eq!(stream.decoded_frame_count(), before_release + 1);
+        // The held frame 1 is finished and discarded. Cancelling let the decoder
+        // go, so frame 2 is reached once from the start: frames 0, 1 and 2.
+        assert_eq!(stream.decoded_frame_count(), before_release + 1 + 3);
         assert_eq!(stream.current_frame_index(), 2);
+        assert_eq!(stream.shown_sample(), Some(((32, 32), [0, 0, 0, 255])));
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
     }
 
@@ -2614,6 +2621,7 @@ mod suite {
         let (k_vis, r_vis, i_vis) = make(2540, 1);
         let (k_over, r_over, i_over) = make(2541, 2);
         // Each 1536x1536 RGBA image is 9 MiB: both together exceed 16 MiB.
+        let _ = store.finish_paint_frame(1, None);
         store.begin_paint_frame(1);
         for (k, r, img) in [(&k_vis, r_vis, i_vis), (&k_over, r_over, i_over)] {
             store.cache.borrow_mut().entries.insert(
@@ -2627,8 +2635,14 @@ mod suite {
             );
             store.cache.borrow_mut().record_row_entry(r, k);
         }
-        // Mark row 1 visible and row 2 retained-only (overscan).
+        // Row 1 is visible, row 2 only prepared (overscan). A picture that has
+        // just arrived stays for the frame it arrived in and the next one.
         let _ = store.finish_paint_frame_with_retained(1, Some(1..2), Some(2..3));
+        assert!(matches!(store.peek(&k_over), ImageLookup::Loaded(_, _)));
+        for _ in 0..2 {
+            store.begin_paint_frame(1);
+            let _ = store.finish_paint_frame_with_retained(1, Some(1..2), Some(2..3));
+        }
         assert!(matches!(store.peek(&k_vis), ImageLookup::Loaded(_, _)));
         assert!(matches!(store.peek(&k_over), ImageLookup::Unloaded(Some(_))));
     }

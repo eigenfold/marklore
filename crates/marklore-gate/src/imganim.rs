@@ -630,7 +630,7 @@ impl DecodedGif {
                 #[cfg(test)]
                 force_resize_fail: false,
                 #[cfg(test)]
-                last_decoded_sample: None,
+                shown_sample: None,
             }),
         });
         stream.account(&mut stream.state.lock().unwrap());
@@ -727,7 +727,7 @@ struct Playback {
     #[cfg(test)]
     force_resize_fail: bool,
     #[cfg(test)]
-    last_decoded_sample: Option<(Dimensions, [u8; 4])>,
+    shown_sample: Option<(Dimensions, [u8; 4])>,
 }
 
 pub(crate) struct GifAnimStream {
@@ -1028,6 +1028,10 @@ impl GifAnimStream {
         let mut p = self.state.lock().unwrap();
         p.worker_busy = false;
         p.working_scratch = 0;
+        // Work done counts, also when nobody waits for the answer any more.
+        if matches!(outcome, Outcome::Ready(..) | Outcome::Progress) {
+            p.decoded += 1;
+        }
 
         let req_matches = p
             .request
@@ -1085,13 +1089,6 @@ impl GifAnimStream {
                 p.decoder_live
             }
             Outcome::Ready(key, image) => {
-                p.decoded += 1;
-                #[cfg(test)]
-                if let Some(raw) = image.as_bytes(0)
-                    && raw.len() >= 4
-                {
-                    p.last_decoded_sample = Some((key.size, [raw[0], raw[1], raw[2], raw[3]]));
-                }
                 let (finished_at, requested_at, due_at) = {
                     let r = p.request.as_ref().unwrap();
                     (r.executor.now(), r.requested_at, r.due_at)
@@ -1117,7 +1114,6 @@ impl GifAnimStream {
                 p.decoder_live
             }
             Outcome::Progress => {
-                p.decoded += 1;
                 p.working_scratch = pixels(self.natural);
                 self.ensure_queued(&mut p);
                 true
@@ -1209,6 +1205,14 @@ impl GifAnimStream {
             .is_some_and(|pic| pic.key == target)
         {
             let pic = p.next.take().unwrap();
+            #[cfg(test)]
+            {
+                p.shown_sample = pic
+                    .image
+                    .as_bytes(0)
+                    .and_then(|raw| raw.first_chunk::<4>())
+                    .map(|px| (target.size, *px));
+            }
             (Some(pic.image), HashSet::new())
         } else if p.current.key.size == target.size
             && p.kept.get(target.index) == Some(&true)
@@ -1501,11 +1505,17 @@ impl AnimatedImageSource for GifAnimStream {
         {
             return Some(Task::ready(()));
         }
-        let target = Target {
-            index: frame_index,
-            size: p.current.key.size,
-        };
         let now = executor.now();
+        // A frame whose time has passed is not read again while the one that
+        // replaces it is on its way.
+        let (due, _) = self.due(&p, now);
+        let target = match &p.request {
+            Some(r) if due != frame_index && r.target.index == due => r.target,
+            _ => Target {
+                index: frame_index,
+                size: p.current.key.size,
+            },
+        };
         Some(self.subscribe(&mut p, target, now, now, executor))
     }
 
@@ -1603,8 +1613,9 @@ impl GifAnimStream {
         self.state.lock().unwrap().current.version
     }
 
-    pub(crate) fn last_decoded_sample(&self) -> Option<((u32, u32), [u8; 4])> {
-        self.state.lock().unwrap().last_decoded_sample
+    /// Size and first pixel of the newest decoded frame that was put on show.
+    pub(crate) fn shown_sample(&self) -> Option<((u32, u32), [u8; 4])> {
+        self.state.lock().unwrap().shown_sample
     }
 
     pub(crate) fn worker_busy(&self) -> bool {
