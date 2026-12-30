@@ -31,7 +31,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
+    AnyElement, App, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
     Bounds, GlobalElementId, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, MouseButton, Pixels, SharedString,
     Stateful, Window, actions, deferred, div, px,
 };
@@ -413,7 +413,7 @@ impl DialogFocus {
         )
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn focused_button_index(&self, default_ix: usize, len: usize) -> Option<usize> {
         if len == 0 {
             return None;
@@ -436,10 +436,8 @@ pub struct Dialog {
     footer: Option<AnyElement>,
     bounds: Option<BoundsCell>,
     children: Vec<AnyElement>,
-    close: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     escape: Option<Box<dyn Fn(&mut Window, &mut App)>>,
     enter: Option<Box<dyn Fn(&mut Window, &mut App)>>,
-    alert: bool,
 }
 
 impl Styled for Dialog {
@@ -477,17 +475,9 @@ impl Dialog {
             footer: None,
             bounds: None,
             children: Vec::new(),
-            close: None,
             escape: None,
             enter: None,
-            alert: false,
         }
-    }
-
-    pub fn alert(id: impl Into<ElementId>) -> Self {
-        let mut d = Self::new(id);
-        d.alert = true;
-        d
     }
 
     pub fn title(self, s: impl Into<SharedString>) -> Self {
@@ -521,12 +511,6 @@ impl Dialog {
 
     pub fn footer(mut self, el: impl IntoElement) -> Self {
         self.footer = Some(el.into_any_element());
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn closable(mut self, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
-        self.close = Some(Box::new(on_close));
         self
     }
 
@@ -709,12 +693,9 @@ impl RenderOnce for Dialog {
             footer,
             bounds,
             mut children,
-            close,
             escape,
             enter,
-            alert,
         } = self;
-        let close = close.filter(|_| !alert);
         let caller = std::mem::take(base.style());
         let p = crate::theme::palette();
         let md = crate::shell_style::ui_scale().md;
@@ -764,19 +745,6 @@ impl RenderOnce for Dialog {
             card = card.relative().child(record_bounds(cell, None));
         }
 
-        if let Some(on_close) = close {
-            let hover_bg = p.hover;
-            card = card.relative().child(
-                crate::icons::standard_icon_box("dialog-close", crate::icons::Icon::Close, p.muted)
-                    .absolute()
-                    .top(px(crate::shell_style::space::S3))
-                    .right(px(crate::shell_style::space::S3))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(move |e, window, cx| on_close(e, window, cx)),
-            );
-        }
-
         if escape.is_some() || enter.is_some() {
             // Dialog bindings take precedence over Enter and Escape in the editor.
             card = card
@@ -818,7 +786,6 @@ pub(crate) fn keep_commands_inside(ev: &KeyDownEvent, _: &mut Window, cx: &mut A
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)]
 pub enum ButtonTone {
     Secondary,
     Primary,
@@ -833,6 +800,7 @@ pub struct DialogButton {
     pub on_press: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
+#[cfg(any(feature = "shot", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DialogButtonRole {
     Cancel,
@@ -841,6 +809,7 @@ pub enum DialogButtonRole {
     Discard,
 }
 
+#[cfg(any(feature = "shot", test))]
 impl DialogButtonRole {
     pub fn from_id(id: &str) -> Option<Self> {
         let low = id.to_ascii_lowercase();
@@ -887,7 +856,7 @@ pub struct ModalDialog {
 }
 
 impl ModalDialog {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn press_index(&self, ix: usize, window: &mut Window, cx: &mut App) -> bool {
         let Some(btn) = self.buttons.get(ix) else {
             return false;
@@ -896,7 +865,7 @@ impl ModalDialog {
         true
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn find_button(&self, name: &str) -> Option<usize> {
         let needle = name.trim();
         if let Ok(ix) = needle.parse::<usize>() {
@@ -924,7 +893,7 @@ impl ModalDialog {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn debug_state(&self) -> String {
         let labels: Vec<&str> = self.buttons.iter().map(|b| b.label.as_ref()).collect();
         format!(
@@ -1017,7 +986,7 @@ impl ModalDialog {
             window.refresh();
         };
 
-        Dialog::alert("modal-dialog")
+        Dialog::new("modal-dialog")
             .title(self.title.clone())
             .description(self.message.clone())
             .footer(actions)
@@ -1312,7 +1281,7 @@ mod tests {
         struct Alert(usize);
         impl gpui::Render for Alert {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-                let card = Dialog::alert("test-alert").title("Title")
+                let card = Dialog::new("test-alert").title("Title")
                     .description(vec!["Line"; self.0].join("\n"))
                     .footer(div().debug_selector(|| "test-footer".into()).h(px(32.0)));
                 div().relative().size_full().child(ModalFrame::new("alert", ModalPlacement::Centered, card))

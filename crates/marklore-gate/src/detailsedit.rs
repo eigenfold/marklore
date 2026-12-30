@@ -7,7 +7,9 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, MouseButton, Pixels, Point, Window, div, px};
+use gpui::{AnyElement, Context, Entity, MouseButton, Window, div, px};
+#[cfg(feature = "shot")]
+use gpui::{Pixels, Point};
 use marklore_core::Block;
 use marklore_core::edit::{Caret, Flat, Step, TextPath};
 
@@ -18,7 +20,6 @@ fn in_fold(p: &TextPath) -> bool {
     p.steps.iter().any(|s| matches!(s, Step::Details(_)))
 }
 
-#[allow(dead_code)]
 pub(crate) fn details_shadow(amount: f32) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
         color: gpui::black().opacity(amount * 10.0 / 255.0),
@@ -603,6 +604,7 @@ impl Editor {
 
 /// The middle of the marker of the fold whose summary holds `needle`
 /// (`click-fold` in scripts).
+#[cfg(feature = "shot")]
 pub(crate) fn marker_point(ed: &Editor, needle: &str) -> Result<Point<Pixels>, String> {
     let target = ed
         .doc
@@ -637,6 +639,7 @@ pub(crate) fn marker_point(ed: &Editor, needle: &str) -> Result<Point<Pixels>, S
 }
 
 /// Every fold and whether it is folded (`folds` in scripts).
+#[cfg(feature = "shot")]
 pub(crate) fn folds_state(ed: &Editor) -> String {
     fn walk(b: &Block, p: &TextPath, out: &mut Vec<String>) {
         match b {

@@ -281,7 +281,7 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
 }
 
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "a build script writes what it generates")]
 fn write_res_file(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }

@@ -1,10 +1,11 @@
 //! Chrome font guard: verifies that UI chrome never inherits the note's reading font.
 
+#[cfg(any(feature = "shot", test))]
 use std::collections::BTreeMap;
 
 /// Recorded font family for one rendered chrome element.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
+#[cfg(any(feature = "shot", test))]
 pub struct Record {
     pub family: String,
     pub allow_mono: bool,
@@ -12,7 +13,7 @@ pub struct Record {
 
 /// Validates every recorded chrome element against the expected UI, monospace,
 /// and reading font families.
-#[allow(dead_code)]
+#[cfg(any(feature = "shot", test))]
 pub fn check_records(
     records: &BTreeMap<String, Record>,
     ui_family: &str,

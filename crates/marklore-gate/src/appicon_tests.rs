@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 #[path = "../build.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the build runs its `main`; the tests call the parts it is made of")]
 mod build_script;
 
 struct ResEntry<'a> {

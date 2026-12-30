@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Context, FocusHandle, ListOffset, Pixels, Point, Size, Window, px};
+#[cfg(feature = "shot")]
+use gpui::Bounds;
+use gpui::{Context, FocusHandle, ListOffset, Pixels, Point, Size, Window, px};
 use marklore_core::backlinks::same_path;
 use marklore_core::treeops;
 
@@ -36,6 +38,7 @@ impl NotePeek {
         self.ctx_menu.is_some()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn is_source_deleted(&self) -> bool {
         self.source_deleted
     }

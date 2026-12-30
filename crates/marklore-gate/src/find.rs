@@ -132,7 +132,7 @@ pub enum FindBarFocus {
 }
 
 impl FindBarFocus {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Expand => "expand",
@@ -567,7 +567,7 @@ impl FindInput {
         self
     }
 
-    #[cfg(any(feature = "shot", test))]
+    #[cfg(feature = "shot")]
     pub(crate) fn bounds_for_script(&self) -> Option<Bounds<Pixels>> {
         self.last_layout.borrow().as_ref().map(|(b, _)| *b)
     }
@@ -683,7 +683,7 @@ impl FindInput {
         cx.notify();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn selected_text(&self) -> &str {
         &self.text[self.sel.clone()]
     }
@@ -1324,7 +1324,7 @@ fn placeholder_x_offset(show_placeholder: bool, focused: bool) -> f32 {
 }
 
 struct FindInputElement {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     id: SharedString,
     text: String,
     placeholder: SharedString,
@@ -1519,6 +1519,7 @@ impl Render for FindInput {
         let ui = crate::shell_style::ui_scale();
         let (_, h) = resolve_input_size(self.text_size, self.use_mono, &ui);
         let el = FindInputElement {
+            #[cfg(feature = "shot")]
             id: self.id.clone(),
             text: self.text.clone(),
             placeholder: self.placeholder.clone(),
@@ -2855,7 +2856,6 @@ impl Editor {
         self.find.as_ref().and_then(|f| f.bar_bounds.get())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn find_focused_input(&self, window: &Window, cx: &App) -> Option<gpui::Entity<FindInput>> {
         let f = self.find.as_ref()?;
         if self.find_input.read(cx).is_focused(window) {

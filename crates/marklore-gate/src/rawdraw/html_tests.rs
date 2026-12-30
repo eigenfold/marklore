@@ -793,7 +793,7 @@ fn typing_past_the_right_edge_of_unwrapped_code_and_a_wide_table_follows_the_car
         });
     }
     settle(vcx);
-    let code_offset_1 = vcx.update(|_, cx| {
+    let code_offset_1 = vcx.update(|_, _| {
         let key = shot_toolbar(Some(ed.entity_id()), &code).expect("code card").hscroll_key;
         let snap = crate::rawdraw::hscroll::snapshot(&key).expect("code hscroll snapshot 1");
         assert!(snap.shown && snap.offset_x > 0.0, "expected code box to scroll right after typing: {snap:?}");

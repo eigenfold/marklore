@@ -51,7 +51,7 @@ thread_local! {
     static OUTLINE_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn outline_render_count() -> u64 {
     OUTLINE_RENDER_COUNT.get()
 }
@@ -187,8 +187,6 @@ pub(crate) fn resolve_outline_math_labels(items: &Rc<Vec<OutlineItem>>) -> Rc<Ve
 pub struct OutlineView {
     items: Rc<Vec<OutlineItem>>,
     hierarchy: HierarchyList,
-    #[allow(dead_code)]
-    heading_indices: Vec<usize>,
     current: Option<usize>,
     pinned: Option<usize>,
     focused: Option<usize>,
@@ -218,7 +216,6 @@ impl OutlineView {
         Self {
             items: Rc::new(Vec::new()),
             hierarchy: HierarchyList::default(),
-            heading_indices: Vec::new(),
             current: None,
             pinned: None,
             focused: None,
@@ -318,7 +315,6 @@ impl OutlineView {
         }
         self.items = items;
         self.hierarchy = HierarchyList::uniform(self.scroll.clone(), project_outline_rows(&self.items));
-        self.heading_indices = heading_indices(&self.items);
         if reset || !same_labels {
             self.pinned = None;
             self.current = None;
@@ -399,6 +395,7 @@ impl OutlineView {
         self.pin_and_select(ix, window, cx);
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn handle_row_key(
         &mut self,
         ix: usize,
@@ -414,7 +411,7 @@ impl OutlineView {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn focused_row(&self) -> Option<usize> {
         self.focused
     }

@@ -17,8 +17,10 @@ use marklore_core::i18n::{t, t_plural, tf};
 use crate::export::{
     export_multi_to_file, export_multi_to_folder, export_multi_to_pdf, export_multi_to_zip,
     export_note_to_file, export_note_to_pdf, export_options_for, export_options_for_index_title,
-    pdf_print::find_chromium, render_multi_pdf_html, render_pdf_html, LiveNote,
+    pdf_print::find_chromium, LiveNote,
 };
+#[cfg(feature = "shot")]
+use crate::export::{render_multi_pdf_html, render_pdf_html};
 use crate::export_ui::{
     ExportAction, finalize_export_path, finalize_export_path_ext, pick_export_folder_scripted,
     pick_export_path_scripted, pick_save_path_scripted,
@@ -41,7 +43,7 @@ pub(crate) fn effective_interactive_folds(
     if is_pdf { !pdf_expand_folds } else { interactive_folds }
 }
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) struct MultiExportSyncSummary {
     pub(crate) bytes: usize,
     pub(crate) note_count: usize,
@@ -66,7 +68,7 @@ enum OutputKind {
 }
 
 impl MultiExportDialog {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn prompt_dialog_title(&self) -> &'static str {
         match self.output_kind() {
             OutputKind::Pdf => t("导出 PDF"),
@@ -76,7 +78,7 @@ impl MultiExportDialog {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn prompt_extension(&self) -> &'static str {
         match self.output_kind() {
             OutputKind::Pdf => "pdf",
@@ -315,7 +317,7 @@ impl MultiExportDialog {
         (dir, format!("{stem}.{ext}"))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn export_sync_to_path(&self, dest: &Path) -> Result<MultiExportSyncSummary, String> {
         self.persist_export_prefs();
         let kind = self.output_kind();
@@ -481,7 +483,7 @@ impl MultiExportDialog {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn export_pdf_html_sync_to_path(&self, dest: &Path) -> Result<MultiExportSyncSummary, String> {
         let interactive = self.effective_interactive_folds();
         if let Some((note_path, title, markdown, folded)) = self.single_note_payload() {

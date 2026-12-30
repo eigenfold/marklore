@@ -637,6 +637,7 @@ impl Proposals {
         self.state.note_for(pid)
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn set_store(&mut self, store: Store, cx: &mut Context<Self>) {
         self.store = store;
         self.seen = None;

@@ -662,6 +662,7 @@ impl NotePeek {
         self.leave_timer.is_some()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn is_loading(&self) -> bool {
         self.loading
     }
@@ -747,18 +748,22 @@ impl NotePeek {
         self.visible.then(|| self.body_bounds.get()).flatten()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn preview_size(&self) -> u16 {
         self.preview_size
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn title(&self) -> &str {
         &self.title
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn path_label(&self) -> &str {
         &self.path_label
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn status(&self) -> &str {
         &self.status
     }
@@ -767,6 +772,7 @@ impl NotePeek {
         self.loaded.as_ref()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn images(&self) -> Option<&Entity<crate::images::ImageStore>> {
         self.images.as_ref()
     }
@@ -800,6 +806,7 @@ impl NotePeek {
         self.card_focus.is_focused(window)
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn active_path(&self) -> Option<&Path> {
         self.active_path.as_deref()
     }
@@ -813,16 +820,9 @@ impl NotePeek {
         self.timing.clone()
     }
 
-    #[allow(dead_code)]
     #[cfg(feature = "shot")]
     pub(crate) fn header_button_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.header_buttons.borrow().get(id).copied()
-    }
-
-    #[allow(dead_code)]
-    #[cfg(feature = "shot")]
-    pub(crate) fn step_snapshot(&self) -> Option<(usize, usize)> {
-        self.step.as_ref().map(|s| (s.index, s.total))
     }
 
     #[cfg(feature = "shot")]
@@ -832,21 +832,9 @@ impl NotePeek {
         self.zoom_buttons.borrow().clone()
     }
 
-    #[allow(dead_code)]
-    #[cfg(feature = "shot")]
-    pub(crate) fn load_count(&self) -> usize {
-        self.load_count
-    }
-
     #[cfg(feature = "shot")]
     pub(crate) fn reset_load_count(&mut self) {
         self.load_count = 0;
-    }
-
-    #[allow(dead_code)]
-    #[cfg(feature = "shot")]
-    pub(crate) fn last_first_frame_ms(&self) -> Option<f64> {
-        self.last_first_frame_ms.get()
     }
 
     #[cfg(feature = "shot")]
@@ -2275,16 +2263,6 @@ impl NotePeek {
             window.defer(cx, move |w, cx| cb(path, anchor, disposition, w, cx));
         }
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn trim_for_background(&mut self, cx: &mut App) {
-        self.cache.clear();
-        self.formulas.borrow_mut().clear();
-        self.sync_preview_images(cx);
-        if let Some(store) = &self.images {
-            store.update(cx, |s, cx| s.release_bitmaps(cx));
-        }
-    }
 }
 
 fn insert_cache_bundle(cache: &mut Vec<PreviewBundle>, bundle: PreviewBundle) {
@@ -2312,7 +2290,6 @@ impl Editor {
         self.note_peek().is_some_and(|pk| pk.read(cx).is_visible())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_preview_pinned(&self, cx: &App) -> bool {
         self.note_peek().is_some_and(|pk| pk.read(cx).is_pinned())
     }

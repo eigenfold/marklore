@@ -92,7 +92,7 @@ impl<T> HitMap<T> {
 
     /// The items whatever their revision: for reports of what was painted
     /// (test scripts), never to decide what a press hits.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub(crate) fn borrow(&self) -> Ref<'_, T> {
         Ref::map(self.0.borrow(), |s| &s.items)
     }

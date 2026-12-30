@@ -981,12 +981,12 @@ fn is_js_space(c: char) -> bool {
 /// The Unicode version of `char` (`char::UNICODE_VERSION`) that
 /// [`NOT_LETTER_OR_NUMBER`] was generated against: it lists what this
 /// version's `is_alphanumeric` accepts beyond Electron's `\p{L}\p{N}`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const TABLE_STD_UNICODE: (u8, u8, u8) = (18, 0, 0);
 
 /// The Unicode version of Electron's `\p{L}\p{N}` (its ICU, as in
 /// `collate_data.rs`) that [`NOT_LETTER_OR_NUMBER`] reproduces.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const TABLE_JS_UNICODE: (u8, u8, u8) = (17, 0, 0);
 
 /// Characters Rust's `is_alphanumeric` accepts (Unicode

@@ -13,7 +13,7 @@ pub(crate) use marklore_core::data_dir::{
     StartupBlock, active_root, exe_dir, info, is_initialized, paths, status,
 };
 
-#[cfg_attr(not(any(test, feature = "shot")), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub(crate) const SHOWCASE_DIR_ENV: &str = "MARKLORE_SHOWCASE_DIR";
 
 pub(crate) fn init(scripted: bool) -> Result<(), StartupBlock> {

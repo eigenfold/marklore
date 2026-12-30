@@ -3,9 +3,7 @@ use std::borrow::Cow;
 pub const K_IDENT: u8 = 1;
 pub const K_STR: u8 = 2;
 pub const K_STR_ESC: u8 = 3;
-#[allow(dead_code)]
 pub const K_NUM: u8 = 4;
-#[allow(dead_code)]
 pub const K_CHAR: u8 = 5;
 
 #[derive(Clone, Copy)]
@@ -21,12 +19,10 @@ impl Tok {
     pub fn slice<'a>(self, src: &'a str) -> &'a str {
         &src[self.start as usize..self.end as usize]
     }
-    #[allow(dead_code)]
     #[inline]
     pub fn is_ident(self, src: &str, want: &str) -> bool {
-        self.kind == K_IDENT && self.slice(src) == want
+        self.ident(src) == Some(want)
     }
-    #[allow(dead_code)]
     #[inline]
     pub fn ident<'a>(self, src: &'a str) -> Option<&'a str> {
         if self.kind == K_IDENT { Some(self.slice(src)) } else { None }
@@ -37,12 +33,6 @@ impl Tok {
             K_STR_ESC => Some(Cow::Owned(unescape_str(self.slice(src)))),
             _ => None,
         }
-    }
-    #[allow(dead_code)]
-    pub fn char_val<'a>(self, src: &'a str) -> Option<Cow<'a, str>> {
-        if self.kind != K_CHAR { return None; }
-        let s = self.slice(src);
-        Some(if s.contains('\\') { Cow::Owned(unescape_str(s)) } else { Cow::Borrowed(s) })
     }
 }
 

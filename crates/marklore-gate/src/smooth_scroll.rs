@@ -311,7 +311,10 @@ fn way(thumb: f64, page: (f64, Pixels), press: (f64, Pixels), end: Pixels) -> (P
 }
 
 /// Why the frame carrying a smooth-scroll tick ran.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only Windows tells why a frame was drawn; elsewhere it is always `Other`")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameReason {
     Paced,
@@ -882,7 +885,6 @@ impl SmoothScroller {
         self.editor.as_ref().map(|e| e.entity_id()).or(self.view_id)
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn is_animating(&self) -> bool {
         self.inner.borrow().active
     }
@@ -2999,7 +3001,7 @@ thread_local! {
     static TEST_REFRESH_PERIOD_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn with_refresh_period_ms<R>(period_ms: f64, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<f64>);
     impl Drop for Reset {

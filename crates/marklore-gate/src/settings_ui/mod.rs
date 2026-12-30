@@ -110,7 +110,6 @@ impl PageId {
         }
     }
 
-    #[allow(dead_code)]
     pub const fn desc(self) -> &'static str {
         match self {
             Self::Appearance => "浅深外观颜色、界面字体、侧栏位置与字号", // i18n-key
@@ -123,7 +122,7 @@ impl PageId {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn from_name(s: &str) -> Option<Self> {
         let trimmed = s.trim();
         let low = trimmed.to_ascii_lowercase();
@@ -194,7 +193,6 @@ pub const GROUPS: &[GroupDef] = &[
     GroupDef { id: "shortcuts-review", page: PageId::Shortcuts, label: "AI 标记与审阅", collapsible: false }, // i18n-key
 ];
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub fn find_group(id: &str) -> Option<&'static GroupDef> {
     GROUPS.iter().find(|g| g.id == id)
 }
@@ -589,7 +587,7 @@ impl SettingsPanelState {
         self.focus.borrow_mut().pending = Some(pending);
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn sync_template_input(&self, text: &str, window: &Window, cx: &mut App) {
         if let Some(inp) = &self.template_input {
             if !inp.read(cx).is_focused(window) {
@@ -762,7 +760,16 @@ fn render_page(
 ) -> AnyElement {
     let p = crate::theme::palette();
     let xs = crate::shell_style::ui_scale().xs;
-    let mut body = div().w_full().flex().flex_col();
+    // Among the rows, not under the title: there it would take the picture its room.
+    let mut body = div().w_full().flex().flex_col().child(
+        div()
+            .w_full()
+            .pb(px(crate::shell_style::space::S2))
+            .text_size(px(xs.size))
+            .line_height(px(xs.line_height))
+            .text_color(p.muted)
+            .child(t(page.desc())),
+    );
 
     let mut visible_group_ix = 0usize;
     for group in GROUPS.iter().filter(|g| g.page == page) {
@@ -1369,7 +1376,7 @@ pub fn render_modal(
 mod tests {
     use super::*;
     use crate::desktop::{DataDirInfo, DataSource, FOREIGN_APPDATA_NOTICE, LoginStatus, PortableStatus};
-    use crate::settings::{BODY_SIZE_DEFAULT, BODY_SIZE_MAX, BODY_SIZE_MIN, ColumnWidth, LibraryPlacement, PREVIEW_SIZE_DEFAULT, PREVIEW_SIZE_MAX, ReadingStyle, TableStyle, TableWidth, TextRendering, TextWeight, Typeface};
+    use crate::settings::{BODY_SIZE_DEFAULT, BODY_SIZE_MAX, BODY_SIZE_MIN, LibraryPlacement, PREVIEW_SIZE_DEFAULT, PREVIEW_SIZE_MAX, TableStyle, TableWidth, TextRendering, TextWeight, Typeface};
     use crate::theme::Theme;
 
     #[test]

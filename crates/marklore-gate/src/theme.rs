@@ -94,9 +94,7 @@ pub struct Palette {
     pub muted: Hsla,
     pub line: Hsla,
     pub accent: Hsla,
-    #[allow(dead_code)]
     pub accent_hover: Hsla,
-    #[allow(dead_code)]
     pub accent_soft: Hsla,
     /// A matched word in library search results (`.text-hit mark`): Electron's
     /// 22 % accent wash; dark mode uses 32 %, as 22 % reads faint on the dark panel.
@@ -110,7 +108,6 @@ pub struct Palette {
     pub pressed: Hsla,
     pub danger: Hsla,
     pub danger_hover: Hsla,
-    #[allow(dead_code)]
     pub danger_soft: Hsla,
     pub win_close_hover: Hsla,
     pub win_close_pressed: Hsla,
@@ -145,16 +142,9 @@ pub struct Palette {
     pub tab_active: Hsla,
     pub tab_inactive: Hsla,
     pub tab_inactive_hover: Hsla,
-    #[allow(dead_code)]
-    pub tab_shadow: Hsla,
     pub toast_bg: Hsla,
     pub toast_fg: Hsla,
-    #[allow(dead_code)]
-    pub sidebar_shadow: Hsla,
     pub scrim: Hsla,
-    pub shadow_popup: Hsla,
-    #[allow(dead_code)]
-    pub shadow_dialog: Hsla,
     pub shadow_l1: Hsla,
     pub shadow_l2: Hsla,
     pub shadow_l3: Hsla,
@@ -262,15 +252,9 @@ impl Palette {
             tab_active: rgb(tab_active_rgb).into(),
             tab_inactive: rgb(tab_inactive_rgb).into(),
             tab_inactive_hover: rgb(tab_inactive_hover_rgb).into(),
-            // tab-bar.css active tab: ink at 18% over the strip.
-            tab_shadow: Hsla::from(rgb(ink_rgb)).opacity(0.18),
             toast_bg: rgb(toast_bg_rgb).into(),
             toast_fg: rgb(toast_fg_rgb).into(),
-            // layout.css narrow #sidebar: #0001 in either theme.
-            sidebar_shadow: rgba(0x00000011).into(),
             scrim: rgba(scrim_rgba).into(),
-            shadow_popup: rgba(0x00000022).into(),
-            shadow_dialog: rgba(0x00000028).into(),
             shadow_l1: rgba(0x00000014).into(),
             shadow_l2: rgba(0x0000001f).into(),
             shadow_l3: rgba(0x0000002e).into(),
@@ -492,7 +476,7 @@ pub fn apply_window_theme(theme: Theme, cx: &gpui::App) {
     let _ = theme;
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn parse_theme_setting(contents: &str) -> Theme {
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -720,8 +704,6 @@ pub struct BubblePalette {
     pub ink: Hsla,
     pub border: Hsla,
     pub hover: Hsla,
-    #[allow(dead_code)]
-    pub shadow: Hsla,
 }
 
 pub fn bubble_palette_for(theme: Theme) -> BubblePalette {
@@ -731,7 +713,6 @@ pub fn bubble_palette_for(theme: Theme) -> BubblePalette {
         ink: p.ink,
         border: p.line,
         hover: p.hover,
-        shadow: p.shadow_popup,
     }
 }
 
@@ -869,17 +850,12 @@ mod drop_overlay_tests {
 /// AI proposal bar and review mark palette derived strictly from `DESIGN.md` §3
 /// semantic roles: `diff-add` for additions/accepted, `diff-del` for deletions/rejected
 /// (a green and a red of their own, so `accent` keeps meaning "interactive / here"),
-/// `accent` for pressed controls, `panel`/`line`/`muted` for docked bar, dividers,
-/// mixed and dropped states.
+/// `panel`/`line`/`muted` for docked bar, dividers, mixed and dropped states.
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub struct ProposalPalette {
     pub bar_bg: Hsla,
     pub bar_border: Hsla,
-    pub pressed_bg: Hsla,
-    pub pressed_border: Hsla,
     pub segment_bg: Hsla,
-    pub group_border: Hsla,
     pub add_bg: Hsla,
     pub add_ink: Hsla,
     pub add_bar: Hsla,
@@ -904,7 +880,6 @@ pub struct ProposalPalette {
 }
 
 static PROPOSAL_LIGHT: LazyLock<ProposalPalette> = LazyLock::new(|| {
-    let accent = 0x246d5d;
     let danger = 0xa63b31;
     let danger_hover = 0x8e3128;
     let add = 0x2f7a3e;
@@ -916,10 +891,7 @@ static PROPOSAL_LIGHT: LazyLock<ProposalPalette> = LazyLock::new(|| {
     ProposalPalette {
         bar_bg: rgb(panel).into(),
         bar_border: rgb(line).into(),
-        pressed_bg: rgba(with_alpha(accent, 0x24)).into(),
-        pressed_border: rgb(accent).into(),
         segment_bg: rgb(tab_inactive).into(),
-        group_border: rgb(line).into(),
         add_bg: rgba(with_alpha(add, 0x2e)).into(),
         add_ink: rgb(add_ink).into(),
         add_bar: rgb(add).into(),
@@ -945,7 +917,6 @@ static PROPOSAL_LIGHT: LazyLock<ProposalPalette> = LazyLock::new(|| {
 });
 
 static PROPOSAL_DARK: LazyLock<ProposalPalette> = LazyLock::new(|| {
-    let accent = 0x9ed1b7;
     let danger = 0xf8aaa0;
     let add = 0x8fd69b;
     let panel = 0x1b211e;
@@ -955,10 +926,7 @@ static PROPOSAL_DARK: LazyLock<ProposalPalette> = LazyLock::new(|| {
     ProposalPalette {
         bar_bg: rgb(panel).into(),
         bar_border: rgb(line).into(),
-        pressed_bg: rgba(with_alpha(accent, 0x24)).into(),
-        pressed_border: rgb(accent).into(),
         segment_bg: rgb(tab_inactive).into(),
-        group_border: rgb(line).into(),
         add_bg: rgba(with_alpha(add, 0x29)).into(),
         add_ink: rgb(add).into(),
         add_bar: rgb(add).into(),

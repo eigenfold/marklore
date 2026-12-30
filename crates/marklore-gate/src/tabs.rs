@@ -85,7 +85,7 @@ thread_local! {
     static TAB_STRIP_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn tab_strip_render_count() -> u64 {
     TAB_STRIP_RENDER_COUNT.get()
 }

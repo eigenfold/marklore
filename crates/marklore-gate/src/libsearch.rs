@@ -505,7 +505,6 @@ struct OutsideCache {
 }
 
 struct Shown {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     query: String,
     terms: Vec<String>,
     titles: Vec<Option<String>>,
@@ -516,7 +515,7 @@ struct Shown {
     info: Vec<String>,
     no_roots_notice: bool,
     outside_root: Option<PathBuf>,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     outside_from: usize,
 }
 
@@ -672,7 +671,7 @@ impl LibrarySearch {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn idle(&self) -> bool {
         self._type_pause.is_none() && self._query.is_none()
     }
@@ -1003,6 +1002,7 @@ impl Shell {
         let invalid = found.is_none();
         let mut found = found.unwrap_or_default();
         let terms = if found.terms.is_empty() { vec![query.to_lowercase()] } else { found.terms.clone() };
+        #[cfg(feature = "shot")]
         let outside_from = found.results.len();
         let mut outside_root = None;
         let mut outside_added = 0usize;
@@ -1065,6 +1065,7 @@ impl Shell {
             info,
             no_roots_notice: s.roots.is_empty(),
             outside_root,
+            #[cfg(feature = "shot")]
             outside_from,
         };
         rebuild_shown_rows(&mut shown, &s.expanded);
@@ -1963,7 +1964,9 @@ mod tests {
                 query: "target".into(), terms: terms.clone(), titles: vec![None], folders: vec![None],
                 found: Results { terms, total: 1, results: vec![result] },
                 notes: Vec::new(), rows: Vec::new(), info: Vec::new(),
-                no_roots_notice: false, outside_root: None, outside_from: 1,
+                no_roots_notice: false, outside_root: None,
+                #[cfg(feature = "shot")]
+                outside_from: 1,
             };
             rebuild_shown_rows(&mut shown, &self.expanded);
             self.shown = Some(shown);
@@ -2303,6 +2306,7 @@ mod tests {
             info: Vec::new(),
             no_roots_notice: false,
             outside_root: None,
+            #[cfg(feature = "shot")]
             outside_from: 1,
         };
         assert_eq!(
@@ -2887,6 +2891,7 @@ mod tests {
             info: Vec::new(),
             no_roots_notice: false,
             outside_root: None,
+            #[cfg(feature = "shot")]
             outside_from: 3,
         };
         rebuild_shown_rows(&mut shown, &expanded);

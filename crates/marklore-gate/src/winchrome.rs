@@ -66,11 +66,11 @@ pub const fn topbar_left_inset(fullscreen: bool) -> f32 {
 }
 
 /// Logical hit-test classification for a point in the window.
+#[cfg(any(feature = "shot", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitZone {
     TopResize,
     Caption,
-    #[allow(dead_code)]
     FullScreenButton,
     MinButton,
     MaxButton,
@@ -78,8 +78,9 @@ pub enum HitZone {
     Client,
 }
 
+#[cfg(any(feature = "shot", test))]
 impl HitZone {
-    #[allow(dead_code)]
+    #[cfg(feature = "shot")]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TopResize => "top-resize",
@@ -93,7 +94,6 @@ impl HitZone {
     }
 
     /// Corresponding Windows `WM_NCHITTEST` return value (`gpui-fast-windows/src/events.rs`).
-    #[allow(dead_code)]
     pub const fn wm_nchittest(self, fullscreen: bool) -> &'static str {
         if fullscreen {
             return "HTCLIENT";
@@ -125,7 +125,6 @@ pub struct ChromeHitBounds {
 #[derive(Clone, Default)]
 pub struct WinChromeState {
     pub bounds: Rc<RefCell<ChromeHitBounds>>,
-    #[allow(dead_code)]
     pub last_title: String,
     #[cfg(feature = "shot")]
     pub scripted_fullscreen: Option<bool>,
@@ -137,13 +136,14 @@ impl WinChromeState {
     }
 }
 
+#[cfg(any(feature = "shot", test))]
 fn contains(bounds: Option<Bounds<Pixels>>, pt: Point<Pixels>) -> bool {
     bounds.is_some_and(|b| b.contains(&pt))
 }
 
 /// Pure hit-test mirroring `gpui-fast-windows` `handle_hit_test_msg` + GPUI
 /// `window_control_hitboxes` + top resize frame.
-#[allow(dead_code)]
+#[cfg(any(feature = "shot", test))]
 pub fn hit_test_point(
     b: &ChromeHitBounds,
     pt: Point<Pixels>,
@@ -188,7 +188,7 @@ pub fn hit_test_point(
 
 /// Verifies that the tab strip, mode switch, and right-hand window controls do
 /// not overlap and that the close button sits flush at the right viewport edge.
-#[allow(dead_code)]
+#[cfg(any(feature = "shot", test))]
 pub fn check_no_overlap(b: &ChromeHitBounds, viewport_w: f32) -> Result<(), String> {
     if let (Some(tabs), Some(mode)) = (b.tabs_strip, b.mode_switch) {
         if f32::from(tabs.right()) > f32::from(mode.left()) + 0.5 {

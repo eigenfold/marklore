@@ -121,7 +121,6 @@ pub struct Tooltip {
 
 impl Tooltip {
     /// A plain text tooltip reading `title`.
-    #[allow(dead_code)]
     pub fn text(title: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
         let raw = title.into();
         let title: SharedString = match crate::keys::adapt_shortcuts_in_text(raw.as_ref()) {
@@ -132,7 +131,6 @@ impl Tooltip {
     }
 
     /// Title plus a quiet trailing hint, such as a shortcut or path.
-    #[allow(dead_code)]
     pub fn with_meta(
         title: impl Into<SharedString>,
         meta: impl Into<SharedString>,
@@ -187,10 +185,8 @@ fn meta_row(title: SharedString, meta: SharedString) -> Div {
 }
 
 #[derive(Default)]
-#[allow(dead_code)]
 struct TriggerState {
     visible: bool,
-    mouse: Point<Pixels>,
     anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _pending: Option<Task<()>>,
     _keystroke_sub: Option<Subscription>,
@@ -200,18 +196,15 @@ struct TriggerState {
 /// (such as tab titles or sidebar entries). Dismissed on pointer leave,
 /// mouse press, scroll, or key press.
 #[derive(IntoElement)]
-#[allow(dead_code)]
 pub struct TooltipTrigger {
     id: ElementId,
     child: AnyElement,
     content: Content,
     delay: Duration,
-    follow: bool,
     forced: bool,
     gate: Option<Rc<dyn Fn(&App) -> bool>>,
 }
 
-#[allow(dead_code)]
 impl TooltipTrigger {
     /// Shows `content` beside `child` after `DEFAULT_DELAY`.
     pub fn new(
@@ -224,44 +217,14 @@ impl TooltipTrigger {
             child: child.into_any_element(),
             content: Rc::new(content),
             delay: DEFAULT_DELAY,
-            follow: false,
             forced: false,
             gate: None,
         }
     }
 
-    /// Convenience constructor for a plain text tooltip.
-    pub fn text(
-        id: impl Into<ElementId>,
-        child: impl IntoElement,
-        text: impl Into<SharedString>,
-    ) -> Self {
-        let text = text.into();
-        Self::new(id, child, move |_, _| text.clone().into_any_element())
-    }
-
-    /// Convenience constructor for a title + quiet meta tooltip.
-    pub fn with_meta(
-        id: impl Into<ElementId>,
-        child: impl IntoElement,
-        title: impl Into<SharedString>,
-        meta: impl Into<SharedString>,
-    ) -> Self {
-        let (title, meta) = (title.into(), meta.into());
-        Self::new(id, child, move |_, _| {
-            meta_row(title.clone(), meta.clone()).into_any_element()
-        })
-    }
-
     /// Overrides the hover rest delay before the tooltip appears.
     pub fn delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
-        self
-    }
-
-    /// Positions the tooltip from the pointer instead of the trigger bounds.
-    pub fn follow_mouse(mut self) -> Self {
-        self.follow = true;
         self
     }
 
@@ -290,18 +253,16 @@ impl RenderOnce for TooltipTrigger {
                 ..Default::default()
             }
         });
-        let (visible, mouse, anchor_cell, has_pending) = {
+        let (visible, anchor_cell, has_pending) = {
             let read = state.read(cx);
             (
                 read.visible,
-                read.mouse,
                 read.anchor_bounds.clone(),
                 read._pending.is_some(),
             )
         };
-        let (hover, track, press, dismiss_state) =
-            (state.clone(), state.clone(), state.clone(), state.clone());
-        let (delay, follow, forced, gate) = (self.delay, self.follow, self.forced, self.gate);
+        let (hover, press, dismiss_state) = (state.clone(), state.clone(), state.clone());
+        let (delay, forced, gate) = (self.delay, self.forced, self.gate);
         let show = visible || (forced && gate.as_ref().is_none_or(|g| g(cx)));
         let content = self.content;
 
@@ -349,7 +310,7 @@ impl RenderOnce for TooltipTrigger {
                 let gate = gate.clone();
                 let task = window.spawn(cx, async move |cx| {
                     cx.background_executor().timer(delay).await;
-                    let _ = cx.update(|window, cx| {
+                    let _ = cx.update(|_, cx| {
                         if gate.as_ref().is_some_and(|gate| !gate(cx)) {
                             let _ = weak.update(cx, |trigger, _| {
                                 trigger._pending = None;
@@ -358,7 +319,6 @@ impl RenderOnce for TooltipTrigger {
                         }
                         let _ = weak.update(cx, |trigger, cx| {
                             trigger.visible = true;
-                            trigger.mouse = window.mouse_position();
                             trigger._pending = None;
                             cx.notify();
                         });
@@ -366,27 +326,15 @@ impl RenderOnce for TooltipTrigger {
                 });
                 hover.update(cx, |trigger, _| trigger._pending = Some(task));
             })
-            .on_mouse_move(move |event, _, cx| {
-                track.update(cx, |trigger, cx| {
-                    trigger.mouse = event.position;
-                    if follow && trigger.visible {
-                        cx.notify();
-                    }
-                })
-            })
             .on_any_mouse_down(move |_, _, cx| press.update(cx, hide));
 
         if show {
             let body = content(window, cx);
-            let anchor = if follow && visible {
-                Bounds::new(mouse, size(px(1.0), px(16.0)))
-            } else {
-                state
-                    .read(cx)
-                    .anchor_bounds
-                    .get()
-                    .unwrap_or_else(|| Bounds::new(mouse, size(px(1.0), px(16.0))))
-            };
+            let anchor = state
+                .read(cx)
+                .anchor_bounds
+                .get()
+                .unwrap_or_else(|| Bounds::new(Point::default(), size(px(1.0), px(16.0))));
             let tip_size = size(px(260.0), px(44.0));
             let origin = place_tooltip(anchor, tip_size, window.viewport_size());
             root = root.child(
@@ -405,7 +353,6 @@ impl RenderOnce for TooltipTrigger {
     }
 }
 
-#[allow(dead_code)]
 fn hide(trigger: &mut TriggerState, cx: &mut Context<TriggerState>) {
     if trigger.visible || trigger._pending.is_some() {
         let was_visible = trigger.visible;

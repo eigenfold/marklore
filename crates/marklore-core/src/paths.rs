@@ -874,10 +874,10 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, Loc
     };
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandleEx(file: RawHandle, class: u32, info: *mut std::ffi::c_void, size: u32) -> i32;
+        fn GetFileInformationByHandleEx(file: RawHandle, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
     }
-    const FILE_FULL_DIRECTORY_INFO: u32 = 14;
-    const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
+    const FILE_FULL_DIRECTORY_INFO: i32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO: i32 = 15;
     const ERROR_NO_MORE_FILES: i32 = 18;
     // NextEntryOffset, FileAttributes, FileNameLength in bytes, EaSize, which
     // holds the tag of a reparse point (MS-FSCC 2.4.14), and FileName.

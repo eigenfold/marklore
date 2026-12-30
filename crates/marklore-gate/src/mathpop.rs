@@ -195,7 +195,7 @@ impl Editor {
         self.math_pop.as_ref().map(|p| p.view.clone())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn math_pop_input(&self) -> Option<Entity<MathInput>> {
         self.math_pop.as_ref().map(|p| p.input.clone())
     }
@@ -1585,7 +1585,7 @@ pub(crate) fn strip_math_delimiters(text: &str, multiline: bool) -> &str {
 }
 
 /// `math-pop` in scripts: the box's state.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn state(ed: &Editor, cx: &App) -> String {
     let Some(pop) = &ed.math_pop else { return "closed".into() };
     let v = pop.input.read(cx);

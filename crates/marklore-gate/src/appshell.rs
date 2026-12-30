@@ -20,7 +20,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, WeakEntity, Window, actions, canvas, div, px};
+use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, WeakEntity, Window, actions, div, px};
+#[cfg(feature = "shot")]
+use gpui::canvas;
 #[cfg(not(windows))]
 use gpui::PathPromptOptions;
 use marklore_core::backlinks::same_path;

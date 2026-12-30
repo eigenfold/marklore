@@ -69,7 +69,7 @@ impl TitleEditState {
     pub(crate) fn text(&self) -> String { self.text.get() }
     pub(super) fn kind(&self) -> RowKind { self.kind }
     pub(super) fn listed(&self) -> bool { self.row.is_some() }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(super) fn current_entry(&self) -> Option<usize> { self.row.as_ref().map(|_| self.last.index) }
     pub(super) fn is_in_row(&self, id: &str) -> bool { self.row.as_deref() == Some(id) }
     pub(super) fn row_id(&self) -> Option<&str> { self.row.as_deref() }

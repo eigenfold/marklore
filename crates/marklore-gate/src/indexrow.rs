@@ -892,8 +892,7 @@ pub(crate) fn render_twisty(
 ) -> AnyElement {
     if expandable {
         let marker_col = p.muted;
-        #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-        let mut tw = div()
+        let tw = div()
             .id(twisty_id)
             .relative()
             .flex_none()
@@ -916,16 +915,19 @@ pub(crate) fn render_twisty(
                 on_click(window, cx);
             });
         #[cfg(feature = "shot")]
-        if let Some(cb) = on_bounds {
-            tw = tw.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| cb(bounds),
+        let tw = match on_bounds {
+            Some(cb) => {
+                tw.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| cb(bounds),
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
-                .absolute()
-                .inset_0(),
-            );
-        }
+            }
+            None => tw,
+        };
         tw.into_any_element()
     } else {
         div()
@@ -1041,8 +1043,7 @@ pub(crate) fn render_ancestor_rails(
 ) -> Vec<AnyElement> {
     let mut rails = Vec::with_capacity(ancestor_rails.len() + 1);
     for ancestor in ancestor_rails {
-        #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-        let mut rail_el = div()
+        let rail_el = div()
             .absolute()
             .top_0()
             .bottom_0()
@@ -1050,18 +1051,21 @@ pub(crate) fn render_ancestor_rails(
             .w(px(sidebar::GUIDE))
             .bg(guide_ink(p, false, false));
         #[cfg(feature = "shot")]
-        if let Some(cb) = &on_bounds {
-            let cb = cb.clone();
-            let rkey = ancestor.1.clone();
-            rail_el = rail_el.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| cb(rkey.clone(), bounds),
+        let rail_el = match &on_bounds {
+            Some(cb) => {
+                let cb = cb.clone();
+                let rkey = ancestor.1.clone();
+                rail_el.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| cb(rkey.clone(), bounds),
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
-                .absolute()
-                .inset_0(),
-            );
-        }
+            }
+            None => rail_el,
+        };
         rails.push(rail_el.into_any_element());
     }
     if !ancestor_rails.is_empty() {

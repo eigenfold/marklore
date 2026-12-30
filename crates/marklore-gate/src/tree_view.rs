@@ -10,7 +10,7 @@ use gpui::{
 use marklore_core::treeops::CaseTwins;
 
 use super::{
-    LibraryRoots, Tree, TreeDrop, TreeEditing, css, folder_index_button_label, icons,
+    LibraryRoots, Tree, TreeDrop, TreeEditing, folder_index_button_label, icons,
     indexrow, render_tree_row, space, tree_row_path,
 };
 use crate::editor::OpenDisposition;
@@ -906,7 +906,7 @@ pub(super) fn notify_list_view(
     true
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(super) fn shot_hovered_ix(
     slot: &Rc<RefCell<Option<WeakEntity<TreeListView>>>>,
     cx: &App,

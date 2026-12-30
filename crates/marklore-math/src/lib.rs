@@ -10,10 +10,6 @@ use ratex_layout::layout_box::{BoxContent, LayoutBox};
 use ratex_layout::{LayoutOptions, layout as ratex_layout, to_display_list};
 use ratex_types::math_style::MathStyle;
 
-/// KaTeX's upstream stylesheet default (`1.21em`), kept for reference.
-#[allow(dead_code)]
-pub const KATEX_SCALE: f32 = 1.21;
-
 /// Optical math scale factors matching Source Serif 4 (`x/em = 0.453..0.471`)
 /// and Noto Serif SC (`0.938em`), plus sans/book fallbacks.
 pub const MATH_SCALE_SERIF_INLINE: f32 = 0.96;
@@ -82,7 +78,7 @@ pub fn normalise(tex: &str) -> String {
 }
 
 /// A laid-out formula. Units are em of the formula's own size (body size ×
-/// [`KATEX_SCALE`]); `y` of items is measured down from the top, and the
+/// [`scale`]); `y` of items is measured down from the top, and the
 /// baseline is at `height`. Display formulas with `\tag{…}` keep the tag's
 /// display list separate so callers can place it on the right edge.
 #[derive(Debug, Clone)]

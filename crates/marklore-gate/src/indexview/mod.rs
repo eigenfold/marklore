@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Pixels, Point, Subscription, Task, Window, actions,
-    div, prelude::*, px,
+    div, prelude::*,
 };
 use marklore_core::breadcrumb::folder_display_name;
 use marklore_core::index_list::{
@@ -1417,6 +1417,7 @@ pub(super) fn resolve_library_path_in(
     marklore_core::library::resolve_path_on_disk_in(folders, library_root, path)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_library_path(library_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
     resolve_library_path_in(&mut treeops::Listings::default(), library_root, path).one()
 }
@@ -1442,6 +1443,7 @@ pub(super) fn resolve_child_in_library_in(
     resolve_library_path_in(folders, library_root, &parent_dir.join(child_name))
 }
 
+#[cfg(test)]
 pub(super) fn resolve_child_in_library(
     library_root: Option<&Path>,
     parent_dir: &Path,
@@ -2700,6 +2702,7 @@ impl Editor {
         actions::restore_index_snapshot(self, raw_text, index_line, page_op, cx)
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn apply_relocate_choice(
         &mut self,
         choice_ix: usize,

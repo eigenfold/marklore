@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 #[path = "../marklore-gate/build.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the gate's build runs its `main`; this build calls the parts it is made of")]
 mod winres;
 
 fn main() {

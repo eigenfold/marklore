@@ -12,6 +12,14 @@ license = "MIT"
 # crates/marklore-core/tests/arch_audit.rs refuses an `allow` anywhere else.
 [workspace.lints.rust]
 unsafe_code = "deny"
+# Unused code is taken out. What must stay unused takes `#[expect(…, reason = "…")]` where it stands, which
+# fails once it is used; `arch_audit.rs` refuses an `allow`, and a mark without a reason. `vendor/` takes none of this.
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+unreachable_code = "deny"
+unfulfilled_lint_expectations = "deny"
 
 [workspace.lints.clippy]
 # Drawing functions take what they draw; a struct made only to carry the arguments says no more.

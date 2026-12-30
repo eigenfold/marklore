@@ -1862,7 +1862,7 @@ impl Editor {
         }
         if self.dragging && self.autoscroll.is_none() {
             let view = self.effective_drag_viewport();
-            let resumed = self.drag_state_mut().edge_track.resume_if_grown(&self.list, view);
+            let resumed = self.drag.edge_track.resume_if_grown(&self.list, view);
             if let Some(pos) = resumed {
                 self.autoscroll = Some(pos);
                 self.step_edge_scroll(0.0, window, cx);
@@ -2964,7 +2964,7 @@ impl Editor {
         self.clear_all_hit_geometry();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn visible_tables(&self) -> Vec<(TextPath, crate::rawdraw::TableBoxes)> {
         let vis = self.list.laid_out_item_range();
         let mut tables = self.table_hits.tables();

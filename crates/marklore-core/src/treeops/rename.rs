@@ -449,7 +449,7 @@ pub(crate) fn try_lock_exclusive(file: &File) -> bool {
         const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
         const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
         #[repr(C)]
-        #[allow(non_snake_case)]
+        #[expect(non_snake_case, reason = "the field names of `OVERLAPPED` in the Windows headers")]
         struct Overlapped {
             Internal: usize,
             InternalHigh: usize,
