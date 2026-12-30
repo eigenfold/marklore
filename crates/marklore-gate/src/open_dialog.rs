@@ -79,6 +79,7 @@ unsafe extern "system" {
 }
 
 pub(crate) fn active_window() -> isize {
+    // SAFETY: `GetActiveWindow` takes no arguments and returns an HWND or 0.
     unsafe { GetActiveWindow() }
 }
 
@@ -86,6 +87,7 @@ struct ComGuard(bool);
 
 impl ComGuard {
     fn init() -> Result<Self, String> {
+        // SAFETY: Called once on a dedicated STA thread; `pv_reserved` must be null.
         let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         if hr == 0 || hr == 1 {
             Ok(Self(true))
@@ -100,6 +102,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
+            // SAFETY: Paired with a succeeding `CoInitializeEx` on the same thread.
             unsafe { CoUninitialize() };
         }
     }
@@ -121,6 +124,7 @@ impl ComPtr {
     }
 
     unsafe fn vtable_slot(&self, slot: usize) -> *const c_void {
+        // SAFETY: Caller guarantees `self.0` is a live COM interface pointer whose vtable has at least `slot + 1` entries.
         unsafe {
             let vtbl = *(self.0 as *const *const *const c_void);
             *vtbl.add(slot)
@@ -131,6 +135,7 @@ impl ComPtr {
 impl Drop for ComPtr {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned COM interface pointer; `IUnknown::Release` is vtable slot 2.
             unsafe {
                 let f: extern "system" fn(*mut c_void) -> u32 =
                     std::mem::transmute(self.vtable_slot(2));
@@ -152,12 +157,17 @@ unsafe fn pwstr_to_path(pwstr: *mut u16) -> Option<PathBuf> {
     if pwstr.is_null() {
         return None;
     }
-    let mut len = 0usize;
-    while unsafe { *pwstr.add(len) } != 0 {
-        len += 1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(pwstr, len) };
+    // SAFETY: Caller guarantees `pwstr` is a NUL-terminated UTF-16 string allocated with `CoTaskMemAlloc`
+    // and remains valid until `CoTaskMemFree` below.
+    let slice = unsafe {
+        let mut len = 0usize;
+        while *pwstr.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(pwstr, len)
+    };
     let path = PathBuf::from(OsString::from_wide(slice));
+    // SAFETY: `pwstr` is non-null, allocated by `CoTaskMemAlloc`, and `slice` is no longer used.
     unsafe { CoTaskMemFree(pwstr as *mut c_void) };
     Some(path)
 }
@@ -166,14 +176,17 @@ unsafe fn shell_item_path(item_ptr: *mut c_void) -> Option<PathBuf> {
     if item_ptr.is_null() {
         return None;
     }
-    let vtbl = unsafe { *(item_ptr as *const *const *const c_void) };
-    let get_display_name: extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HResult =
-        unsafe { std::mem::transmute(*vtbl.add(5)) };
+    // SAFETY: Caller guarantees `item_ptr` is a live `IShellItem`; `GetDisplayName` is vtable slot 5.
+    let get_display_name: extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HResult = unsafe {
+        let vtbl = *(item_ptr as *const *const *const c_void);
+        std::mem::transmute(*vtbl.add(5))
+    };
     let mut pwstr: *mut u16 = null_mut();
     let hr = get_display_name(item_ptr, SIGDN_FILESYSPATH, &mut pwstr);
     if hr < 0 {
         return None;
     }
+    // SAFETY: `GetDisplayName` succeeded and allocated `pwstr` via `CoTaskMemAlloc` as NUL-terminated UTF-16.
     unsafe { pwstr_to_path(pwstr) }
 }
 
@@ -184,11 +197,13 @@ unsafe fn set_dialog_folder(dialog: &ComPtr, directory: &Path) {
         let trimmed = marklore_core::paths::strip_verbatim_path(&canon);
         let wide = path_wide_z(&trimmed);
         let mut item = ComPtr::null();
+        // SAFETY: `wide` is NUL-terminated UTF-16 outliving the call; `IID_ISHELL_ITEM` matches `item.out_ptr()`.
         let hr_item = unsafe {
             SHCreateItemFromParsingName(wide.as_ptr(), null_mut(), &IID_ISHELL_ITEM, item.out_ptr())
         };
         if hr_item >= 0 && !item.as_ptr().is_null() {
             let set_folder: extern "system" fn(*mut c_void, *mut c_void) -> HResult =
+                // SAFETY: Caller guarantees `dialog` is a live `IFileOpenDialog`; `SetFolder` is vtable slot 12.
                 unsafe { std::mem::transmute(dialog.vtable_slot(12)) };
             let _ = set_folder(dialog.as_ptr(), item.as_ptr());
         }
@@ -257,6 +272,8 @@ fn choose_open_on_sta(
 ) -> Result<Option<Vec<PathBuf>>, String> {
     let _com = ComGuard::init()?;
     let mut dialog = ComPtr::null();
+    // SAFETY: COM is initialized on this STA thread; `CLSID_FILE_OPEN_DIALOG` and `IID_IFILE_OPEN_DIALOG`
+    // match the `IFileOpenDialog` interface stored in `dialog`.
     let hr = unsafe {
         CoCreateInstance(
             &CLSID_FILE_OPEN_DIALOG,
@@ -270,10 +287,16 @@ fn choose_open_on_sta(
         return Err(tf!("无法打开文件对话框（{}）", format!("0x{:08x}", hr as u32)));
     }
 
-    let get_options: extern "system" fn(*mut c_void, *mut u32) -> HResult =
-        unsafe { std::mem::transmute(dialog.vtable_slot(10)) };
-    let set_options: extern "system" fn(*mut c_void, u32) -> HResult =
-        unsafe { std::mem::transmute(dialog.vtable_slot(9)) };
+    let (get_options, set_options): (
+        extern "system" fn(*mut c_void, *mut u32) -> HResult,
+        extern "system" fn(*mut c_void, u32) -> HResult,
+    // SAFETY: `dialog` is a live `IFileOpenDialog`; `SetOptions` is slot 9 and `GetOptions` is slot 10.
+    ) = unsafe {
+        (
+            std::mem::transmute(dialog.vtable_slot(10)),
+            std::mem::transmute(dialog.vtable_slot(9)),
+        )
+    };
     let mut opts = 0u32;
     if get_options(dialog.as_ptr(), &mut opts) >= 0 {
         let mut flags = opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
@@ -287,12 +310,14 @@ fn choose_open_on_sta(
     }
 
     if let Some(dir) = req.start_folder.as_deref() {
+        // SAFETY: `dialog` is a live `IFileOpenDialog`.
         unsafe { set_dialog_folder(&dialog, dir) };
     }
 
     if let Some(title) = req.title {
         let title_w = wide_z(title);
         let set_title: extern "system" fn(*mut c_void, *const u16) -> HResult =
+            // SAFETY: `dialog` is a live `IFileOpenDialog`; `SetTitle` is slot 17 and `title_w` is NUL-terminated.
             unsafe { std::mem::transmute(dialog.vtable_slot(17)) };
         let _ = set_title(dialog.as_ptr(), title_w.as_ptr());
     }
@@ -314,15 +339,22 @@ fn choose_open_on_sta(
         })
         .collect();
     if !specs.is_empty() {
-        let set_file_types: extern "system" fn(*mut c_void, u32, *const ComDlgFilterSpec) -> HResult =
-            unsafe { std::mem::transmute(dialog.vtable_slot(4)) };
+        let (set_file_types, set_file_type_index): (
+            extern "system" fn(*mut c_void, u32, *const ComDlgFilterSpec) -> HResult,
+            extern "system" fn(*mut c_void, u32) -> HResult,
+        // SAFETY: `dialog` is a live `IFileOpenDialog`; `SetFileTypes` is slot 4 and `SetFileTypeIndex` is slot 5.
+        ) = unsafe {
+            (
+                std::mem::transmute(dialog.vtable_slot(4)),
+                std::mem::transmute(dialog.vtable_slot(5)),
+            )
+        };
         let _ = set_file_types(dialog.as_ptr(), specs.len() as u32, specs.as_ptr());
-        let set_file_type_index: extern "system" fn(*mut c_void, u32) -> HResult =
-            unsafe { std::mem::transmute(dialog.vtable_slot(5)) };
         let _ = set_file_type_index(dialog.as_ptr(), 1);
     }
 
     let show: extern "system" fn(*mut c_void, isize) -> HResult =
+        // SAFETY: `dialog` is a live `IFileOpenDialog`; `IModalWindow::Show` is slot 3.
         unsafe { std::mem::transmute(dialog.vtable_slot(3)) };
     let show_hr = show(dialog.as_ptr(), owner);
     if show_hr < 0 {
@@ -333,6 +365,7 @@ fn choose_open_on_sta(
     }
 
     let get_results: extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
+        // SAFETY: `dialog` is a live `IFileOpenDialog`; `GetResults` is slot 27 and returns an owned `IShellItemArray`.
         unsafe { std::mem::transmute(dialog.vtable_slot(27)) };
     let mut results = ComPtr::null();
     let hr_res = get_results(dialog.as_ptr(), results.out_ptr());
@@ -340,10 +373,16 @@ fn choose_open_on_sta(
         return Ok(None);
     }
 
-    let get_count: extern "system" fn(*mut c_void, *mut u32) -> HResult =
-        unsafe { std::mem::transmute(results.vtable_slot(7)) };
-    let get_item_at: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult =
-        unsafe { std::mem::transmute(results.vtable_slot(8)) };
+    let (get_count, get_item_at): (
+        extern "system" fn(*mut c_void, *mut u32) -> HResult,
+        extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
+    // SAFETY: `results` is a live `IShellItemArray`; `GetCount` is slot 7 and `GetItemAt` is slot 8.
+    ) = unsafe {
+        (
+            std::mem::transmute(results.vtable_slot(7)),
+            std::mem::transmute(results.vtable_slot(8)),
+        )
+    };
     let mut count = 0u32;
     if get_count(results.as_ptr(), &mut count) < 0 || count == 0 {
         return Ok(None);
@@ -351,10 +390,11 @@ fn choose_open_on_sta(
     let mut paths = Vec::with_capacity(count as usize);
     for i in 0..count {
         let mut item = ComPtr::null();
-        if get_item_at(results.as_ptr(), i, item.out_ptr()) >= 0
-            && let Some(path) = unsafe { shell_item_path(item.as_ptr()) }
-        {
-            paths.push(path);
+        if get_item_at(results.as_ptr(), i, item.out_ptr()) >= 0 {
+            // SAFETY: `GetItemAt` succeeded and populated `item` with a live owned `IShellItem`.
+            if let Some(path) = unsafe { shell_item_path(item.as_ptr()) } {
+                paths.push(path);
+            }
         }
     }
     Ok((!paths.is_empty()).then_some(paths))

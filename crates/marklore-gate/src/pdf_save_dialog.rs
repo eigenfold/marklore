@@ -140,10 +140,10 @@ where
 #[cfg(windows)]
 mod win {
     use std::ffi::{OsString, c_void};
-    use std::mem::{size_of, zeroed};
+    use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
 
     use marklore_core::i18n::tf;
 
@@ -199,10 +199,12 @@ mod win {
     }
 
     pub(super) fn active_window() -> isize {
+        // SAFETY: `GetActiveWindow` takes no arguments and returns an HWND or 0.
         unsafe { GetActiveWindow() }
     }
 
     pub(super) fn co_init_sta() -> Result<(), String> {
+        // SAFETY: Called once on a fresh dedicated thread; `pv_reserved` must be null.
         let hr = unsafe {
             CoInitializeEx(
                 null_mut(),
@@ -217,6 +219,7 @@ mod win {
     }
 
     pub(super) fn co_uninit() {
+        // SAFETY: Paired with a succeeding `co_init_sta` on the same thread via `ComStaGuard`.
         unsafe { CoUninitialize() };
     }
 
@@ -237,24 +240,40 @@ mod win {
         let mut file: Vec<u16> = suggested_name.encode_utf16().collect();
         file.truncate(32_767);
         file.resize(32_768, 0);
-        let mut dialog: OpenFileName = unsafe { zeroed() };
-        dialog.size = size_of::<OpenFileName>() as u32;
-        dialog.owner = owner;
-        dialog.filter = filter.as_ptr();
-        dialog.filter_index = 1;
-        dialog.file = file.as_mut_ptr();
-        dialog.file_capacity = file.len() as u32;
-        if !directory.as_os_str().is_empty() {
-            dialog.initial_dir = directory_w.as_ptr();
-        }
-        dialog.title = title.as_ptr();
-        dialog.flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
-        dialog.default_extension = extension_w.as_ptr();
+        let mut dialog = OpenFileName {
+            size: size_of::<OpenFileName>() as u32,
+            owner,
+            instance: 0,
+            filter: filter.as_ptr(),
+            custom_filter: null_mut(),
+            custom_filter_capacity: 0,
+            filter_index: 1,
+            file: file.as_mut_ptr(),
+            file_capacity: file.len() as u32,
+            file_title: null_mut(),
+            title_capacity: 0,
+            initial_dir: if directory.as_os_str().is_empty() { null() } else { directory_w.as_ptr() },
+            title: title.as_ptr(),
+            flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT,
+            file_offset: 0,
+            extension_offset: 0,
+            default_extension: extension_w.as_ptr(),
+            custom_data: 0,
+            hook: null(),
+            template_name: null(),
+            reserved: null_mut(),
+            reserved_count: 0,
+            flags_ex: 0,
+        };
 
+        // SAFETY: `dialog` matches `OPENFILENAMEW` with exact `lStructSize`; `filter` is double-NUL-terminated,
+        // `title`, `extension_w`, and `directory_w` are NUL-terminated, and `file` holds `file_capacity` `u16`s,
+        // all living until `GetSaveFileNameW` returns.
         if unsafe { GetSaveFileNameW(&mut dialog) } != 0 {
             let end = file.iter().position(|&ch| ch == 0).unwrap_or(file.len());
             return Ok(Some(PathBuf::from(OsString::from_wide(&file[..end]))));
         }
+        // SAFETY: Called immediately after `GetSaveFileNameW` returned 0 on this thread; takes no pointers.
         match unsafe { CommDlgExtendedError() } {
             0 => Ok(None),
             code => Err(tf!("无法打开导出对话框（{}）", format!("{code:#x}"))),

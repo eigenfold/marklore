@@ -1203,15 +1203,18 @@ mod win {
     const BUFFER: usize = 64 * 1024;
 
     pub fn event() -> Handle {
+        // SAFETY: Null security and name pointers create an unnamed manual-reset event, returning a handle or 0.
         unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
     }
 
     pub fn set(h: Handle) {
+        // SAFETY: Called only with a live event handle from `event()` before `Stop::drop` closes it.
         unsafe { SetEvent(h) };
     }
 
     pub fn close(h: Handle) {
         if h != 0 && h != INVALID {
+            // SAFETY: `h` is a non-null, non-`INVALID` handle owned by the caller and not used after.
             unsafe { CloseHandle(h) };
         }
     }
@@ -1223,6 +1226,7 @@ mod win {
             return false;
         }
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string outliving the call; security pointer is null.
         let h = unsafe {
             CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, SHARE_ALL, std::ptr::null(), OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0)
@@ -1232,6 +1236,7 @@ mod win {
         }
         let ev = event();
         if ev == 0 {
+            // SAFETY: `h` is an open directory handle from `CreateFileW`, closed once on this error path.
             unsafe { CloseHandle(h) };
             return false;
         }
@@ -1242,6 +1247,8 @@ mod win {
         let mut first = true;
         loop {
             let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev };
+            // SAFETY: `h` is an open overlapped directory handle; `buf` is 4-byte aligned (`Vec<u32>`)
+            // of `BUFFER` bytes; `ov` and `buf` outlive the I/O because every exit awaits or cancels it.
             let ok = unsafe {
                 ReadDirectoryChangesW(h, buf.as_mut_ptr().cast(), BUFFER as u32, recursive as i32, FILTER,
                     std::ptr::null_mut(), &mut ov, std::ptr::null())
@@ -1256,9 +1263,11 @@ mod win {
                 first = false;
             }
             let handles = [ev, stop.event];
+            // SAFETY: `handles` holds two live event handles (`ev` and `stop.event`) valid for the wait.
             let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
             let mut n: u32 = 0;
             if r != WAIT_OBJECT_0 {
+                // SAFETY: Cancels pending I/O on `h` and blocks until the kernel finishes with `buf` and `ov`.
                 unsafe {
                     CancelIoEx(h, &ov);
                     GetOverlappedResult(h, &ov, &mut n, 1);
@@ -1266,7 +1275,9 @@ mod win {
                 stopped = true;
                 break;
             }
+            // SAFETY: `ev` was signaled by `WaitForMultipleObjects`, so I/O on `h`/`ov` is complete; `&mut n` is valid.
             if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
+                // SAFETY: Called immediately after `GetOverlappedResult` returned 0 with no intervening call or `Drop`.
                 let e = unsafe { GetLastError() };
                 pending_from = None;
                 if e == ERROR_NOTIFY_ENUM_DIR {
@@ -1285,6 +1296,8 @@ mod win {
                 }
                 continue;
             }
+            // SAFETY: `GetOverlappedResult` succeeded and wrote `n <= BUFFER` (`buf.len() * 4`) bytes into `buf`;
+            // `buf` stays live and unmutated while `bytes` is borrowed.
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
             let (changes, renames) = super::pair_watcher_renames(parse(dir, bytes), &mut pending_from);
             if tx.send(Raw::Events(changes, renames)).is_err() {
@@ -1293,6 +1306,7 @@ mod win {
             }
         }
         close(ev);
+        // SAFETY: All overlapped I/O on `h` has finished or been cancelled and awaited; closed once before return.
         unsafe { CloseHandle(h) };
         // A folder that cannot be watched (some shares), or went away, is
         // polled from now on.

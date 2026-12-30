@@ -920,11 +920,16 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
         }
         const ZH_CN: [u16; 6] = [122, 104, 45, 67, 78, 0];
         let (x, y): (Vec<_>, Vec<_>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
-        // Both buffers live for the call. Explicit lengths exclude NUL.
-        let result = unsafe { CompareStringEx(ZH_CN.as_ptr(), 8, x.as_ptr(), x.len() as i32,
-            y.as_ptr(), y.len() as i32, std::ptr::null(), std::ptr::null(), 0) };
-        if result != 0 {
-            return result.cmp(&2);
+        if let (Ok(nx), Ok(ny)) = (i32::try_from(x.len()), i32::try_from(y.len())) {
+            // SAFETY: `ZH_CN` is NUL-terminated; `x` and `y` live for the call and `nx`/`ny` are
+            // non-negative exact `u16` element counts (so Win32 never scans past them for NUL).
+            let result = unsafe {
+                CompareStringEx(ZH_CN.as_ptr(), 8, x.as_ptr(), nx, y.as_ptr(), ny,
+                    std::ptr::null(), std::ptr::null(), 0)
+            };
+            if result != 0 {
+                return result.cmp(&2);
+            }
         }
     }
     let (lower_a, lower_b) = (a.to_lowercase(), b.to_lowercase());

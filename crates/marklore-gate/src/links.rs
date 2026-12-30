@@ -261,6 +261,8 @@ fn shell_execute_open(path: &Path) -> Result<(), String> {
     let op: Vec<u16> = "open\0".encode_utf16().collect();
     let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
     file.push(0);
+    // SAFETY: `op` and `file` are NUL-terminated UTF-16 buffers outliving the call;
+    // optional parameters and directory pointers are null.
     let rc = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize;
     if rc > 32 {
         Ok(())

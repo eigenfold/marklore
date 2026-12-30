@@ -26,6 +26,9 @@ pub(crate) struct Composition {
 
 impl Composition {
     fn with_current<T>(f: impl FnOnce(Self) -> T) -> Option<T> {
+        // SAFETY: Called on the UI thread with the thread's focused window; `himc` is only used when
+        // non-zero and released once before return. The second `ImmGetCompositionStringW` passes `text`'s
+        // exact byte length `len` (already checked `> 0 && len % 2 == 0`).
         unsafe {
             let hwnd = GetFocus();
             let himc = if hwnd != 0 { ImmGetContext(hwnd) } else { 0 };
@@ -48,6 +51,8 @@ impl Composition {
     }
 
     fn notify(self, command: u32) -> bool {
+        // SAFETY: `now.himc` is still held live inside `with_current` (released only after this closure
+        // returns) and matches `self`. `ImmNotifyIME` takes no pointers.
         Self::with_current(|now| now == self && unsafe {
             ImmNotifyIME(now.himc, NI_COMPOSITIONSTR, command, 0) != 0
         }).unwrap_or(false)

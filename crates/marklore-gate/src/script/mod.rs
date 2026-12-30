@@ -2629,8 +2629,10 @@ fn window_icon_step() -> Result<String, String> {
 
     unsafe extern "system" fn find_window(window: isize, data: isize) -> i32 {
         let mut class = [0u16; 32];
+        // SAFETY: `class` holds `class.len()` (32) writable `u16` elements for the call.
         let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
         if len > 0 && class[..len as usize].iter().copied().eq(GPUI_CLASS.encode_utf16()) {
+            // SAFETY: `EnumThreadWindows` below passes `&mut hwnd as *mut isize` as `data`, live for the call.
             unsafe { *(data as *mut isize) = window };
             return 0;
         }
@@ -2638,67 +2640,38 @@ fn window_icon_step() -> Result<String, String> {
     }
 
     let mut hwnd: isize = 0;
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            find_window,
-            (&mut hwnd as *mut isize) as isize,
-        );
-    }
-    if hwnd == 0 {
-        return Err("GPUI window not found".into());
-    }
+    // SAFETY: `GetCurrentThreadId` takes no pointers; `find_window` matches the callback ABI and `hwnd` outlives the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), find_window, (&mut hwnd as *mut isize) as isize); }
+    if hwnd == 0 { return Err("GPUI window not found".into()); }
 
-    let class_hicon = unsafe { GetClassLongPtrW(hwnd, GCLP_HICON) };
-    let class_hiconsm = unsafe { GetClassLongPtrW(hwnd, GCLP_HICONSM) };
-    let wm_big = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0) };
-    let wm_small = unsafe { SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0) };
-    let default_app = unsafe { LoadIconW(0, IDI_APPLICATION as *const u16) };
+    // SAFETY: `hwnd` is a live window on this thread; `IDI_APPLICATION` is an integer resource ID, not a pointer.
+    let (class_hicon, class_hiconsm, wm_big, wm_small, default_app) = unsafe { (
+        GetClassLongPtrW(hwnd, GCLP_HICON),
+        GetClassLongPtrW(hwnd, GCLP_HICONSM),
+        SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0),
+        SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0),
+        LoadIconW(0, IDI_APPLICATION as *const u16),
+    ) };
 
     let effective = if wm_big != 0 { wm_big } else { class_hicon };
     if effective == 0 || effective == default_app {
-        return Err(format!(
-            "missing or default window icon (hwnd={hwnd:#x} class_hicon={class_hicon:#x} class_hiconsm={class_hiconsm:#x} wm_big={wm_big:#x} wm_small={wm_small:#x})"
-        ));
+        return Err(format!("missing or default window icon (hwnd={hwnd:#x} class_hicon={class_hicon:#x} class_hiconsm={class_hiconsm:#x} wm_big={wm_big:#x} wm_small={wm_small:#x})"));
     }
 
-    let mut info = IconInfo {
-        f_icon: 0,
-        x_hotspot: 0,
-        y_hotspot: 0,
-        hbm_mask: 0,
-        hbm_color: 0,
-    };
+    let mut info = IconInfo { f_icon: 0, x_hotspot: 0, y_hotspot: 0, hbm_mask: 0, hbm_color: 0 };
+    // SAFETY: `effective` is a non-zero HICON; `&mut info` is a valid stack `ICONINFO`.
     if unsafe { GetIconInfo(effective, &mut info) } == 0 {
-        return Err(format!(
-            "GetIconInfo failed (hwnd={hwnd:#x} effective={effective:#x})"
-        ));
+        return Err(format!("GetIconInfo failed (hwnd={hwnd:#x} effective={effective:#x})"));
     }
 
-    let hbm = if info.hbm_color != 0 {
-        info.hbm_color
-    } else {
-        info.hbm_mask
-    };
-    let mut bmp = Bitmap {
-        bm_type: 0,
-        bm_width: 0,
-        bm_height: 0,
-        bm_width_bytes: 0,
-        bm_planes: 0,
-        bm_bits_pixel: 0,
-        bm_bits: std::ptr::null_mut(),
-    };
-    let obj_bytes = if hbm != 0 {
-        unsafe { GetObjectW(hbm, size_of::<Bitmap>() as i32, &mut bmp) }
-    } else {
-        0
-    };
-    if info.hbm_color != 0 {
-        unsafe { DeleteObject(info.hbm_color) };
-    }
-    if info.hbm_mask != 0 {
-        unsafe { DeleteObject(info.hbm_mask) };
+    let hbm = if info.hbm_color != 0 { info.hbm_color } else { info.hbm_mask };
+    let mut bmp = Bitmap { bm_type: 0, bm_width: 0, bm_height: 0, bm_width_bytes: 0, bm_planes: 0, bm_bits_pixel: 0, bm_bits: std::ptr::null_mut() };
+    // SAFETY: `hbm` is a live HBITMAP owned by `info`; `bmp` matches `BITMAP` with exact byte size.
+    let obj_bytes = if hbm != 0 { unsafe { GetObjectW(hbm, size_of::<Bitmap>() as i32, &mut bmp) } } else { 0 };
+    // SAFETY: `GetIconInfo` returned new HBITMAP handles in `info`; each non-zero handle is deleted once here.
+    unsafe {
+        if info.hbm_color != 0 { DeleteObject(info.hbm_color); }
+        if info.hbm_mask != 0 { DeleteObject(info.hbm_mask); }
     }
     if info.f_icon == 0 || obj_bytes == 0 || bmp.bm_width <= 0 || bmp.bm_height <= 0 {
         return Err(format!(
