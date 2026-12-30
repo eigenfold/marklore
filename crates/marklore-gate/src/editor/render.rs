@@ -432,22 +432,29 @@ impl Editor {
     }
 
     /// Notes that every row's height estimate must be recomputed before the next layout.
+    /// What is noted here also makes the drawn coordinates stale: no caller says so again.
     pub(crate) fn note_heights_all(&mut self) {
+        self.invalidate_drawn_layout();
         self.modes.height_dirty.mark_all();
     }
 
     /// Notes that only viewport-height-dependent rows (diagrams, last row) need renewing.
     pub(crate) fn note_heights_viewport_h(&mut self) {
+        self.invalidate_drawn_layout();
         self.modes.height_dirty.mark_viewport_h();
     }
 
     /// Notes that row `ix`'s height estimate must be recomputed before the next layout.
     pub(crate) fn note_height_row(&mut self, ix: usize, keep_reading_line: bool) {
-        self.modes.height_dirty.mark_row(ix, keep_reading_line);
+        self.note_height_rows([ix], keep_reading_line);
     }
 
     /// Notes that rows in `range` need recomputed height estimates before the next layout.
     pub(crate) fn note_height_range(&mut self, range: std::ops::Range<usize>, keep_reading_line: bool) {
+        if range.is_empty() {
+            return;
+        }
+        self.invalidate_drawn_layout();
         self.modes.height_dirty.mark_range(range, keep_reading_line);
     }
 
@@ -457,6 +464,11 @@ impl Editor {
         rows: impl IntoIterator<Item = usize>,
         keep_reading_line: bool,
     ) {
+        let mut rows = rows.into_iter().peekable();
+        if rows.peek().is_none() {
+            return;
+        }
+        self.invalidate_drawn_layout();
         self.modes.height_dirty.mark_rows(rows, keep_reading_line);
     }
 
@@ -673,9 +685,11 @@ impl Editor {
         let images = self.image_context(host_ix);
         let host = PreviewHost {
             viewport_h: images.viewport_h,
+            footnote_drawn: Some(&self.drag_state().footnote_drawn),
             ..PreviewHost::new(&self.doc, &self.formulas, &self.file, &ed_weak, Some(&images), Some(&self.footnotes))
         };
         let bounds = self.footnote_bounds.clone();
+        let fn_drawn = self.drag_state().footnote_drawn.clone();
         let fresh = self.drag_state().fresh_fn_host.clone();
         let section = crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window);
         div()
@@ -685,6 +699,7 @@ impl Editor {
                 canvas(
                     move |_, _, _| {
                         bounds.borrow_mut().clear();
+                        fn_drawn.borrow_mut().clear();
                         fresh.set(true);
                     },
                     |_, _, _, _| {},
@@ -880,10 +895,7 @@ impl Editor {
         {
             pin(row_of(&m.text_path(&self.doc)));
         }
-        if let Some(target) = &self.outline_target {
-            pin(row_of(&target.path));
-        }
-        if let Some(path) = self.drag.pending_reveal.as_ref().and_then(|req| req.pinned_path()) {
+        if let Some(path) = self.drag.reveal.pinned_path() {
             pin(row_of(path));
         }
         if let Some(locate) = &self.locate {
@@ -935,6 +947,7 @@ impl Editor {
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
+            || self.drag.fresh_fn_host.get()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()
@@ -1004,19 +1017,13 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
-    /// Ends older outline/reveal navigation before a new manual wheel scroll
-    /// starts, so `note_manual_scroll` afterwards never cancels the new glide.
+    /// Ends older navigation before a new manual wheel scroll starts, so
+    /// `note_manual_scroll` afterwards never cancels the new glide.
     pub(crate) fn end_navigation_before_scroll(&mut self) -> bool {
-        let had_outline = self.outline_target.take().is_some();
-        let had_pending = self.pending_index_scroll.take().is_some()
-            || self.has_pending_reveal();
-        self.clear_pending_reveal();
-        if had_outline || had_pending {
-            self.smooth_scroll.cancel();
-            true
-        } else {
-            false
-        }
+        let had_pending = self.pending_index_scroll.take().is_some();
+        self.zoom_pin = None;
+        self.clear_reading_pin();
+        self.cancel_reveal() || had_pending
     }
 
     /// Closes every transient editor float after the page under them actually
@@ -1268,9 +1275,9 @@ impl Render for Editor {
             crate::trace::end(t_places, "places", "");
         }
         if self.prepare_index_view_render(window, cx)
-            && let Some(anchor) = self.pending_index_scroll.take()
+            && let Some((anchor, expand)) = self.pending_index_scroll.take()
         {
-            self.restore_nav_anchor(&anchor, window, cx);
+            self.restore_nav_anchor_opts(&anchor, expand, window, cx);
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
@@ -1280,7 +1287,6 @@ impl Render for Editor {
         if let Some(pin_block) = self.modes.height_dirty.take_keep_reading_line() {
             self.capture_reading_pin(pin_block);
         }
-        self.queue_caret_reveal();
         self.sync_cached_hit_positions();
         self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
@@ -1562,7 +1568,7 @@ impl Render for Editor {
                             }
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
-                                    if !e.preview_paint_is_stale() {
+                                    if !e.paint_is_stale(e.doc_rev()) {
                                         e.note_manual_scroll(cx);
                                     }
                                 });
@@ -1767,6 +1773,7 @@ impl Render for Editor {
                                                         e.live_list_width(Some(window))
                                                     };
                                                     e.flush_height_updates(fallback_w, flush_h);
+                                                    e.begin_hit_frame(e.last_list_w);
                                                 }
                                                 return;
                                             }
@@ -1793,12 +1800,13 @@ impl Render for Editor {
                                                 if !rebuilt_all && list_w_changed && prev_last > 1.0 {
                                                     e.list.remeasure();
                                                 }
-                                                if list_w_changed {
-                                                    e.begin_hit_frame(width);
-                                                }
+                                                // The heights noted since the render began
+                                                // belong to the frame painted now.
+                                                e.begin_hit_frame(e.last_list_w);
                                             } else if e.has_pending_height_updates() {
                                                 let fallback_w = e.live_list_width(Some(window));
                                                 e.flush_height_updates(fallback_w, flush_h);
+                                                e.begin_hit_frame(e.last_list_w);
                                             }
                                         });
                                         let bands_to_bump = {
@@ -1940,7 +1948,6 @@ impl Render for Editor {
                                 };
                                 let top = scroll_top(e);
                                 e.sync_bubble_after_paint(window, ecx);
-                                e.step_outline_target(window, ecx);
                                 e.step_outline_spy(ecx);
                                 e.step_pending_reveal(window, ecx);
                                 if e.zoom_pin.is_some() {

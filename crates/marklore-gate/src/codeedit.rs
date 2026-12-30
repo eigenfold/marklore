@@ -161,7 +161,7 @@ impl Editor {
         };
         if changed {
             self.modes.folds.changed();
-            self.forget_paint();
+            self.invalidate_drawn_layout();
         }
         changed
     }
@@ -187,7 +187,7 @@ impl Editor {
         };
         if changed {
             self.modes.folds.changed();
-            self.forget_paint();
+            self.invalidate_drawn_layout();
         }
         changed
     }

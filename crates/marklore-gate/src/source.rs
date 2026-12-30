@@ -2609,7 +2609,7 @@ impl Editor {
             );
             self.source_replaced();
             self.refresh_find(true, cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
             cx.notify();
         }
     }
