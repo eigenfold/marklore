@@ -118,7 +118,7 @@ pub struct Place {
     pub indent: f32,
     pub space_above: f32,
     /// A title (the note's single leading `#`), not a section heading.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub title: bool,
     /// Only link targets (`<a id=…></a>`): no height, a small `#` hanging
     /// left of the next block (Electron's `p.anchor-only`).
@@ -518,6 +518,7 @@ fn place_at(i: usize, shapes: &[BlockShape], e: &Entry, margins: &[(f32, f32)], 
     Place {
         indent: 18.0 * e.depth as f32,
         space_above,
+        #[cfg(test)]
         title: matches!(shape, BlockShape::Heading(_)) && e.mt_kind == MtKind::None,
         anchor: e.sig == Sig::Anchor,
         wrap_align: marklore_core::rawview::WrapAlign::default(),
@@ -598,7 +599,6 @@ impl PlacesCache {
 
     /// Updates `places` for `blocks` and returns top-level indices whose
     /// `indent` or `space_above` changed (for list remeasurement).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         blocks: &[marklore_core::Entry],
@@ -791,7 +791,6 @@ pub(crate) fn undrawn_row_height(
 /// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
 /// so the scrollbar thumb starts near its true size and position before idle layout
 /// measures every block.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_block_heights(
     blocks: &[&Block],
     places: &[Place],
@@ -889,7 +888,6 @@ pub(crate) fn list_item_height_hint_in(
 }
 
 /// One item with the gap to the item before it; `inner_w` is the width beside the marker.
-#[allow(clippy::too_many_arguments)]
 fn estimate_list_item(
     items: &[ListItem],
     i: usize,
@@ -1313,7 +1311,7 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn a_note_is_estimated_with_the_folds_it_has() {
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         let code = "a\n".repeat(40);
         let nested = "  a\n".repeat(40);
         let text = format!("```rust\n{code}```\n\n- item\n\n  ```rust\n{nested}  ```\n");

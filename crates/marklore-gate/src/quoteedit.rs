@@ -1046,7 +1046,6 @@ impl Editor {
     /// Single atomic selection writer for moves, drags, and atom edges:
     /// validates `may_select_between` before mutating any state, then installs
     /// caret, anchor, `SelEdge`, and `upstream` together before `settle`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_selection_state(
         &mut self,
         caret: Caret,
@@ -2956,7 +2955,7 @@ impl Editor {
         self.clear_all_hit_geometry();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn visible_tables(&self) -> Vec<(TextPath, crate::rawdraw::TableBoxes)> {
         let vis = self.list.laid_out_item_range();
         let mut tables = self.table_hits.tables();

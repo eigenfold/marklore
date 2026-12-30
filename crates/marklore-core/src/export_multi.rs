@@ -596,7 +596,6 @@ pub fn plan_subpages_export(
     .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_subpages_export_cancellable(
     folder: &Path,
     note_path: &Path,

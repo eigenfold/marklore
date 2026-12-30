@@ -44,7 +44,7 @@ use crate::find::FindInputEvent;
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::htmlstyle::rgba8_to_hsla;
 use crate::shell_style::focus::{self, Kind};
-use crate::shell_style::{frame_2, layout, radius, space, ui_font};
+use crate::shell_style::{frame_2, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 
 const PICKER_W: f32 = 216.0;
@@ -199,7 +199,7 @@ impl Editor {
         self.color_picker.open.as_ref().and_then(|o| o.bounds.get())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn color_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.color_picker.open.is_some() && self.color_input.read(cx).is_focused(window)
     }
@@ -819,6 +819,7 @@ pub(crate) fn try_step(
 mod tests {
     use super::*;
     use crate::floating;
+    use crate::shell_style::layout;
     use gpui::point;
 
     const EDGE_MARGIN: f32 = layout::POPUP_CLAMP_MARGIN;

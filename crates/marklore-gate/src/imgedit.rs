@@ -733,7 +733,6 @@ impl Editor {
             .map(|s| live_shown(s, &self.list, self.style.dpr))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn shown_images(&self) -> Vec<ShownImage> {
         self.img_edit
             .shown
@@ -1931,7 +1930,6 @@ fn image_bar_click(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,
@@ -2172,7 +2170,7 @@ impl Editor {
     }
 
     /// For the step runner: the image layout state.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn image_layout_state(&self) -> String {
         let sel = self.selected_image();
         let bar = self.img_edit.bar.get();
@@ -2188,7 +2186,7 @@ impl Editor {
     }
 
     /// For the step runner: the bar of the selected image, as last drawn.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn img_edit_bar(&self) -> Option<Bounds<Pixels>> {
         match (self.img_edit.bar.get(), self.img_edit.layout_bar.get()) {
             (Some(outer), Some(lr)) => Some(Bounds::new(
@@ -2262,7 +2260,7 @@ impl Editor {
     }
 
     /// For the step runner: where a handle of the selected image is.
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn image_handle_center(&self, right: bool) -> Option<Point<Pixels>> {
         let sel = self.selected_image()?;
         Some(handles(sel.bounds)[usize::from(right)].center())
@@ -2373,6 +2371,7 @@ fn near_image_side(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<bool> {
         None
     }
 }
+#[cfg(feature = "shot")]
 fn fmt_bounds(b: Bounds<Pixels>) -> String {
     format!("{:.0},{:.0},{:.0}x{:.0}", f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height))
 }
@@ -2413,6 +2412,49 @@ pub(crate) fn paint_image_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn raw_identity_across_image_and_column_resizes() {
+        let rows = include!("../../marklore-core/tests/fixtures/rules/raw-identity.rs");
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|w, cx| {
+            for &(op, left, cut, right, _, from, to) in rows {
+                if !matches!(op, "image" | "columns") {
+                    continue;
+                }
+                let note = format!("{left}{cut}{right}");
+                let editor = crate::editor::state_tests::test_editor("layout.md".into(), &note, cx);
+                editor.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let p = TextPath::top(0);
+                    if op == "columns" {
+                        // While editing HTML locally it can still be a raw block.
+                        let raw = Block::raw(note.as_str(), marklore_core::RawKind::Html);
+                        e.replace_doc(marklore_core::Document::from_blocks(vec![raw]));
+                    }
+                    e.toggle_html_details(&p, from, false, cx);
+                    let code = |e: &Editor| {
+                        let texts = e.doc.raw_texts(&p).unwrap();
+                        let slot = texts.in_order()
+                            .find(|(_, t)| t.kind == marklore_core::rawview::HtmlSlotKind::Code).unwrap().0;
+                        marklore_core::Document::raw_html_path(&p, slot)
+                    };
+                    let card = code(e);
+                    assert!(e.set_code_wrapped(&card, false));
+                    if op == "columns" {
+                        let edit = imglayout::set_column_shares(&e.doc, 0, 0, [65.0, 35.0]);
+                        assert!(e.apply_image_layout(edit, cx));
+                    } else {
+                        let at = ImagePlace { line: TextPath::top(1), index: 0 };
+                        assert!(e.resize_image(at, Some("50%".into()), cx));
+                    }
+                    assert!(e.doc.html_details_is_open(&p, to.unwrap(), false));
+                    assert!(!e.is_code_wrapped(&code(e)));
+                });
+            }
+        });
+    }
 
     #[cfg(feature = "shot")]
     #[test]

@@ -398,7 +398,6 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
 
         /// `listed`: what the page lists above this index already; `above`: also what the rows
         /// above this one in the index lead to, which the folders under them leave out.
-        #[allow(clippy::too_many_arguments)]
         fn emit_scan_entry(
             ctx: &mut BuildCtx<'_>,
             sub_scan: &IndexScan,
@@ -693,7 +692,6 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             }
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn emit_tree_child(
             ctx: &mut BuildCtx<'_>,
             child: &FolderChild,
@@ -834,7 +832,6 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         }
 
         /// The rows of an open folder's own contents.
-        #[allow(clippy::too_many_arguments)]
         fn emit_sub_rows(
             ctx: &mut BuildCtx<'_>,
             res: &ResolvedSub,
@@ -2185,7 +2182,6 @@ pub(super) fn remap_scroll_top_after_placeholder(
     ListOffset { item_ix: target_ix.unwrap_or_else(|| saved_top.item_ix.min(new_slots.len().saturating_sub(1))), offset_in_item: saved_top.offset_in_item }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn estimate_slot_heights(
     slots: &[IndexSlot],
     doc: Option<&Document>,

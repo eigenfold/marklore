@@ -57,7 +57,7 @@ impl RepairDialogFocus {
         )
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Remove => "remove",
@@ -155,7 +155,7 @@ pub(super) fn render_repair_dialog_card(
             let row_cb = actions.on_select_or_relocate.clone();
             let (peek_row, peek_lit) = peeks.next().flatten().map_or((None, false), |(r, lit)| (Some(r), lit));
             let watch_cb = actions.on_watch_peek.clone();
-            let mut row = div()
+            let row = div()
                 .id(("repair-cand", ix))
                 .children(crate::dialog::focus_target(is_sel))
                 .relative()
@@ -202,9 +202,9 @@ pub(super) fn render_repair_dialog_card(
                         .child(cand.reason.label()),
                 );
             #[cfg(feature = "shot")]
-            {
+            let row = {
                 let rb = dlg.row_bounds.clone();
-                row = row.child(
+                row.child(
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, _, _, _| {
@@ -215,8 +215,8 @@ pub(super) fn render_repair_dialog_card(
                     )
                     .absolute()
                     .inset_0(),
-                );
-            }
+                )
+            };
             list = list.child(row);
         }
         list = list.child(crate::smooth_scroll::wheel_for_handle(

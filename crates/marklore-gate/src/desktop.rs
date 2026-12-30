@@ -29,11 +29,10 @@ pub(crate) use login::{BACKGROUND_ARG, LoginStatus};
 #[path = "desktop_portable.rs"]
 mod portable;
 #[cfg(test)]
-pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, resolve_mcp_env_dir};
+pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, RetryChoice, resolve_mcp_env_dir};
 pub(crate) use portable::{
-    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, RetryChoice,
-    StartupBlock, documents_dir, exe_dir, info as data_dir_info, init as init_data,
-    path as data_path,
+    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, documents_dir,
+    exe_dir, info as data_dir_info, init as init_data, path as data_path,
 };
 
 #[path = "desktop_startup.rs"]
@@ -299,7 +298,6 @@ mod win_pipe {
         ) -> i32;
         fn FlushFileBuffers(h_file: Handle) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
-        fn GetLastError() -> u32;
     }
 
     #[link(name = "user32")]
@@ -307,8 +305,11 @@ mod win_pipe {
         fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
     }
 
+    fn last_error() -> u32 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+    }
+
     struct SendHandle(Handle);
-    unsafe impl Send for SendHandle {}
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -320,15 +321,9 @@ mod win_pipe {
         let mut off = 0;
         while off < buf.len() {
             let mut got: u32 = 0;
-            let ok = unsafe {
-                ReadFile(
-                    h,
-                    buf[off..].as_mut_ptr(),
-                    (buf.len() - off) as u32,
-                    &mut got,
-                    null_mut(),
-                )
-            };
+            let want = (buf.len() - off).min(u32::MAX as usize) as u32;
+            // SAFETY: `h` is an open synchronous pipe handle; `buf[off..]` has at least `want` writable bytes and `&mut got` is valid.
+            let ok = unsafe { ReadFile(h, buf[off..].as_mut_ptr(), want, &mut got, null_mut()) };
             if ok == 0 || got == 0 {
                 return false;
             }
@@ -341,15 +336,9 @@ mod win_pipe {
         let mut off = 0;
         while off < buf.len() {
             let mut put: u32 = 0;
-            let ok = unsafe {
-                WriteFile(
-                    h,
-                    buf[off..].as_ptr(),
-                    (buf.len() - off) as u32,
-                    &mut put,
-                    null_mut(),
-                )
-            };
+            let want = (buf.len() - off).min(u32::MAX as usize) as u32;
+            // SAFETY: `h` is an open synchronous pipe handle; `buf[off..]` has at least `want` readable bytes and `&mut put` is valid.
+            let ok = unsafe { WriteFile(h, buf[off..].as_ptr(), want, &mut put, null_mut()) };
             if ok == 0 || put == 0 {
                 return false;
             }
@@ -360,57 +349,39 @@ mod win_pipe {
 
     fn create_server_pipe(target: &str) -> Result<Handle, u32> {
         let w = wide(target);
+        // SAFETY: `w` is NUL-terminated UTF-16 outliving the call; security attributes pointer is null.
         let h = unsafe {
             CreateNamedPipeW(
-                w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
-                MAX_HANDOFF_BYTES as u32,
-                MAX_HANDOFF_BYTES as u32,
-                PIPE_TIMEOUT_MS,
-                null_mut(),
+                w.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1,
+                MAX_HANDOFF_BYTES as u32, MAX_HANDOFF_BYTES as u32, PIPE_TIMEOUT_MS, null_mut(),
             )
         };
-        if h == INVALID_HANDLE_VALUE || h == 0 {
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(h)
-        }
+        if h == INVALID_HANDLE_VALUE || h == 0 { Err(last_error()) } else { Ok(h) }
     }
 
     fn send_to_existing(target: &str, frame: &[u8], wait_ack: bool) -> Result<(), u32> {
         let w = wide(target);
         for _ in 0..5 {
-            let h = unsafe {
-                CreateFileW(
-                    w.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    0,
-                    null(),
-                    OPEN_EXISTING,
-                    0,
-                    0,
-                )
-            };
+            // SAFETY: `w` is NUL-terminated UTF-16 outliving the call; security attributes pointer is null.
+            let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING, 0, 0) };
             if h != INVALID_HANDLE_VALUE && h != 0 {
                 let wrote = write_all(h, frame);
-                unsafe {
-                    FlushFileBuffers(h);
-                }
+                // SAFETY: `h` is an open pipe handle from `CreateFileW`.
+                unsafe { FlushFileBuffers(h); }
                 let acked = if wait_ack && wrote {
                     let mut ack = [0u8; 2];
                     read_exact(h, &mut ack) && &ack == b"OK"
                 } else {
                     wrote
                 };
-                unsafe {
-                    CloseHandle(h);
-                }
+                // SAFETY: `h` is an owned pipe handle, closed once before returning.
+                unsafe { CloseHandle(h); }
                 return if acked { Ok(()) } else { Err(0) };
             }
-            let err = unsafe { GetLastError() };
+            let err = last_error();
             if err == ERROR_PIPE_BUSY {
+                // SAFETY: `w` is NUL-terminated UTF-16 outliving the call.
                 let waited = unsafe { WaitNamedPipeW(w.as_ptr(), PIPE_TIMEOUT_MS) };
                 if waited != 0 {
                     continue;
@@ -424,15 +395,14 @@ mod win_pipe {
     fn run_listener(pipe: SendHandle, stop: Arc<AtomicBool>, inbox: HandoffInbox) {
         let h = pipe.0;
         while !stop.load(Ordering::Acquire) {
-            let connected = unsafe { ConnectNamedPipe(h, null_mut()) } != 0
-                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            // SAFETY: `h` is the listener's open synchronous server pipe handle; overlapped pointer is null.
+            let connected = unsafe { ConnectNamedPipe(h, null_mut()) } != 0 || last_error() == ERROR_PIPE_CONNECTED;
             if !connected {
                 break;
             }
             if stop.load(Ordering::Acquire) {
-                unsafe {
-                    DisconnectNamedPipe(h);
-                }
+                // SAFETY: `h` is the connected server pipe handle owned by this listener.
+                unsafe { DisconnectNamedPipe(h); }
                 break;
             }
             let mut len_buf = [0u8; 4];
@@ -441,22 +411,19 @@ mod win_pipe {
                     let mut payload = vec![0u8; len];
                     if read_exact(h, &mut payload) {
                         let _ = write_all(h, b"OK");
-                        unsafe {
-                            FlushFileBuffers(h);
-                        }
+                        // SAFETY: `h` is the connected server pipe handle owned by this listener.
+                        unsafe { FlushFileBuffers(h); }
                         if let Some((cwd, raw_args)) = decode_handoff(&payload) {
                             inbox.push(resolve_handoff(&cwd, &raw_args));
                         }
                     }
                 }
             }
-            unsafe {
-                DisconnectNamedPipe(h);
-            }
+            // SAFETY: `h` is the connected server pipe handle owned by this listener.
+            unsafe { DisconnectNamedPipe(h); }
         }
-        unsafe {
-            CloseHandle(h);
-        }
+        // SAFETY: `h` is uniquely owned by this listener thread and closed once on exit.
+        unsafe { CloseHandle(h); }
     }
 
     pub fn try_acquire(pipe_name: &str, cwd: &Path, background: bool, paths: &[PathBuf]) -> SingleInstance {
@@ -469,9 +436,8 @@ mod win_pipe {
             return SingleInstance::Contended;
         }
         if should_show_on_second_instance(background, paths) {
-            unsafe {
-                AllowSetForegroundWindow(ASFW_ANY);
-            }
+            // SAFETY: `AllowSetForegroundWindow` takes only a process ID flag and no pointers.
+            unsafe { AllowSetForegroundWindow(ASFW_ANY); }
         }
         let encoded = encode_handoff_args(background, paths);
         let frame = encode_handoff(cwd, &encoded);
@@ -992,6 +958,7 @@ pub fn legacy_unregister_ops() -> Vec<RegOp> {
     ops
 }
 
+#[cfg(any(feature = "shot", test))]
 pub fn unregister_ops() -> Vec<RegOp> {
     let mut ops = vec![
         RegOp::DeleteTree {
@@ -1042,6 +1009,7 @@ pub trait DesktopOs {
     fn launch_open_as(&mut self, sample_path: &Path) -> Result<(), String>;
     fn set_jump_list(&mut self, app_id: &str, category: &str, items: &[JumpListItem]) -> Result<(), String>;
     fn clear_jump_list(&mut self, app_id: &str) -> Result<(), String>;
+    #[cfg(any(feature = "shot", test))]
     fn format_log(&self) -> Vec<String> {
         Vec::new()
     }
@@ -1074,6 +1042,7 @@ impl RecordingOs {
         name.unwrap_or("").to_string()
     }
 
+    #[cfg(any(feature = "shot", test))]
     fn format_reg_op(op: &RegOp) -> String {
         match op {
             RegOp::Set { key, name, kind, data } => {
@@ -1203,6 +1172,7 @@ impl DesktopOs for RecordingOs {
         Ok(())
     }
 
+    #[cfg(any(feature = "shot", test))]
     fn format_log(&self) -> Vec<String> {
         self.ops
             .iter()
@@ -1231,9 +1201,10 @@ impl DesktopOs for RecordingOs {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 struct UnsupportedOs;
 
+#[cfg(not(windows))]
 impl DesktopOs for UnsupportedOs {
     fn is_supported(&self) -> bool {
         false
@@ -1380,6 +1351,14 @@ mod win_os {
         key.strip_prefix(r"HKCU\")
     }
 
+    struct RegKey(HKey);
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            // SAFETY: `RegKey` only wraps a non-null HKEY opened by `RegCreateKeyExW` or `RegOpenKeyExW`, closed once on drop.
+            unsafe { RegCloseKey(self.0); }
+        }
+    }
+
     pub struct WinOs;
 
     impl DesktopOs for WinOs {
@@ -1396,6 +1375,7 @@ mod win_os {
                 dw_platform_id: 0,
                 sz_csd_version: [0; 128],
             };
+            // SAFETY: `info` matches `OSVERSIONINFOW` with `dw_os_version_info_size` set to its exact byte size.
             let rc = unsafe { RtlGetVersion(&mut info) };
             if rc == 0 { info.dw_build_number } else { 0 }
         }
@@ -1404,35 +1384,23 @@ mod win_os {
             let sub = hkcu_subkey(key).ok_or_else(|| tf!("不支持的注册表根键：{key}", key => key))?;
             let w_sub = wide(sub);
             let mut hkey: HKey = null_mut();
+            // SAFETY: `w_sub` is NUL-terminated UTF-16 outliving the call; optional pointers are null.
             let rc = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    w_sub.as_ptr(),
-                    0,
-                    null(),
-                    0,
-                    KEY_WRITE,
-                    null_mut(),
-                    &mut hkey,
-                    null_mut(),
-                )
+                RegCreateKeyExW(HKEY_CURRENT_USER, w_sub.as_ptr(), 0, null(), 0, KEY_WRITE, null_mut(), &mut hkey, null_mut())
             };
             if rc != ERROR_SUCCESS {
                 return Err(tf!("写入注册表键失败（{rc}）：{key}", rc => rc, key => key));
             }
+            let hkey = RegKey(hkey);
             let w_name = name.map(wide);
             let name_ptr = w_name.as_ref().map_or(null(), |w| w.as_ptr());
-            let set_rc = match kind {
-                RegValueKind::RegSz => {
-                    let w_data = wide(data);
-                    let bytes = (w_data.len() * 2) as u32;
-                    unsafe { RegSetValueExW(hkey, name_ptr, 0, REG_SZ, w_data.as_ptr().cast::<u8>(), bytes) }
-                }
-                RegValueKind::RegNone => unsafe { RegSetValueExW(hkey, name_ptr, 0, REG_NONE, null(), 0) },
+            let w_data = matches!(kind, RegValueKind::RegSz).then(|| wide(data));
+            let (reg_type, data_ptr, bytes) = match &w_data {
+                Some(w) => (REG_SZ, w.as_ptr().cast::<u8>(), (w.len() * 2) as u32),
+                None => (REG_NONE, null(), 0),
             };
-            unsafe {
-                RegCloseKey(hkey);
-            }
+            // SAFETY: `hkey.0` stays open; `name_ptr` is null or NUL-terminated UTF-16; `data_ptr` holds `bytes` bytes (or null with 0).
+            let set_rc = unsafe { RegSetValueExW(hkey.0, name_ptr, 0, reg_type, data_ptr, bytes) };
             if set_rc != ERROR_SUCCESS {
                 return Err(tf!("写入注册表值失败（{set_rc}）：{key}", set_rc => set_rc, key => key));
             }
@@ -1443,64 +1411,51 @@ mod win_os {
             let Some(sub) = hkcu_subkey(key) else { return };
             let w_sub = wide(sub);
             let mut hkey: HKey = null_mut();
+            // SAFETY: `w_sub` is NUL-terminated UTF-16 outliving the call; `&mut hkey` is valid.
             if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w_sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) } == ERROR_SUCCESS {
+                let hkey = RegKey(hkey);
                 let w_name = wide(name);
-                unsafe {
-                    RegDeleteValueW(hkey, w_name.as_ptr());
-                    RegCloseKey(hkey);
-                }
+                // SAFETY: `hkey.0` stays open; `w_name` is NUL-terminated UTF-16 outliving the call.
+                unsafe { RegDeleteValueW(hkey.0, w_name.as_ptr()); }
             }
         }
 
         fn reg_delete_tree(&mut self, key: &str) {
             let Some(sub) = hkcu_subkey(key) else { return };
             let w_sub = wide(sub);
-            unsafe {
-                RegDeleteTreeW(HKEY_CURRENT_USER, w_sub.as_ptr());
-            }
+            // SAFETY: `w_sub` is NUL-terminated UTF-16 outliving the call; `HKEY_CURRENT_USER` is a predefined root handle.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w_sub.as_ptr()); }
         }
 
         fn reg_delete_key_if_empty(&mut self, key: &str) {
             let Some(sub) = hkcu_subkey(key) else { return };
             let w_sub = wide(sub);
-            unsafe {
-                RegDeleteKeyW(HKEY_CURRENT_USER, w_sub.as_ptr());
-            }
+            // SAFETY: `w_sub` is NUL-terminated UTF-16 outliving the call; `HKEY_CURRENT_USER` is a predefined root handle.
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, w_sub.as_ptr()); }
         }
 
         fn reg_query_sz(&self, key: &str, name: Option<&str>) -> Option<String> {
             let sub = hkcu_subkey(key)?;
             let w_sub = wide(sub);
             let mut hkey: HKey = null_mut();
+            // SAFETY: `w_sub` is NUL-terminated UTF-16 outliving the call; `&mut hkey` is valid.
             if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w_sub.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS {
                 return None;
             }
+            let hkey = RegKey(hkey);
             let w_name = name.map(wide);
             let name_ptr = w_name.as_ref().map_or(null(), |w| w.as_ptr());
             let mut kind: u32 = 0;
             let mut byte_len: u32 = 0;
-            let rc1 = unsafe { RegQueryValueExW(hkey, name_ptr, null_mut(), &mut kind, null_mut(), &mut byte_len) };
+            // SAFETY: `hkey.0` stays open; null data buffer queries required byte length for `name_ptr`.
+            let rc1 = unsafe { RegQueryValueExW(hkey.0, name_ptr, null_mut(), &mut kind, null_mut(), &mut byte_len) };
             if rc1 != ERROR_SUCCESS || kind != REG_SZ || byte_len == 0 {
-                unsafe {
-                    RegCloseKey(hkey);
-                }
                 return None;
             }
             let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-            let mut actual = byte_len;
-            let rc2 = unsafe {
-                RegQueryValueExW(
-                    hkey,
-                    name_ptr,
-                    null_mut(),
-                    &mut kind,
-                    buf.as_mut_ptr().cast::<u8>(),
-                    &mut actual,
-                )
-            };
-            unsafe {
-                RegCloseKey(hkey);
-            }
+            let mut actual = (buf.len() * 2) as u32;
+            // SAFETY: `hkey.0` stays open; `buf` holds `actual` writable bytes (`buf.len() * 2 >= byte_len`).
+            let rc2 = unsafe { RegQueryValueExW(hkey.0, name_ptr, null_mut(), &mut kind, buf.as_mut_ptr().cast::<u8>(), &mut actual) };
             if rc2 != ERROR_SUCCESS {
                 return None;
             }
@@ -1513,41 +1468,32 @@ mod win_os {
         fn startup_approval(&self) -> Option<u8> {
             let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
             let mut key = null_mut();
+            // SAFETY: `sub` is NUL-terminated UTF-16 outliving the call; `&mut key` is valid.
             if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut key) } != ERROR_SUCCESS {
                 return None;
             }
+            let key = RegKey(key);
             let name = wide(APPLICATION_NAME);
             let mut kind = 0;
             let mut value = [0u8; 12];
             let mut len = value.len() as u32;
-            let result = unsafe {
-                let result = RegQueryValueExW(
-                    key, name.as_ptr(), null_mut(), &mut kind, value.as_mut_ptr(), &mut len,
-                );
-                RegCloseKey(key);
-                result
-            };
+            // SAFETY: `key.0` stays open; `name` is NUL-terminated UTF-16; `value` holds `len` (12) writable bytes.
+            let result = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null_mut(), &mut kind, value.as_mut_ptr(), &mut len) };
             (result == ERROR_SUCCESS && kind == REG_BINARY && len > 0).then_some(value[0])
         }
 
         fn notify_assoc_changed(&mut self) {
-            unsafe {
-                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null(), null());
-            }
+            // SAFETY: `SHCNE_ASSOCCHANGED` with `SHCNF_IDLIST` takes null item pointers.
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null(), null()); }
         }
 
         fn open_external_uri(&mut self, uri: &str) -> Result<(), String> {
             let checked = validate_external_uri(uri)?;
             let op = wide("open");
             let file = wide(checked);
-            let rc = unsafe {
-                ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL)
-            } as usize;
-            if rc > 32 {
-                Ok(())
-            } else {
-                Err(tf!("打开系统设置失败（{rc}）", rc => rc))
-            }
+            // SAFETY: `op` and `file` are NUL-terminated UTF-16 buffers outliving the call; optional pointers are null.
+            let rc = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize;
+            if rc > 32 { Ok(()) } else { Err(tf!("打开系统设置失败（{rc}）", rc => rc)) }
         }
 
         fn launch_open_as(&mut self, sample_path: &Path) -> Result<(), String> {
@@ -1561,14 +1507,9 @@ mod win_os {
             param.push(0);
             let op = wide("open");
             let file: Vec<u16> = rundll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let rc = unsafe {
-                ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), param.as_ptr(), null(), SW_SHOWNORMAL)
-            } as usize;
-            if rc > 32 {
-                Ok(())
-            } else {
-                Err(tf!("启动默认应用选择器失败（{rc}）", rc => rc))
-            }
+            // SAFETY: `op`, `file`, and `param` are NUL-terminated UTF-16 buffers outliving the call; directory pointer is null.
+            let rc = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), param.as_ptr(), null(), SW_SHOWNORMAL) } as usize;
+            if rc > 32 { Ok(()) } else { Err(tf!("启动默认应用选择器失败（{rc}）", rc => rc)) }
         }
 
         fn set_jump_list(&mut self, app_id: &str, category: &str, items: &[JumpListItem]) -> Result<(), String> {
@@ -1677,6 +1618,7 @@ mod win_jumplist {
 
     impl ComGuard {
         fn init() -> Result<Self, String> {
+            // SAFETY: Called once on the caller's thread; `pv_reserved` must be null.
             let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
             if hr == 0 || hr == 1 {
                 Ok(Self(true))
@@ -1691,9 +1633,8 @@ mod win_jumplist {
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.0 {
-                unsafe {
-                    CoUninitialize();
-                }
+                // SAFETY: Paired with a succeeding `CoInitializeEx` on the same thread.
+                unsafe { CoUninitialize(); }
             }
         }
     }
@@ -1714,6 +1655,7 @@ mod win_jumplist {
         }
 
         unsafe fn vtable_slot(&self, slot: usize) -> *const c_void {
+            // SAFETY: Caller guarantees `self.0` is a live COM interface pointer whose vtable has at least `slot + 1` entries.
             unsafe {
                 let vtbl = *(self.0 as *const *const *const c_void);
                 *vtbl.add(slot)
@@ -1721,23 +1663,24 @@ mod win_jumplist {
         }
 
         fn query_interface(&self, iid: &Guid) -> Result<ComPtr, HResult> {
+            if self.0.is_null() {
+                return Err(0x8000_4003u32 as i32); // E_POINTER
+            }
             let mut out = ComPtr::null();
+            // SAFETY: `self.0` is a non-null live COM interface pointer; `IUnknown::QueryInterface` is vtable slot 0.
             let hr = unsafe {
                 let f: extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult =
                     std::mem::transmute(self.vtable_slot(0));
                 f(self.0, iid, out.out_ptr())
             };
-            if hr >= 0 && !out.0.is_null() {
-                Ok(out)
-            } else {
-                Err(hr)
-            }
+            if hr >= 0 && !out.0.is_null() { Ok(out) } else { Err(hr) }
         }
     }
 
     impl Drop for ComPtr {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned COM interface pointer; `IUnknown::Release` is vtable slot 2.
                 unsafe {
                     let f: extern "system" fn(*mut c_void) -> u32 =
                         std::mem::transmute(self.vtable_slot(2));
@@ -1757,6 +1700,7 @@ mod win_jumplist {
 
     fn create_instance(clsid: &Guid, iid: &Guid, what: &str) -> Result<ComPtr, String> {
         let mut ptr = ComPtr::null();
+        // SAFETY: COM is initialized by `ComGuard`; callers pass matching CLSID and IID for `ptr`.
         let hr = unsafe {
             CoCreateInstance(clsid, null_mut(), CLSCTX_INPROC_SERVER, iid, ptr.out_ptr())
         };
@@ -1769,9 +1713,8 @@ mod win_jumplist {
 
     pub fn set_app_user_model_id(app_id: &str) {
         let w = wide_str(app_id);
-        unsafe {
-            let _ = SetCurrentProcessExplicitAppUserModelID(w.as_ptr());
-        }
+        // SAFETY: `w` is NUL-terminated UTF-16 outliving the call.
+        unsafe { let _ = SetCurrentProcessExplicitAppUserModelID(w.as_ptr()); }
     }
 
     fn make_shell_link(item: &JumpListItem) -> Result<ComPtr, String> {
@@ -1781,6 +1724,8 @@ mod win_jumplist {
         let w_desc = wide_str(&item.description);
         let w_icon = wide_str(&item.icon_path);
         let w_title = wide_str(&item.title);
+        // SAFETY: `link` is a live `IShellLinkW` (slots 20 `SetPath`, 11 `SetArguments`, 7 `SetDescription`,
+        // 17 `SetIconLocation`); all wide string buffers are NUL-terminated and outlive the calls.
         unsafe {
             let set_path: extern "system" fn(*mut c_void, *const u16) -> HResult =
                 std::mem::transmute(link.vtable_slot(20));
@@ -1809,6 +1754,8 @@ mod win_jumplist {
             pwsz_val: w_title.as_ptr(),
             pad: 0,
         };
+        // SAFETY: `store` is a live `IPropertyStore` (slots 6 `SetValue`, 7 `Commit`); `pv` borrows
+        // NUL-terminated `w_title` and matches `PROPVARIANT` layout for `VT_LPWSTR`, outliving the calls.
         unsafe {
             let set_val: extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> HResult =
                 std::mem::transmute(store.vtable_slot(6));
@@ -1830,14 +1777,15 @@ mod win_jumplist {
         )?;
         let w_app = wide_str(app_id);
         let w_cat = wide_str(category);
+        let mut min_slots: u32 = 0;
+        let mut removed = ComPtr::null();
+        // SAFETY: `dest` is a live `ICustomDestinationList` (slots 3 `SetAppID`, 4 `BeginList`);
+        // `w_app` is NUL-terminated UTF-16 and `removed` receives an owned `IObjectArray`.
         unsafe {
             let set_app_id: extern "system" fn(*mut c_void, *const u16) -> HResult =
                 std::mem::transmute(dest.vtable_slot(3));
             check_hr(set_app_id(dest.as_ptr(), w_app.as_ptr()), t("设置跳转列表 AppID 失败"))?;
-        }
-        let mut min_slots: u32 = 0;
-        let mut removed = ComPtr::null();
-        unsafe {
+
             let begin_list: extern "system" fn(*mut c_void, *mut u32, *const Guid, *mut *mut c_void) -> HResult =
                 std::mem::transmute(dest.vtable_slot(4));
             check_hr(
@@ -1860,6 +1808,7 @@ mod win_jumplist {
             };
             for item in &items[..limit] {
                 let link = make_shell_link(item)?;
+                // SAFETY: `coll` is a live `IObjectCollection` (slot 5 `AddObject`); `link` is a live `IShellLinkW`.
                 unsafe {
                     let add_obj: extern "system" fn(*mut c_void, *mut c_void) -> HResult =
                         std::mem::transmute(coll.vtable_slot(5));
@@ -1869,6 +1818,8 @@ mod win_jumplist {
             let array = coll
                 .query_interface(&IID_IOBJECT_ARRAY)
                 .map_err(|hr| tf!("获取跳转列表数组失败（{}）", format!("0x{:08x}", hr as u32)))?;
+            // SAFETY: `dest` is a live `ICustomDestinationList` (slots 5 `AppendCategory`, 8 `CommitList`);
+            // `w_cat` is NUL-terminated UTF-16 and `array` is a live `IObjectArray`.
             unsafe {
                 let append_cat: extern "system" fn(*mut c_void, *const u16, *mut c_void) -> HResult =
                     std::mem::transmute(dest.vtable_slot(5));
@@ -1885,6 +1836,7 @@ mod win_jumplist {
         })();
 
         if res.is_err() {
+            // SAFETY: `dest` is a live `ICustomDestinationList` (slot 11 `AbortList`).
             unsafe {
                 let abort: extern "system" fn(*mut c_void) -> HResult =
                     std::mem::transmute(dest.vtable_slot(11));
@@ -1902,6 +1854,7 @@ mod win_jumplist {
             t("创建跳转列表失败"),
         )?;
         let w_app = wide_str(app_id);
+        // SAFETY: `dest` is a live `ICustomDestinationList` (slot 10 `DeleteList`); `w_app` is NUL-terminated UTF-16.
         unsafe {
             let delete_list: extern "system" fn(*mut c_void, *const u16) -> HResult =
                 std::mem::transmute(dest.vtable_slot(10));
@@ -2509,7 +2462,6 @@ pub struct DesktopState {
     pub status: AssociationStatus,
     last_jump_list: Option<Vec<JumpListItem>>,
     last_jump_list_lang: Option<marklore_core::i18n::Lang>,
-    #[allow(dead_code)]
     pub dry_run: bool,
     #[cfg(windows)]
     native_tray: Option<tray::Tray>,
@@ -2771,6 +2723,7 @@ impl DesktopState {
         Ok(())
     }
 
+    #[cfg(any(feature = "shot", test))]
     pub fn unregister(&mut self) -> Result<(), String> {
         if !self.os.is_supported() {
             return Err(t("仅 Windows 支持文件关联").to_string());
@@ -2849,17 +2802,18 @@ impl DesktopState {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn last_jump_list(&self) -> &[JumpListItem] {
         self.last_jump_list.as_deref().unwrap_or(&[])
     }
 
+    #[cfg(any(feature = "shot", test))]
     pub fn dry_run_log(&self) -> Vec<String> {
         self.os.format_log()
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const TRAY_SETTINGS_LABEL: &str = "系统与更新设置…"; // i18n-key
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -608,7 +608,7 @@ pub(crate) fn fold_duration(distance_px: f32, viewport_h: f32) -> Duration {
 }
 
 /// Curtain folds keep content at full opacity and reveal/hide only via the moving clip edge.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn fold_opacity(_raw_t: f32, _expanding: bool, _start_opacity: f32) -> f32 {
     0.0
 }
@@ -643,10 +643,6 @@ pub(crate) struct FoldFrame {
     pub(crate) target_expanded: bool,
     pub(crate) cur_h: f32,
     pub(crate) cur_opacity: f32,
-    #[allow(dead_code)]
-    pub(crate) raw_t: f32,
-    #[allow(dead_code)]
-    pub(crate) start_opacity: f32,
     pub(crate) need_measure: bool,
     pub(crate) viewport_h: f32,
 }
@@ -678,9 +674,7 @@ struct FoldAnim {
     start_h: f32,
     end_h: f32,
     cur_h: f32,
-    start_opacity: f32,
     cur_opacity: f32,
-    raw_t: f32,
     duration: Duration,
     phase: FoldPhase,
 }
@@ -691,8 +685,6 @@ impl FoldAnim {
             target_expanded: self.target_expanded,
             cur_h: self.cur_h,
             cur_opacity: self.cur_opacity,
-            raw_t: self.raw_t,
-            start_opacity: self.start_opacity,
             need_measure: self.natural_h.is_none(),
             viewport_h: self.viewport_h,
         }
@@ -722,7 +714,6 @@ impl FoldAnim {
         if (end_h - start_h).abs() <= 0.5 || duration.is_zero() {
             self.cur_h = end_h;
             self.cur_opacity = 1.0;
-            self.raw_t = 1.0;
             self.phase = FoldPhase::Done;
         }
     }
@@ -732,7 +723,6 @@ impl FoldAnim {
         match self.phase {
             FoldPhase::Pending(None) => {
                 self.phase = FoldPhase::Pending(Some(tick.seq));
-                self.raw_t = 0.0;
                 false
             }
             FoldPhase::Pending(Some(seq0)) => {
@@ -748,7 +738,6 @@ impl FoldAnim {
                 if elapsed.saturating_add(eps) >= self.duration {
                     self.cur_h = self.end_h;
                     self.cur_opacity = 1.0;
-                    self.raw_t = 1.0;
                     self.phase = FoldPhase::Done;
                     false
                 } else {
@@ -762,7 +751,6 @@ impl FoldAnim {
                 if elapsed.saturating_add(eps) >= self.duration {
                     self.cur_h = self.end_h;
                     self.cur_opacity = 1.0;
-                    self.raw_t = 1.0;
                     self.phase = FoldPhase::Done;
                     false
                 } else {
@@ -776,7 +764,6 @@ impl FoldAnim {
 
     fn eval(&mut self, elapsed: Duration) {
         let raw_t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        self.raw_t = raw_t;
         self.cur_h = mix_number(self.start_h, self.end_h, EASE_GEOMETRY(raw_t));
         self.cur_opacity = 1.0;
     }
@@ -808,7 +795,6 @@ impl OwnerFolds {
         self.last_heights.insert(key, height);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         doc_rev: u64,
@@ -840,7 +826,7 @@ impl OwnerFolds {
             .remove(&key)
             .map(|a| (a.cur_h, a.cur_opacity, a.natural_h))
             .or_else(|| self.just_finished.remove(&key));
-        let (cur_h, start_opacity, natural_h) = if let Some((h, _, nat)) = prior {
+        let (cur_h, cur_opacity, natural_h) = if let Some((h, _, nat)) = prior {
             (h.max(collapsed_h), 1.0, nat.or(known_open_h))
         } else if target_expanded {
             // A fold's rows can reflow (font size, width, reading style) while
@@ -887,9 +873,7 @@ impl OwnerFolds {
                 start_h,
                 end_h,
                 cur_h: start_h,
-                start_opacity,
-                cur_opacity: start_opacity,
-                raw_t: 0.0,
+                cur_opacity,
                 duration,
                 phase: FoldPhase::Pending(None),
             },
@@ -1020,7 +1004,6 @@ pub(crate) fn fold_set_anchor(owner: EntityId, block_ix: usize) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_start(
     owner: EntityId,
     doc_rev: u64,
@@ -1124,7 +1107,7 @@ pub(crate) fn fold_state(owner: EntityId, key: &FoldKey) -> Option<FoldFrame> {
 }
 
 /// A running fold's list row and the row the view stays put on.
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn fold_rows(owner: EntityId, key: &FoldKey) -> Option<(usize, std::ops::Range<usize>, Option<usize>)> {
     FOLD_MOTIONS.with(|m| {
         let map = m.borrow();
@@ -1503,10 +1486,10 @@ impl PartialEq for TintProps {
     }
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(feature = "shot", windows))]
 static LAST_TINT_CHANGE_QPC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-#[cfg(feature = "shot")]
+#[cfg(all(feature = "shot", windows))]
 pub(crate) fn last_tint_change_qpc() -> i64 {
     LAST_TINT_CHANGE_QPC.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -1517,7 +1500,7 @@ pub(crate) struct TintFace {
     pressed: bool,
     last_idle: Hsla,
     tween: Tween<Hsla>,
-    #[cfg(feature = "shot")]
+    #[cfg(all(feature = "shot", windows))]
     last_painted_fill: Option<Hsla>,
 }
 
@@ -1530,7 +1513,7 @@ impl TintFace {
             pressed: false,
             last_idle: idle,
             tween: Tween::new(idle),
-            #[cfg(feature = "shot")]
+            #[cfg(all(feature = "shot", windows))]
             last_painted_fill: Some(idle),
         }
     }
@@ -1791,7 +1774,6 @@ impl RenderOnce for IconButtonTint {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn icon_button_tint(
     element: Stateful<Div>,
     id: &'static str,
@@ -2210,7 +2192,7 @@ pub(crate) fn note_hover_overlay_layer(
     div().absolute().inset_0().child(note_hover_overlay(owner, window, cx)).into_any_element()
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn note_hover_overlay_clip(owner: EntityId) -> Option<Bounds<Pixels>> {
     ACTIVE_OVERLAYS.with(|map| map.borrow().get(&owner)?.store.borrow().last_viewport)
 }

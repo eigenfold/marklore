@@ -316,7 +316,6 @@ pub(crate) fn details_frame(
 /// The blocks of the body of the fold at `path` (its children after the
 /// summary), each drawn by `draw` with its index and its path: all of them, or
 /// as many as are needed to fill `room`. Those `skip` names are left out.
-#[allow(clippy::too_many_arguments)]
 fn body_blocks(
     children: &[Block],
     path: &TextPath,

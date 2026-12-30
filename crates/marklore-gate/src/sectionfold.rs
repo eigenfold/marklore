@@ -1118,7 +1118,6 @@ impl Editor {
                 SectionFoldMotionElement {
                     ed: this.clone(),
                     sec_ix: s,
-                    head: ix,
                     key: sec.key.clone(),
                     frame,
                 }
@@ -1448,7 +1447,6 @@ struct DrawnRail {
     rail_hitbox: Option<Hitbox>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_rail_geoms(
     viewport: Bounds<Pixels>,
     vis: std::ops::Range<usize>,
@@ -2063,7 +2061,6 @@ impl gpui::Render for SectionRailView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_section_rail_line(
     joined: bool,
     bare: bool,
@@ -2114,7 +2111,6 @@ fn build_section_rail_line(
     join
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_section_rail(
     s: usize,
     ix: usize,
@@ -2166,7 +2162,6 @@ fn build_section_rail(
 
 /// Section rails, fold markers, and folded block summaries for the link preview card,
 /// sharing the reader's rail layout and click-to-fold behavior.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview_section_decor(
     sections: &Sections,
     places: &[crate::sections::Place],
@@ -2249,7 +2244,6 @@ pub(crate) fn render_preview_section_decor(
 /// Guide lines, closing `<hr>` bends, and static disclosure markers for
 /// sections strictly inside a moving parent clip, sharing the preview's
 /// per-block rail geometry.
-#[allow(clippy::too_many_arguments)]
 fn render_clip_section_decor(
     sections: &Sections,
     places: &[crate::sections::Place],
@@ -2332,7 +2326,6 @@ fn render_clip_section_decor(
 struct SectionFoldMotionElement {
     ed: Entity<Editor>,
     sec_ix: usize,
-    head: usize,
     key: String,
     frame: motion::FoldFrame,
 }
@@ -2609,22 +2602,13 @@ fn set_outline_state(v: OutlineFoldState) -> bool {
     OUTLINE.with(|o| std::mem::replace(&mut *o.borrow_mut(), v) != v)
 }
 
-/// `(can_expand, can_collapse)` of the active note.
-#[allow(dead_code)]
-pub fn outline_state() -> (bool, bool) {
-    OUTLINE.with(|o| {
-        let s = *o.borrow();
-        (s.can_expand, s.can_collapse)
-    })
-}
-
 /// Fold state of the active note for the outline header buttons and tooltip.
 pub fn outline_fold_state() -> OutlineFoldState {
     OUTLINE.with(|o| *o.borrow())
 }
 
 /// `sections` in scripts: each section, its level, key, blocks, state.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn sections_state(ed: &mut Editor) -> String {
     let map = ed.sections();
     let hidden = ed.hidden_blocks();
@@ -2650,7 +2634,7 @@ pub(crate) fn sections_state(ed: &mut Editor) -> String {
 }
 
 /// Where a section's marker is painted (`click-section` in scripts).
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn marker_point(ed: &mut Editor, s: usize, target: &str) -> Result<gpui::Point<Pixels>, String> {
     let map = ed.sections();
     let sec = map.list.get(s).ok_or_else(|| format!("no section {}", s + 1))?;
@@ -2670,7 +2654,7 @@ pub(crate) fn marker_point(ed: &mut Editor, s: usize, target: &str) -> Result<gp
 }
 
 /// `fold <n>` / `unfold <n>` / `unfold` in scripts.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn script_fold(ed: &mut Editor, fold: bool, arg: &str, cx: &mut Context<Editor>) -> Result<String, String> {
     let map = ed.sections();
     let arg = arg.trim();
@@ -2979,7 +2963,7 @@ mod tests {
         for k in 0..motion::FOLD_BULK_LIMIT {
             src.push_str(&format!("### Child {k}\n\np{k}\n\n"));
         }
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
             cx.set_reduce_motion(false);
             let ed = crate::editor::state_tests::test_editor("Note.md".into(), &src, cx);
@@ -3938,7 +3922,6 @@ mod tests {
                 SectionFoldMotionElement {
                     ed: self.ed.clone(),
                     sec_ix: 0,
-                    head: 0,
                     key,
                     frame,
                 }
@@ -3998,8 +3981,6 @@ mod tests {
                     target_expanded: true,
                     cur_h: 450.0,
                     cur_opacity: 1.0,
-                    raw_t: 0.5,
-                    start_opacity: 1.0,
                     need_measure: false,
                     viewport_h: 700.0,
                 });
@@ -4022,8 +4003,6 @@ mod tests {
                     target_expanded: false,
                     cur_h: 450.0,
                     cur_opacity: 1.0,
-                    raw_t: 0.5,
-                    start_opacity: 1.0,
                     need_measure: false,
                     viewport_h: 700.0,
                 });
@@ -4049,8 +4028,6 @@ mod tests {
                     target_expanded: true,
                     cur_h: 450.0,
                     cur_opacity: 1.0,
-                    raw_t: 0.0,
-                    start_opacity: 1.0,
                     need_measure: true,
                     viewport_h: 700.0,
                 });

@@ -10,15 +10,19 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, MouseButton, Window};
-use marklore_core::export::{ExportError, ExportOptions, ExportResult};
+#[cfg(feature = "shot")]
+use marklore_core::export::{ExportError, ExportResult};
+#[cfg(any(feature = "shot", test))]
+use marklore_core::export::ExportOptions;
 use marklore_core::i18n::{t, tf};
 
-use crate::export::{
-    LiveNote, export_note_to_file, export_note_to_pdf, export_options_for_index_title,
-    pdf_print::find_chromium,
-};
+use crate::export::LiveNote;
+#[cfg(any(feature = "shot", test))]
+use crate::export::export_options_for_index_title;
+#[cfg(feature = "shot")]
+use crate::export::{export_note_to_file, export_note_to_pdf, pdf_print::find_chromium};
 use crate::icons::{Icon, topbar_icon_box};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "shot"))]
 use crate::pdf_save_dialog;
 use crate::shell::Shell;
 
@@ -47,7 +51,7 @@ impl ExportAction {
         }
     }
 
-    #[cfg_attr(not(any(windows, feature = "shot", test)), allow(dead_code))]
+    #[cfg(any(windows, feature = "shot", test))]
     pub(crate) fn dialog_title(self) -> &'static str {
         match self {
             Self::Pdf => t("导出 PDF"),
@@ -86,6 +90,7 @@ impl ExportAction {
         }
     }
 
+    #[cfg(feature = "shot")]
     fn write(
         self,
         markdown: &str,
@@ -217,7 +222,7 @@ pub(super) fn pick_export_folder_scripted(
 
 /// Computes `(default_dir, suggested_filename)` matching Electron `desktop/export.mjs`
 /// and Velotype `src/editor/export.rs`.
-#[cfg_attr(not(any(feature = "shot", test)), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 fn suggested_export_target(note_path: Option<&Path>, action: ExportAction) -> (PathBuf, String) {
     let non_empty = note_path.filter(|p| !p.as_os_str().is_empty());
     let dir = non_empty
@@ -254,6 +259,7 @@ fn single_export_title(note_path: Option<&Path>, raw: &str) -> String {
         .unwrap_or_else(|| "Untitled".to_string())
 }
 
+#[cfg(feature = "shot")]
 fn format_export_toast(action: ExportAction, res: &ExportResult) -> String {
     if res.warnings.is_empty() {
         tf!("已导出 {}", action.extension().to_ascii_uppercase())
@@ -269,6 +275,7 @@ fn format_export_toast(action: ExportAction, res: &ExportResult) -> String {
 /// Builds the Markdown text and fold options for direct single-note export
 /// from the live document (`raw_text` = `ed.note_text()`, including pending
 /// Source edits) and its live fold states.
+#[cfg(any(feature = "shot", test))]
 pub(crate) fn quick_export_payload(
     action: ExportAction,
     doc: &marklore_core::Document,
@@ -291,6 +298,9 @@ pub(crate) fn quick_export_payload(
         (raw_text, options)
     }
 }
+
+/// The folded section headings of each open note, by `path_key`.
+type LiveFolds = std::collections::HashMap<String, std::collections::HashSet<usize>>;
 
 impl Shell {
     pub(crate) fn export_button(cx: &Context<Self>) -> AnyElement {
@@ -317,7 +327,7 @@ impl Shell {
     }
 
     /// `dpr`: the window's live scale (the editor's stored one lags in Source mode).
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn export_via_prompt(&mut self, action: ExportAction, dpr: f32, cx: &mut Context<Self>) {
         if self.exporting {
             self.show_export_toast(t("正在导出，请稍候"), cx);
@@ -472,7 +482,7 @@ impl Shell {
         .detach();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn export_html_to_path(
         &mut self,
         dest: &Path,
@@ -482,7 +492,7 @@ impl Shell {
         self.export_to_path(ExportAction::Html, dest, dpr, cx)
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn export_to_path(
         &mut self,
         action: ExportAction,
@@ -535,14 +545,10 @@ impl Shell {
 
     /// Open notes as they look now, by `path_key`: Markdown with live folds,
     /// and folded section headings.
-    #[allow(clippy::type_complexity)]
     fn collect_live_drafts(
         &self,
         cx: &gpui::App,
-    ) -> (
-        std::collections::HashMap<String, String>,
-        std::collections::HashMap<String, std::collections::HashSet<usize>>,
-    ) {
+    ) -> (std::collections::HashMap<String, String>, LiveFolds) {
         let mut drafts = self.collect_open_drafts(cx);
         let mut folds = std::collections::HashMap::new();
         for (tab, ed) in self

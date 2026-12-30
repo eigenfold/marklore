@@ -37,13 +37,15 @@ use crate::find::SearchEvent;
 use crate::shell::Shell;
 
 pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) use tests::suite::tree_write_test_guard;
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use queue::remap_tabs_for_moves;
 pub(crate) use queue::{
     AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten,
     PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
     enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor,
-    reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves,
+    reload_clean_editor, remap_queued_paths, sync_ai_moves,
 };
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
@@ -495,7 +497,7 @@ pub(super) fn is_menu_entry_enabled(entry: &TreeMenuEntry) -> bool {
     matches!(entry, TreeMenuEntry::Item { disabled: false, .. })
 }
 
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(any(feature = "shot", test))]
 pub fn find_tree_menu_entry(entries: &[TreeMenuEntry], name: &str) -> Option<usize> {
     let needle = name.trim();
     let lower = needle.to_ascii_lowercase();
@@ -701,7 +703,7 @@ impl PickFolderFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Input => "input",
@@ -732,7 +734,7 @@ impl AskLinksFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Children => "children",
@@ -768,7 +770,7 @@ impl AskUnifyFocus {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Deep => "deep",
@@ -789,7 +791,7 @@ impl PickIndexIssueFocus {
         })
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Cancel => "cancel",
@@ -822,7 +824,7 @@ impl AskIndexRepairFocus {
         )
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Remove => "remove",
@@ -1742,7 +1744,7 @@ impl Shell {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn enqueue_save_as_to(
         &mut self,
         ix: usize,
@@ -1758,7 +1760,6 @@ impl Shell {
         self.save_as_picked(ix, chosen, picker_overwrite, after, focus, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_as_picked(
         &mut self,
         ix: usize,
@@ -2641,7 +2642,7 @@ impl Shell {
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
-        let (
+        let crate::tabs::DraftsPatched {
             patched_count,
             patched_links,
             mut skipped_conflicts,
@@ -2650,7 +2651,7 @@ impl Shell {
             mut updated_keys,
             mut lazy_changed,
             mut applied_edits,
-        ) = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
+        } = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
         let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
             .disk_rewrites
             .iter()
@@ -2824,7 +2825,6 @@ impl Shell {
         queue::pump_tree_op_queue(self, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rename_from_index(
         &mut self,
         editor_id: gpui::EntityId,

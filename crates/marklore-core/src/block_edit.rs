@@ -526,7 +526,7 @@ impl Document {
             let mut code = before_closer.clone();
             code.push_str(fence.closer.map_or(fence.markup, |(line, _)| line));
             if let Block::Raw { source, .. } = &mut self.blocks[path.block].block {
-                *source = code;
+                crate::edit::replace_source(source, None, &code, None);
             }
         } else if let Block::Raw { source, kind: RawKind::Table, .. } = &mut block {
             // The closer's final line break can be outside the block's save range.

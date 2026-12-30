@@ -13,9 +13,11 @@ use marklore_core::BlockId;
 use marklore_core::edit::TextPath;
 
 use super::{
-    Compiled, FitInputs, HOST_PAD, Lookup, Outcome, STORE, Waiter, inline_crop, lookup_compiled,
-    paint_diagram, record_host_width, record_paint_state, request_compile,
+    Compiled, FitInputs, HOST_PAD, STORE, Waiter, inline_crop, paint_diagram, record_host_width,
+    record_paint_state, request_compile,
 };
+#[cfg(feature = "shot")]
+use super::{Outcome, known_or_text};
 use crate::diagram::{self, CompileKey, Fit};
 use crate::editor::Editor;
 use crate::icons::Icon;
@@ -59,7 +61,7 @@ fn inline_scroll_handle(editor_id: EntityId, id: BlockId) -> gpui::ScrollHandle 
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn inline_scroll_x(editor_id: EntityId, id: BlockId) -> Pixels {
     -inline_scroll_handle(editor_id, id).offset().x
 }
@@ -171,7 +173,6 @@ pub(super) fn icon_button(
 /// toolbar; `.diagram-host`: paper, 12 px padding, centred), as a figure.
 /// In Read (`editable` false) the source is not offered: the caret cannot
 /// leave it there, so the figure would stay as code.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn diagram_card(
     this: &Entity<Editor>,
     doc_rev: u64,
@@ -340,7 +341,6 @@ pub(super) fn figure_frame(fit: Fit, paint: impl FnOnce(Bounds<Pixels>, &mut Win
 /// exact fitted size when known or a stable line-based estimate, painted in
 /// the theme's diagram paper colour with no text or spinner. Painting it
 /// starts the compile; `waiter` is who draws again when it is done.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pending_frame(
     key: CompileKey,
     raw: Arc<str>,
@@ -367,7 +367,6 @@ pub(super) fn pending_frame(
 
 /// `frame` in the `mermaid` code card's body, with `buttons` over its top
 /// right.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn host_card(
     id: gpui::ElementId,
     editor: Option<Entity<Editor>>,
@@ -432,7 +431,17 @@ pub(super) fn host_card(
             });
         });
     }
-    crate::rawdraw::render_code_card(id, editor, path, Some("mermaid"), copy_source, zoom, body.into_any_element(), style)
+    crate::rawdraw::render_code_card(
+        id,
+        editor,
+        #[cfg(feature = "shot")]
+        path,
+        Some("mermaid"),
+        copy_source,
+        zoom,
+        body.into_any_element(),
+        style,
+    )
 }
 
 /// The figure's card that lifts under the pointer and shows its buttons
@@ -495,7 +504,6 @@ impl RenderOnce for DiagramHoverCard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn hover_card(
     id: SharedString,
     group: &'static str,
@@ -579,9 +587,12 @@ pub(crate) fn diagram_ctrl_wheel_step(
     let takes_plain = diagram_takes_scroll(&bodies, body_b.center(), false);
     let fit_scale = ent.read(cx).diagram_info_inputs(n)
         .ok()
-        .and_then(|(src, fpx, iw, vh, _)| match lookup_compiled(&src, fpx, iw) {
-            Lookup::Ready(Outcome::Drawn(c)) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
-            _ => None,
+        .and_then(|(src, fpx, iw, vh, _)| {
+            let key = CompileKey::new(&src, crate::theme::current(), fpx, iw);
+            match known_or_text(key, &src) {
+                Some(Ok(Outcome::Drawn(c))) => Some(diagram::fit(c.width, c.height, iw, vh, fpx).scale),
+                _ => None,
+            }
         })
         .unwrap_or(1.0);
     inline_zoom_step(ent, path, fit_scale, dir, cx);

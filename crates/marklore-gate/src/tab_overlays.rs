@@ -681,6 +681,7 @@ impl TabMenuView {
         })
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn state(&self) -> (Option<usize>, usize) {
         (self.selected, self.color_index)
     }

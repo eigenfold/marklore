@@ -71,7 +71,7 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
         this_ed.undo.sync_span(&this_ed.doc, 0, before_len, new_len, this_ed.doc_rev());
-        this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev());
+        this_ed.undo.init_shadow(&this_ed.doc, this_ed.doc_rev());
         this_ed.note_outline_touch(0, before_len, new_len);
     }
     this_ed.refresh_dirty(&next_text);
@@ -710,7 +710,6 @@ pub(super) fn create_missing_entry(this_ed: &mut Editor,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_missing_entry(
     this_ed: &mut Editor,
     made: MissingCreated,

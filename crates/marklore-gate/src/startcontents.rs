@@ -131,7 +131,6 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
         .filter(|t| !t.trim().is_empty());
     if let Some(page) = &listing.index {
         let entries = &page.entries;
-        #[allow(clippy::too_many_arguments)]
         fn build(
             folders: &mut treeops::Listings,
             entry: &IndexListEntry, entries: &[IndexListEntry], folder: &Path,
@@ -291,6 +290,7 @@ pub(crate) enum StartFocus {
 }
 
 impl StartFocus {
+    #[cfg(feature = "shot")]
     fn id_str(&self) -> String {
         match self {
             Self::Action(StartAction::OpenFile) => "action:open".to_string(),
@@ -561,7 +561,6 @@ fn count_descendants(nodes: &[Node]) -> usize {
 /// `listed`: what the rows above lead to, which the folders under them leave out.
 /// `get_folder` gives what is known of a folder's contents and is told whether the folder is
 /// open: only an open one is worth reading.
-#[allow(clippy::too_many_arguments)]
 fn flatten_subtree(
     node: &Node,
     level: usize,
@@ -1558,8 +1557,7 @@ impl StartContents {
         let click_this = this.clone();
         let menu = self.shell_weak.clone().filter(|_| guide.is_some()).zip(row.kind.menu_target());
 
-        #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
-        let mut row_div = indexrow::row_shell(
+        let row_div = indexrow::row_shell(
             SharedString::from(format!("{id_base}:row")),
             SharedString::from(format!("{id_base}:grp")),
             is_folder,
@@ -1619,10 +1617,10 @@ impl StartContents {
         .children(count_el);
 
         #[cfg(feature = "shot")]
-        {
+        let row_div = {
             let map = self.shot_bounds.clone();
             let title = row.title.clone();
-            row_div = row_div.child(
+            row_div.child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, _, _| {
@@ -1631,8 +1629,8 @@ impl StartContents {
                 )
                 .absolute()
                 .inset_0(),
-            );
-        }
+            )
+        };
 
         #[cfg(feature = "shot")]
         let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {

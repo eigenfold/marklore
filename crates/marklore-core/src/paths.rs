@@ -663,7 +663,7 @@ fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Resul
     };
     let mut handle: RawHandle = std::ptr::null_mut();
     let mut io = IoStatusBlock { status: 0, information: 0 };
-    // Every pointer is to a value that outlives the call; `wide` holds the
+    // SAFETY: Every pointer is to a value that outlives the call; `wide` holds the
     // name the UNICODE_STRING counts in bytes, and `dir` stays open.
     let status = unsafe {
         NtCreateFile(
@@ -681,7 +681,7 @@ fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Resul
         )
     };
     if status >= 0 {
-        // A successful open returns a handle the caller owns from now on.
+        // SAFETY: A successful `NtCreateFile` returns a unique open handle owned by the caller.
         Ok(unsafe { std::fs::File::from_raw_handle(handle) })
     } else if status == STATUS_OBJECT_NAME_NOT_FOUND {
         Err(LocalRefusal::Missing)
@@ -717,8 +717,8 @@ fn link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<Optio
     }
     let mut words = vec![0u64; MAX_REPARSE_DATA / 8];
     let mut returned = 0;
-    // The buffer is 8-byte aligned and its size is given in bytes; the handle
-    // was opened for synchronous use, so no OVERLAPPED is needed.
+    // SAFETY: `words` is 8-byte aligned and its size is given in bytes; `link` stays open
+    // and was opened for synchronous use, so no `OVERLAPPED` is needed.
     let done = unsafe {
         DeviceIoControl(
             link.as_raw_handle(),
@@ -874,10 +874,10 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, Loc
     };
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandleEx(file: RawHandle, class: u32, info: *mut std::ffi::c_void, size: u32) -> i32;
+        fn GetFileInformationByHandleEx(file: RawHandle, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
     }
-    const FILE_FULL_DIRECTORY_INFO: u32 = 14;
-    const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
+    const FILE_FULL_DIRECTORY_INFO: i32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO: i32 = 15;
     const ERROR_NO_MORE_FILES: i32 = 18;
     // NextEntryOffset, FileAttributes, FileNameLength in bytes, EaSize, which
     // holds the tag of a reparse point (MS-FSCC 2.4.14), and FileName.
@@ -891,7 +891,7 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, Loc
     let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
     let mut names = Vec::new();
     loop {
-        // The buffer is 8-byte aligned and its size is given in bytes.
+        // SAFETY: `dir` stays open; `words` is 8-byte aligned and its exact byte size is passed.
         let done = unsafe {
             GetFileInformationByHandleEx(dir.as_raw_handle(), class, words.as_mut_ptr().cast(), (words.len() * 8) as u32)
         };
@@ -942,7 +942,7 @@ fn drive_type(prefix: std::path::Prefix<'_>) -> u32 {
         return 0;
     };
     let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
-    // The root is a NUL-terminated UTF-16 string that outlives the call.
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
     unsafe { GetDriveTypeW(root.as_ptr()) }
 }
 
@@ -1061,16 +1061,19 @@ fn network_mounts() -> std::io::Result<Vec<PathBuf>> {
     let mut room = 64;
     let mounts = loop {
         let mut mounts = Vec::<StatFs>::with_capacity(room);
-        // The buffer holds `room` records and its size is given in bytes;
-        // MNT_NOWAIT takes what the kernel knows and asks no file system.
+        let Ok(buf_bytes) = i32::try_from(room.saturating_mul(std::mem::size_of::<StatFs>())) else {
+            return Err(std::io::Error::other("too many mounts"));
+        };
+        // SAFETY: `mounts` has capacity for `room` `StatFs` records matching `buf_bytes`;
+        // `MNT_NOWAIT` reads the kernel table without probing file systems.
         let count = unsafe {
-            getfsstat(mounts.as_mut_ptr(), (room * std::mem::size_of::<StatFs>()) as i32, MNT_NOWAIT)
+            getfsstat(mounts.as_mut_ptr(), buf_bytes, MNT_NOWAIT)
         };
         let Ok(count) = usize::try_from(count) else {
             return Err(std::io::Error::last_os_error());
         };
         if count < room {
-            // The call filled in that many records, which hold integers alone.
+            // SAFETY: `getfsstat` returned `count < room` and initialized that many integer/byte-array `StatFs` records.
             unsafe { mounts.set_len(count) };
             break mounts;
         }
@@ -1116,8 +1119,8 @@ pub fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     const F_GETPATH: i32 = 50;
     const MAXPATHLEN: usize = 1024;
     let mut path = [0u8; MAXPATHLEN];
-    // The borrowed descriptor stays open, and F_GETPATH writes at most
-    // MAXPATHLEN bytes, the closing NUL included.
+    // SAFETY: The borrowed descriptor stays open, and `F_GETPATH` writes at most
+    // `MAXPATHLEN` bytes into `path`, the closing NUL included.
     if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, path.as_mut_ptr()) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1137,8 +1140,8 @@ pub fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     }
     let mut path = vec![0; 512];
     loop {
-        // The borrowed handle stays valid, and the buffer has the reported
-        // capacity in UTF-16 code units. Zero flags match std canonicalize.
+        // SAFETY: The borrowed handle stays valid, and `path` has the reported capacity
+        // in UTF-16 code units. Zero flags match `std::fs::canonicalize`.
         let len = unsafe {
             GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0)
         } as usize;

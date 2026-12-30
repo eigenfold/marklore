@@ -344,20 +344,8 @@ impl<'a> Containers<'a> {
 
     /// `parse(&body_src[from..from + len])` locating the container on this
     /// scan's text and slicing each column body from `body_src` (which must
-    /// share byte offsets with the scanned text).
-    pub(crate) fn parse_at(&self, from: usize, body_src: &str) -> Option<Vec<Column>> {
-        let mut scan = self.0.borrow_mut();
-        let (columns, _, _) = scan.container(from)?;
-        columns
-            .into_iter()
-            .map(|(open, close, width)| {
-                let body = body_src.get(scan.body(open, close))?.to_owned();
-                Some(Column { width, body })
-            })
-            .collect()
-    }
-
-    /// `parse_at`, also returning each column body's start byte offset in the scanned text.
+    /// share byte offsets with the scanned text), with each body's start byte
+    /// offset in the scanned text.
     pub(crate) fn parse_at_with_offsets(&self, from: usize, body_src: &str) -> Option<Vec<(Column, usize)>> {
         let mut scan = self.0.borrow_mut();
         let (columns, _, _) = scan.container(from)?;
@@ -441,19 +429,19 @@ fn parse_body_inner(
 }
 
 /// Update the two headers while preserving everything else in the container.
-pub(crate) fn with_shares(source: &str, left: usize, shares: [f32; 2]) -> Option<String> {
+pub(crate) fn share_edits(source: &str, left: usize, shares: [f32; 2]) -> Option<Vec<(std::ops::Range<usize>, String)>> {
     let mut scan = Scan::new(source);
     let (cols, _, _) = scan.container(0)?;
     let ls = &scan.lines;
     let pair = cols.get(left..)?.get(..2)?;
-    let mut out = source.to_owned();
+    let mut out = Vec::new();
     for (&(open, _, _), share) in pair.iter().zip(shares).rev() {
         let (at, line) = ls[open];
         let start = at + line.find("<div class=\"column\"")? + "<div class=\"column\"".len();
         let end = at + line.find('>')?;
-        out.replace_range(start..end, &format!(" data-width=\"{}\"", crate::imglayout::percent(share)));
+        out.push((start..end, format!(" data-width=\"{}\"", crate::imglayout::percent(share))));
     }
-    (out != source).then_some(out)
+    Some(out)
 }
 
 pub const MAX_COL_DEPTH: usize = 16;

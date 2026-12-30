@@ -404,7 +404,7 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "asks `kill` whether the stopped processes are gone")]
     fn unix_print_timeout_and_cancel_kill_whole_process_group() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;

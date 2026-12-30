@@ -105,7 +105,6 @@ pub(crate) fn viewer_shot_bounds(ix: usize) -> Option<Bounds<Pixels>> {
 
 pub(super) enum ViewerContent {
     Ready(Rc<Compiled>),
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     Loading { key: CompileKey, raw: Arc<str> },
 }
 
@@ -379,7 +378,6 @@ fn detail_region(c: &Compiled, image: Bounds<Pixels>, view: Bounds<Pixels>, z: f
     Some((crop, part))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn viewer_toolbar_btn(
     id: impl Into<gpui::ElementId>,
     focus: FocusHandle,
@@ -395,7 +393,7 @@ fn viewer_toolbar_btn(
     let on_press = Rc::new(on_press);
     let focused_vis = enabled && focus.is_focused(window) && window.last_input_was_keyboard();
     let box_sz = crate::shell_style::ui_scale().row_h;
-    let mut btn = div()
+    let btn = div()
         .id(id)
         .relative()
         .key_context("DiagramViewerButton")
@@ -428,9 +426,7 @@ fn viewer_toolbar_btn(
         })
         .child(content);
     #[cfg(feature = "shot")]
-    {
-        btn = btn.child(canvas(move |b, _, _| { SHOT_VIEWER_BUTTONS.with(|c| { c.borrow_mut()[shot_slot] = Some(b); }); }, |_, _, _, _| {}).absolute().inset_0());
-    }
+    let btn = btn.child(canvas(move |b, _, _| { SHOT_VIEWER_BUTTONS.with(|c| { c.borrow_mut()[shot_slot] = Some(b); }); }, |_, _, _, _| {}).absolute().inset_0());
     #[cfg(not(feature = "shot"))]
     let _ = shot_slot;
     btn.into_any_element()
@@ -532,6 +528,7 @@ pub(super) fn close_diagram_viewer(ed: &mut Editor, window: &mut Window, cx: &mu
     }
 }
 
+#[cfg(feature = "shot")]
 pub(super) fn viewer_state(ed: &Editor, window: &Window) -> Option<String> {
     let v = ed.diagram_viewer.as_ref()?;
     let st = v.state.borrow();
@@ -554,6 +551,7 @@ pub(super) fn viewer_state(ed: &Editor, window: &Window) -> Option<String> {
     ))
 }
 
+#[cfg(feature = "shot")]
 pub(super) fn viewer_zoom_to(ed: &mut Editor, z: f32, around: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Editor>) {
     let Some(v) = ed.diagram_viewer.as_ref() else { return };
     let animate = crate::motion::enabled(cx);
@@ -562,6 +560,7 @@ pub(super) fn viewer_zoom_to(ed: &mut Editor, z: f32, around: Option<Point<Pixel
     }
 }
 
+#[cfg(feature = "shot")]
 pub(super) fn viewer_reset(ed: &mut Editor, window: &Window, cx: &mut Context<Editor>) {
     let Some(v) = ed.diagram_viewer.as_ref() else { return };
     let animate = crate::motion::enabled(cx);

@@ -225,7 +225,7 @@ impl NavigationHistory {
         self.cursor
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn len(&self) -> usize {
         self.entries.len()
     }

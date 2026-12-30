@@ -25,6 +25,8 @@ unsafe extern "C" {
 }
 
 fn group_alive(pgid: i32) -> bool {
+    // SAFETY: Caller verified `pgid > 1`, so `-pgid < -1` targets only that process group;
+    // signal 0 sends no signal and takes no pointers.
     let rc = unsafe { kill(-pgid, 0) };
     rc == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH)
 }
@@ -56,7 +58,9 @@ pub(super) fn run_with_exact_timeout(
 
     let mut child = cmd.spawn().map_err(print_error)?;
     let pgid = i32::try_from(child.id())
-        .map_err(|_| print_error(io::Error::other("invalid child pid")))?;
+        .ok()
+        .filter(|&id| id > 1)
+        .ok_or_else(|| print_error(io::Error::other("invalid child pid")))?;
 
     let started = Instant::now();
     let mut reaped = false;
@@ -94,6 +98,7 @@ fn drain_process_group(child: &mut Child, pgid: i32, already_reaped: bool) -> io
         return Ok(());
     }
 
+    // SAFETY: `pgid > 1` targets only the spawned child's process group (`process_group(0)`); takes no pointers.
     unsafe { kill(-pgid, SIGTERM) };
     let term_deadline = Instant::now() + Duration::from_millis(TERM_GRACE_MS);
     while Instant::now() < term_deadline {
@@ -104,6 +109,7 @@ fn drain_process_group(child: &mut Child, pgid: i32, already_reaped: bool) -> io
         std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
     }
 
+    // SAFETY: `pgid > 1` targets only the spawned child's process group (`process_group(0)`); takes no pointers.
     unsafe { kill(-pgid, SIGKILL) };
     let kill_deadline = Instant::now() + Duration::from_millis(DRAIN_TIMEOUT_MS);
     while Instant::now() < kill_deadline {

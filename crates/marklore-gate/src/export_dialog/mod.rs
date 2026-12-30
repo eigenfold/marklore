@@ -35,6 +35,7 @@ use crate::shell_style::motion;
 
 mod render;
 mod runner;
+#[cfg(any(feature = "shot", test))]
 pub(super) use runner::effective_interactive_folds;
 #[cfg(test)]
 mod tests;
@@ -80,7 +81,7 @@ pub(crate) enum MultiExportFormat {
 }
 
 impl MultiExportFormat {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Html => "html",
@@ -117,7 +118,7 @@ pub(crate) enum AdvancedDropdown {
 }
 
 impl AdvancedDropdown {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Theme => "theme",
@@ -159,7 +160,7 @@ pub(crate) enum MultiExportFocus {
 }
 
 impl MultiExportFocus {
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::SwitchToMulti => "switch_multi",
@@ -687,7 +688,6 @@ pub(crate) struct MultiExportDialog {
 }
 
 impl MultiExportDialog {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         source: MultiExportSource,
         open_drafts: HashMap<String, String>,
@@ -978,7 +978,7 @@ impl MultiExportDialog {
         self.sanitize_focus();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn set_search_query_for_script(&mut self, query: &str, cx: &mut Context<Self>) {
         self.search_query = query.to_string();
         if let Some(input) = &self.search_input {
@@ -988,7 +988,7 @@ impl MultiExportDialog {
         self.sanitize_focus();
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn select_picker_for_script(&mut self, mode: &str) -> Result<(), String> {
         match mode {
             "all" => {
@@ -1595,19 +1595,18 @@ impl MultiExportDialog {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn set_paged_info_for_script(&mut self, open: bool) {
         self.info_timer = None;
         self.info_hover = false;
         self.active_info = open.then_some(ExportInfoTip::Paged);
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub(crate) fn is_running(&self) -> bool {
         self.running.is_some()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn is_planning(&self) -> bool {
         self.planning.is_some() || self.plan_dirty
     }

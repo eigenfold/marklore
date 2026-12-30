@@ -39,6 +39,10 @@ pub enum Action {
     Added,
     Removed,
     Modified,
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(dead_code, reason = "only the Windows watcher reports the two halves of a rename")
+    )]
     RenamedFrom,
     RenamedTo,
 }
@@ -85,10 +89,10 @@ pub(crate) fn has_open_note_rename(batch: &Batch, open: &[PathBuf]) -> bool {
 
 enum Raw {
     Change(Change),
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     Events(Vec<Change>, Vec<(PathBuf, PathBuf)>),
-    // The system lost changes (Windows only).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // The system lost changes.
+    #[cfg(windows)]
     Rescan,
     // A folder was armed too late to have seen them all; what the others saw still holds.
     Recheck,
@@ -96,7 +100,7 @@ enum Raw {
 
 /// Pairs `RenamedFrom`/`RenamedTo` records within a single watcher stream so
 /// concurrent watchers cannot cross-pair renames after merging (#T368).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub fn pair_watcher_renames(
     changes: Vec<Change>,
     pending_from: &mut Option<PathBuf>,
@@ -154,6 +158,7 @@ impl Coalescer {
         self.batch.changes.push(c);
     }
 
+    #[cfg(any(windows, test))]
     pub fn push_events(&mut self, changes: Vec<Change>, renames: Vec<(PathBuf, PathBuf)>, now: Instant) {
         if changes.is_empty() && renames.is_empty() {
             return;
@@ -208,6 +213,7 @@ impl Coalescer {
 /// the events alone, so a real rename before or after the save is kept, and a
 /// folder that cannot be reached holds nothing up. Except that a file which
 /// is one of the `open` notes is no save's new file: it was really renamed.
+#[cfg(test)]
 pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
     let _ = filter_replace_save_renames(batch, open);
 }
@@ -619,6 +625,7 @@ pub enum TargetRule {
 pub type TargetSample = (Option<bool>, bool);
 
 /// Evaluates `path` under `rule` using the owner's authoritative status check.
+#[cfg(test)]
 pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
     sample_target_in(&mut marklore_core::treeops::Listings::default(), path, rule, false)
 }
@@ -885,7 +892,7 @@ impl Watcher {
         cfg!(windows) && !self.dirs.iter().any(|d| d.start.compared.load(Ordering::Relaxed))
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn watched(&self) -> Vec<(PathBuf, bool)> {
         self.dirs.iter().map(|d| d.key.clone()).collect()
     }
@@ -1052,7 +1059,9 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
         };
         match msg {
             Some(Raw::Change(c)) => co.push_change(c, Instant::now()),
+            #[cfg(windows)]
             Some(Raw::Events(cs, rs)) => co.push_events(cs, rs, Instant::now()),
+            #[cfg(windows)]
             Some(Raw::Rescan) => co.push_rescan(Instant::now()),
             Some(Raw::Recheck) => co.push_recheck(Instant::now()),
             None => {
@@ -1237,15 +1246,18 @@ mod win {
     const BUFFER: usize = 64 * 1024;
 
     pub fn event() -> Handle {
+        // SAFETY: Null security and name pointers create an unnamed manual-reset event, returning a handle or 0.
         unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
     }
 
     pub fn set(h: Handle) {
+        // SAFETY: Called only with a live event handle from `event()` before `Stop::drop` closes it.
         unsafe { SetEvent(h) };
     }
 
     pub fn close(h: Handle) {
         if h != 0 && h != INVALID {
+            // SAFETY: `h` is a non-null, non-`INVALID` handle owned by the caller and not used after.
             unsafe { CloseHandle(h) };
         }
     }
@@ -1257,6 +1269,7 @@ mod win {
             return false;
         }
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string outliving the call; security pointer is null.
         let h = unsafe {
             CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, SHARE_ALL, std::ptr::null(), OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0)
@@ -1266,6 +1279,7 @@ mod win {
         }
         let ev = event();
         if ev == 0 {
+            // SAFETY: `h` is an open directory handle from `CreateFileW`, closed once on this error path.
             unsafe { CloseHandle(h) };
             return false;
         }
@@ -1276,6 +1290,8 @@ mod win {
         let mut first = true;
         loop {
             let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev };
+            // SAFETY: `h` is an open overlapped directory handle; `buf` is 4-byte aligned (`Vec<u32>`)
+            // of `BUFFER` bytes; `ov` and `buf` outlive the I/O because every exit awaits or cancels it.
             let ok = unsafe {
                 ReadDirectoryChangesW(h, buf.as_mut_ptr().cast(), BUFFER as u32, recursive as i32, FILTER,
                     std::ptr::null_mut(), &mut ov, std::ptr::null())
@@ -1290,9 +1306,11 @@ mod win {
                 first = false;
             }
             let handles = [ev, stop.event];
+            // SAFETY: `handles` holds two live event handles (`ev` and `stop.event`) valid for the wait.
             let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
             let mut n: u32 = 0;
             if r != WAIT_OBJECT_0 {
+                // SAFETY: Cancels pending I/O on `h` and blocks until the kernel finishes with `buf` and `ov`.
                 unsafe {
                     CancelIoEx(h, &ov);
                     GetOverlappedResult(h, &ov, &mut n, 1);
@@ -1300,7 +1318,9 @@ mod win {
                 stopped = true;
                 break;
             }
+            // SAFETY: `ev` was signaled by `WaitForMultipleObjects`, so I/O on `h`/`ov` is complete; `&mut n` is valid.
             if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
+                // SAFETY: Called immediately after `GetOverlappedResult` returned 0 with no intervening call or `Drop`.
                 let e = unsafe { GetLastError() };
                 pending_from = None;
                 if e == ERROR_NOTIFY_ENUM_DIR {
@@ -1319,6 +1339,8 @@ mod win {
                 }
                 continue;
             }
+            // SAFETY: `GetOverlappedResult` succeeded and wrote `n <= BUFFER` (`buf.len() * 4`) bytes into `buf`;
+            // `buf` stays live and unmutated while `bytes` is borrowed.
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
             let (changes, renames) = super::pair_watcher_renames(parse(dir, bytes), &mut pending_from);
             if tx.send(Raw::Events(changes, renames)).is_err() {
@@ -1327,6 +1349,7 @@ mod win {
             }
         }
         close(ev);
+        // SAFETY: All overlapped I/O on `h` has finished or been cancelled and awaited; closed once before return.
         unsafe { CloseHandle(h) };
         // A folder that cannot be watched (some shares), or went away, is
         // polled from now on.

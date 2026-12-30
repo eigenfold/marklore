@@ -10,7 +10,8 @@ run-name: "Checks (${{ inputs.scope || github.event_name }})"
 # Started by hand it also builds the test executables for tests/e2e (window scripts on)
 # and runs the window suites with them (tests/e2e/ci.sh) when its scope is full. Its scope is quick
 # unless full is chosen: the Windows job compiles the gate once (scripts/check.sh --only quick)
-# and the e2e jobs are skipped. A merge into main is asked for with a full run in hand.
+# and the e2e jobs are skipped. Its scope check only compiles, tests included, and shows every
+# error of every crate at once. A merge into main is asked for with a full run in hand.
 # A push to main whose files a passed full run already checked (a branch merged into a main
 # that did not move meanwhile) skips the checks; the Windows job still builds to keep the
 # cache warm, since only main saves it.
@@ -53,9 +54,9 @@ on:
         required: false
         default: ""
       scope:
-        description: "full, or quick for a fix round on a temporary branch (no e2e, the gate built once)"
+        description: "full, quick for a fix round on a temporary branch (no e2e, the gate built once), or check (compile only)"
         type: choice
-        options: [quick, full]
+        options: [quick, full, check]
         default: quick
       drag:
         description: "Optional selection measurement with full scope (legacy for the old executable)"
@@ -121,7 +122,7 @@ jobs:
   # The crates without a window, built for the systems the Windows job never compiles for.
   unix:
     needs: prior
-    if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
+    if: ${{ !cancelled() && needs.prior.outputs.run == '' && inputs.scope != 'check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -186,6 +187,10 @@ jobs:
         name: Build
         shell: bash
         run: |
+          if [ "${{ inputs.scope }}" = check ]; then
+            bash scripts/check.sh --only check
+            exit
+          fi
           if [ "${{ inputs.scope }}" = quick ]; then
             cargo test --locked --no-run --workspace --exclude marklore-gate
             cargo check --locked -p marklore-gate --bins --tests
@@ -195,12 +200,13 @@ jobs:
           cargo test --locked --no-run -p marklore-gate --bin marklore-gate --features shot
           cargo build --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-ai --bin marklore-mcp
           cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
-            -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+            -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods -D clippy::await_holding_lock
+          cargo check --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-gate
 
       # The runner's default temp folder is an 8.3 short path (RUNNER~1); until the tests
       # handle one, they run in the long-path temp folder.
       - name: Checks
-        if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
+        if: ${{ !cancelled() && needs.prior.outputs.run == '' && inputs.scope != 'check' }}
         shell: bash
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
@@ -227,7 +233,7 @@ jobs:
   # scripts (`--features shot`) and roundtrip-check. Not release files. Also built on
   # pushes to main to warm its cache without uploading the artifact.
   e2e-exes:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope != 'quick')
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope == 'full')
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -304,7 +310,7 @@ jobs:
   # kept as an artifact for a week.
   e2e:
     needs: e2e-exes
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.scope != 'quick' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.scope == 'full' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:

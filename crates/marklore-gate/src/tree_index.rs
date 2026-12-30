@@ -8,7 +8,9 @@ use std::{cell::Cell, rc::Rc};
 use gpui::prelude::*;
 #[cfg(feature = "shot")]
 use gpui::canvas;
-use gpui::{AnyElement, Bounds, ElementId, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels, div, px};
+use gpui::{AnyElement, ElementId, Entity, Keystroke, MouseButton, MouseDownEvent, div, px};
+#[cfg(feature = "shot")]
+use gpui::{Bounds, Pixels};
 use marklore_core::library::Entry;
 use marklore_core::treeops;
 
@@ -174,7 +176,6 @@ fn open_index_icon_button(
 }
 
 /// Renders the trailing open-index button container for a folder tree row.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_row_index_button(
     ix: usize,
     hover_group: String,

@@ -85,7 +85,7 @@ thread_local! {
     static TAB_STRIP_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "shot")]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn tab_strip_render_count() -> u64 {
     TAB_STRIP_RENDER_COUNT.get()
 }
@@ -470,30 +470,35 @@ pub(crate) enum StripEntry {
     Tab(usize),
 }
 
+/// What a tree operation changed in the text of the open notes.
+pub(crate) struct DraftsPatched {
+    pub patched_count: usize,
+    pub patched_links: usize,
+    pub skipped_conflicts: usize,
+    /// Every note the operation had a patch for, by `path_key`.
+    pub patched_keys: HashSet<String>,
+    pub pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate>,
+    /// The notes that stand in `pending_updates`, by `path_key`.
+    pub updated_keys: HashSet<String>,
+    pub lazy_changed: bool,
+    /// The text before and the edits made in it, by `path_key`.
+    pub applied_edits: std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
+}
+
 impl Shell {
-    #[allow(clippy::type_complexity)]
     pub(crate) fn apply_outcome_draft_patches(
         &mut self,
         patches: &[marklore_core::treeops::DraftPatch],
         has_undo: bool,
         cx: &mut Context<Self>,
-    ) -> (
-        usize,
-        usize,
-        usize,
-        HashSet<String>,
-        Vec<crate::treedialogs::PendingDraftUndoUpdate>,
-        HashSet<String>,
-        bool,
-        std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
-    ) {
+    ) -> DraftsPatched {
         let mut patched_count = 0usize;
         let mut patched_links = 0usize;
         let mut skipped_conflicts = 0usize;
         let mut pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate> = Vec::new();
         let mut updated_keys = HashSet::new();
         let mut patched_keys = HashSet::with_capacity(patches.len());
-        let mut applied_edits_map: std::collections::HashMap<
+        let mut applied_edits: std::collections::HashMap<
             String,
             (String, Vec<marklore_core::treeops::TextPatchEdit>),
         > = std::collections::HashMap::new();
@@ -539,7 +544,7 @@ impl Shell {
             if !applied.applied_edits.is_empty() {
                 patched_count += 1;
                 patched_links += usize::from(patch.applied_links(&live_before, &applied));
-                applied_edits_map
+                applied_edits
                     .insert(key.clone(), (live_before.clone(), applied.applied_edits.clone()));
             }
             if has_undo
@@ -553,7 +558,7 @@ impl Shell {
                 });
             }
         }
-        (
+        DraftsPatched {
             patched_count,
             patched_links,
             skipped_conflicts,
@@ -561,8 +566,8 @@ impl Shell {
             pending_updates,
             updated_keys,
             lazy_changed,
-            applied_edits_map,
-        )
+            applied_edits,
+        }
     }
 
     pub(crate) fn apply_lazy_outcome_rewrites(
@@ -1126,7 +1131,6 @@ fn close_tab_with_overlays(s: &mut Shell, id: TabId, w: &mut Window, cx: &mut Co
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tab_element(
     shell_ent: &Entity<Shell>,
     ix: usize,

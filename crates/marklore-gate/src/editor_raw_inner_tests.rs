@@ -3,6 +3,183 @@
 use super::*;
 use super::state_tests::in_note;
 
+#[test]
+fn source_identity_through_editor_actions() {
+    use crate::modes::Mode;
+    use crate::tablemenu::{TableAction, TableSpot};
+    use gpui::EntityInputHandler as _;
+
+    let rows = include!("../../marklore-core/tests/fixtures/rules/raw-identity.rs");
+    let p = TextPath::top(0);
+    let cards = |e: &Editor| -> Vec<TextPath> {
+        e.doc.raw_texts(&p).unwrap().in_order()
+            .filter(|(_, t)| t.kind == marklore_core::rawview::HtmlSlotKind::Code)
+            .map(|(i, _)| Document::raw_html_path(&p, i)).collect()
+    };
+    let check = |e: &Editor, index: Option<usize>, op: &str| {
+        let slots = cards(e);
+        assert_eq!(e.doc.duplicate_block_id(), None, "{op}");
+        assert_eq!(e.doc.html_details_overrides(&p).len(), usize::from(index.is_some()), "{op}");
+        if let Some(i) = index {
+            assert!(e.doc.html_details_is_open(&p, i, false), "{op}");
+            assert!(!e.is_code_wrapped(&slots[i]), "{op}");
+            for (j, card) in slots.iter().enumerate() {
+                assert_eq!(e.is_code_wrapped(card), i != j, "{op} card {j}");
+            }
+        } else {
+            assert!(slots.is_empty(), "{op}");
+        }
+    };
+    enable_test_clipboard();
+    for &(ops, left, cut, right, input, from, to) in rows {
+        for op in ops.split_whitespace() {
+            let before = format!("{left}{cut}{right}");
+            let clean = input.replace("\r\n", "\n").replace('\r', "\n");
+            let after = format!("{left}{clean}{right}");
+            if matches!(op, "image" | "columns") {
+                // The image and divider buttons are exercised in imgedit::tests.
+                continue;
+            }
+            if matches!(op, "quote" | "list" | "code") {
+                let note = if op == "code" { format!("```\n{before}\n```\n") } else { before.clone() };
+                in_note(&note, Mode::Edit, |ed, vcx| {
+                    vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                        let item = |i| TextPath { steps: vec![Step::List(i, 1)], ..p.clone() };
+                        let a = if op == "list" { item(from) } else { p.clone() };
+                        assert!(e.set_code_wrapped(&a, false));
+                        let b = if op == "code" {
+                            e.move_to(Caret { path: p.clone(), at: left.len() }, false, cx);
+                            e.move_to(Caret { path: p.clone(), at: left.len() + cut.len() }, true, cx);
+                            e.paste_html_or_text(Some("<b>external</b>"), Some(input), cx);
+                            assert_eq!(e.doc.flat(&p).unwrap().text, after);
+                            assert_eq!(e.caret.at, left.len() + clean.len());
+                            assert!(e.set_code_language(&p, "rust", cx));
+                            e.indent_code(false, cx);
+                            assert_ne!(e.doc.flat(&p).unwrap().text, after);
+                            e.undo(&Undo, w, cx);
+                            assert_eq!(e.doc.flat(&p).unwrap().text, after);
+                            e.open_find_replace(w, cx);
+                            e.find_input.update(cx, |s, cx| s.set_text("中", cx));
+                            e.refresh_find(true, cx);
+                            let replace = e.find.as_ref().unwrap().replace_input.clone();
+                            replace.update(cx, |s, cx| s.set_text("文", cx));
+                            e.replace_all_find(w, cx);
+                            assert_eq!(e.doc.flat(&p).unwrap().text, after.replace('中', "文"));
+                            p.clone()
+                        } else {
+                            e.apply_document_text(after.clone(), false, cx);
+                            if op == "list" { item(to.unwrap()) } else {
+                                TextPath { steps: vec![Step::Quote(0)], ..p.clone() }
+                            }
+                        };
+                        assert!(!e.is_code_wrapped(&b), "{op}");
+                    }));
+                });
+                continue;
+            }
+            in_note(&before, Mode::Edit, |ed, vcx| {
+                vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    let card = cards(e)[from].clone();
+                    assert!(e.set_code_wrapped(&card, false));
+                    e.toggle_html_details(&p, from, false, cx);
+                    check(e, Some(from), op);
+                    match op {
+                        "source" => return e.set_mode(Mode::Source, w, cx),
+                        "proposal" => e.apply_proposal_text(after.clone(), cx),
+                        "table" => {
+                            let spot = TableSpot::Cell { path: TextPath::top(1), row: 1, col: 0 };
+                            assert!(e.run_table_action(TableAction::RowBelow, Some(spot), cx));
+                            assert_ne!(e.doc.save(), before);
+                        }
+                        _ => {
+                            if matches!(op, "reload" | "external" | "draft" | "memory") {
+                                let text = format!("{before}\nTail\n");
+                                match op {
+                                    "reload" => {
+                                        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                            .join("../marklore-core/tests/fixtures/rules/raw-reload.md");
+                                        e.set_file_path_with_root(file, None, cx);
+                                        e.reload_from_disk(cx);
+                                    }
+                                    "external" => assert!(e.reload_external_text(&text, cx)),
+                                    "memory" => e.replace_text_in_memory(text.clone(), cx),
+                                    "draft" => {
+                                        let patch = marklore_core::treeops::DraftPatch::from_texts(
+                                            e.file.clone(), before.clone(), text.clone(),
+                                        );
+                                        assert_eq!(e.apply_draft_patch(&patch, cx).skipped_conflicts, 0);
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                assert_eq!(e.doc.save(), text, "{op}");
+                                check(e, Some(from), op);
+                            }
+                            e.open_raw_block(p.clone(), w, cx);
+                            e.move_to(Caret { path: p.clone(), at: left.len() }, false, cx);
+                            if !cut.is_empty() {
+                                e.move_to(Caret { path: p.clone(), at: left.len() + cut.len() }, true, cx);
+                            }
+                            match op {
+                                "type" => e.replace_text_in_range(None, input, w, cx),
+                                "ime" => {
+                                    e.replace_and_mark_text_in_range(None, "z", None, w, cx);
+                                    e.replace_text_in_range(None, input, w, cx);
+                                }
+                                "cut" => e.cut(&Cut, w, cx),
+                                "backspace" | "reload" | "external" | "draft" | "memory" => e.delete_back(cx),
+                                "delete" => e.delete_forward(cx),
+                                "enter" => e.enter(&Enter, w, cx),
+                                "plain" => {
+                                    Editor::write_clipboard_text(input.to_string(), cx);
+                                    e.paste_plain_clipboard(cx);
+                                }
+                                "rich" | "own" | "insert" => {
+                                    let html = if op == "own" {
+                                        "<div data-marklore-md=\"1\">own</div>"
+                                    } else {
+                                        "<p><b>external</b></p>"
+                                    };
+                                    crate::htmlclip::write_rich_clipboard(html, input, cx);
+                                    e.paste_clipboard(w, cx);
+                                }
+                                _ => panic!("unknown action {op}"),
+                            }
+                            assert_eq!(e.caret.at, left.len() + clean.len(), "{op}");
+                            assert_eq!(e.doc.flat(&p).unwrap().text, after.trim_end_matches('\n'), "{op}");
+                            e.close_raw_block_quiet();
+                        }
+                    }
+                    check(e, to, op);
+                    e.undo(&Undo, w, cx);
+                    check(e, Some(from), op);
+                    e.redo(&Redo, w, cx);
+                    check(e, to, op);
+                }));
+                if op == "source" {
+                    vcx.run_until_parked();
+                    vcx.update(|w, cx| {
+                        let source = ed.read(cx).modes.source.clone().unwrap();
+                        source.update(cx, |s, cx| {
+                            s.select_all_text(cx);
+                            s.replace_text_in_range(None, &after, w, cx);
+                        });
+                        ed.update(cx, |e, cx| {
+                            e.commit_pending_source(cx);
+                            assert_eq!(e.doc.save(), after);
+                            check(e, to, op);
+                        });
+                        for (redo, expected) in [(false, &before), (true, &after)] {
+                            source.update(cx, |s, cx| s.edit_history(redo, cx));
+                            assert_eq!(source.read(cx).text(), expected.as_str());
+                            check(ed.read(cx), if redo { to } else { Some(from) }, op);
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
 /// Regression tests for review points 2, 3, 4, 5, 7, and 8 through real editor entries.
 #[test]
 fn raw_html_inner_delete_undo_ime_exchange_cost_and_drop() {

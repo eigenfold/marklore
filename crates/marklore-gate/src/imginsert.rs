@@ -62,10 +62,12 @@ pub struct ImageInsertState {
 }
 
 impl ImageInsertState {
+    #[cfg(any(feature = "shot", test))]
     pub(crate) fn pending_count(&self) -> usize {
         self.queue.len()
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn status_text(&self) -> Option<&str> {
         self.status.as_deref()
     }
@@ -492,8 +494,28 @@ impl Editor {
         }
     }
 
+    /// A local source selection takes the plain representation in one edit,
+    /// before any Markdown, rich HTML, link or table dispatch.
+    pub(crate) fn paste_source_selection(&mut self, text: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.source_selection() else { return false };
+        let Some(text) = text else { return true };
+        let path = self.caret.path.clone();
+        self.stored_marks = None;
+        self.checkpoint(crate::undo::Kind::Other);
+        self.anchor = None;
+        *self.sel_edge_mut() = Default::default();
+        self.caret = self.doc.replace_raw_range(&path, r.start, r.end, text);
+        self.edited_span(path.block, path.block + 1, cx);
+        true
+    }
+
     pub(crate) fn paste_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let item = Self::read_clipboard_item(cx);
+        if self.source_selection().is_some()
+            && let Some(text) = item.as_ref().and_then(|item| item.text())
+        {
+            return self.paste_text_with_mode(&text, false, cx);
+        }
         let html = crate::htmlclip::read_clipboard_html();
         let Some(item) = item else {
             if let Some(html_str) = html {
@@ -560,16 +582,18 @@ impl Editor {
     }
 
     pub(crate) fn paste_html_or_text(&mut self, html: Option<&str>, plain: Option<&str>, cx: &mut Context<Self>) {
+        self.commit_pending_source(cx);
+        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot()
+            || self.paste_source_selection(plain, cx)
+        {
+            return;
+        }
         if let Some(html_str) = html {
             if html_str.contains(crate::htmlclip::MARKLORE_MD_MARKER)
                 && let Some(text) = plain
             {
                 if let Some((checked, has_gap)) = marklore_core::clipboard::parse_task_box_fragment(html_str, text) {
-                    self.commit_pending_source(cx);
-                    if self.editable
-                        && self.marked.is_none()
-                        && !self.touches_raw_html_slot()
-                        && self.node_selection().is_none()
+                    if self.node_selection().is_none()
                         && self.cells.sel.is_none()
                         && self.selection_range().is_none_or(|r| {
                             r.start.path == r.end.path
@@ -596,10 +620,6 @@ impl Editor {
                 return;
             }
             if marklore_core::rawview::parse_clipboard_html(html_str).is_some() {
-                self.commit_pending_source(cx);
-                if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
-                    return;
-                }
                 if self.try_paste_link_over_selection(plain, cx) {
                     return;
                 }
@@ -654,7 +674,6 @@ impl Editor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn can_insert_image_for_state(
         editable: bool,
         has_source_target: bool,

@@ -53,7 +53,7 @@ impl TableAction {
         }
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(any(feature = "shot", test))]
     pub fn alias(self) -> &'static str {
         self.names().2
     }
@@ -140,7 +140,6 @@ pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: b
 }
 
 /// Remaps cell selection, caret, and anchor after a `TableEdit` on `table`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn remap_after_table_edit(
     table: &TextPath,
     edit: TableEdit,

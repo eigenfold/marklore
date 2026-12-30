@@ -2691,7 +2691,6 @@ pub(crate) fn html_too_large(one_note: bool) -> ExportError {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_html_document(
     one_note: bool,
     title_raw: &str,

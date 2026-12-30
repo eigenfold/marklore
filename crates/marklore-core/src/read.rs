@@ -598,8 +598,8 @@ impl FoldReader {
         match self {
             Self::Note => crate::rawview::raw_texts_cached(kind, source).fold_tags().to_vec(),
             Self::Raw(depth) => crate::rawview::raw_depth(kind, depth + quotes)
-                .map(|depth| crate::rawview::raw_texts(kind, source, depth).fold_tags().to_vec())
-                .unwrap_or_default(),
+                .map(|depth| crate::rawview::raw_texts(kind, source, depth).inner_spans)
+                .unwrap_or_else(|| vec![0..source.len()]),
         }
     }
 
@@ -920,7 +920,8 @@ fn parse_blocks_with_folds(text: &str, reader: FoldReader) -> (Vec<Block>, Vec<F
 }
 
 /// The blocks of a text in a raw block and, for the raw block drawn `depth`
-/// deep, the opening tags of its folds.
+/// deep, the fold openers and code spans in reading order. Only the raw
+/// reader carries both. The note reader still reports just fold openers.
 pub(crate) fn parse_blocks_in_raw(text: &str, depth: Option<usize>) -> (Vec<Block>, Vec<Range<usize>>) {
     let Some(depth) = depth else { return (parse_blocks(text), Vec::new()) };
     let (blocks, folds) = parse_blocks_with_folds(text, FoldReader::Raw(depth));
@@ -1348,7 +1349,6 @@ fn has_blank_line_between(text: &str, from: usize, to: usize) -> bool {
 /// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
 /// Lists nest by calling this again for every level, so what does not lead to a list
 /// is read in functions of its own: their variables would take stack at every level.
-#[allow(clippy::too_many_arguments)]
 fn read_block_into(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -1379,20 +1379,37 @@ fn read_block_into(
             return read_html(text, events, i, quote_depth, cx, out, heading_spans, fold_nodes, loc_nodes);
         }
         Event::Start(Tag::CodeBlock(_)) => {
+            push_raw_span(range, fold_nodes);
             out.push(Block::raw(code_block_source(text, range, list_indent), RawKind::Code));
         }
         Event::Start(Tag::Table(_)) => {
             if let Some(locs) = loc_nodes {
                 locs.push(LocNode::Leaf(range.start.min(text.len()), BlockRefKind::Table));
             }
-            out.push(Block::raw(code_block_source(text, range, list_indent), RawKind::Table));
+            let source = code_block_source(text, range, list_indent);
+            if matches!(fold_nodes, Some((FoldReader::Raw(_), _)))
+                && matches!(crate::rawview::parse(RawKind::Table, &source), crate::rawview::RawView::Fallback)
+            {
+                push_raw_span(range, fold_nodes);
+            }
+            out.push(Block::raw(source, RawKind::Table));
         }
         Event::Start(tag) => read_raw(text, range, raw_kind(tag), quote_depth, out, fold_nodes, loc_nodes),
         Event::Rule => out.push(raw_block(text, range, RawKind::Rule)),
         Event::End(_) => return i + 1,
-        _ => out.push(raw_block(text, range, RawKind::Other)),
+        _ => {
+            push_raw_span(range, fold_nodes);
+            out.push(raw_block(text, range, RawKind::Other));
+        }
     }
     next
+}
+
+/// Text a raw block draws as a code card: only the reader inside raw blocks numbers those.
+fn push_raw_span(range: &Range<usize>, fold_nodes: Option<(FoldReader, &mut Vec<FoldNode>)>) {
+    if let Some((FoldReader::Raw(_), nodes)) = fold_nodes {
+        nodes.push(FoldNode::Raw(vec![range.clone()]));
+    }
 }
 
 /// A paragraph, or the display formula it is all of.
@@ -1441,7 +1458,6 @@ fn read_heading(
 }
 
 /// The list of `events`, its start and end among them.
-#[allow(clippy::too_many_arguments)]
 fn read_list(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -1556,7 +1572,6 @@ fn parse_columns(source: &str, want_headings: bool) -> Option<(Block, Vec<Option
 }
 
 /// Pushes the column block read at `start` of `text`, whose bodies stand at `bodies`.
-#[allow(clippy::too_many_arguments)]
 fn push_columns(
     text: &str,
     start: usize,
@@ -1584,7 +1599,6 @@ fn push_columns(
 }
 
 /// The column block or the HTML block starting at event `i`; the index of the event after it.
-#[allow(clippy::too_many_arguments)]
 fn read_html(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -1641,13 +1655,15 @@ fn read_raw(
 ) {
     let block = raw_block(text, range, kind);
     let start = range.start.min(text.len());
-    if kind == RawKind::Quote
-        && let Block::Raw { source, .. } = &block
-    {
-        if let Some((reader, nodes)) = fold_nodes {
+    if let Block::Raw { source, .. } = &block {
+        if let Some((reader, nodes)) = fold_nodes
+            && (kind == RawKind::Quote || (kind == RawKind::Other && matches!(reader, FoldReader::Raw(_))))
+        {
             nodes.push(FoldNode::raw(reader, kind, source, quote_depth, |r| start + r.start..start + r.end));
         }
-        if let Some(locs) = loc_nodes {
+        if kind == RawKind::Quote
+            && let Some(locs) = loc_nodes
+        {
             locs.push(raw_loc(kind, source, |off| start + off));
         }
     }

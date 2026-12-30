@@ -260,7 +260,6 @@ pub(crate) struct HScrollbar {
     pub ink: Hsla,
     pub sizes: BarSizes,
     pub content_w_hint: Option<Pixels>,
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub shot_key: Option<String>,
 }
 

@@ -81,7 +81,7 @@ impl TemplateInput {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn scroll_handle(&self) -> &gpui::ScrollHandle {
         &self.scroll
     }
@@ -145,11 +145,6 @@ impl TemplateInput {
         input
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_composing(&self) -> bool {
-        self.marked.is_some()
-    }
-
     pub(crate) fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let cancelled = self.ime.cancel_local(&mut self.buf, &mut self.marked, cx).is_some();
         if cancelled {
@@ -158,16 +153,7 @@ impl TemplateInput {
         cancelled
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn commit_composition_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let committed = self.ime.commit_local(&mut self.buf, &mut self.marked, cx);
-        if committed {
-            self.changed(window, cx);
-        }
-        committed
-    }
-
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn marked_range_for_script(&self) -> Option<Range<usize>> {
         self.marked.clone()
     }
@@ -187,12 +173,11 @@ impl TemplateInput {
         self.ime.has_native_preedit_for_test()
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    #[cfg(feature = "shot")]
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.drag.stop();
         let norm = crate::settings::normalize_property_template(&text);

@@ -940,7 +940,6 @@ impl<'a> MediaSinkState<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_html_folder_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -1488,7 +1487,6 @@ pub(crate) fn stage_html_folder_with_assets(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_html_folder_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -1577,7 +1575,6 @@ pub fn export_multi_html_folder_with_assets(
     Ok(res)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_html_zip_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,

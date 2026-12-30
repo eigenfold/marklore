@@ -13,11 +13,13 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Context, Div, Entity, EntityInputHandler, InteractiveElement, KeyBinding,
-    ListOffset, MouseButton, Window, actions, canvas, div, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement, KeyBinding, ListOffset, MouseButton,
+    Window, actions, canvas, div, px,
 };
 #[cfg(feature = "shot")]
-use gpui::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
+use gpui::{
+    AnyWindowHandle, EntityInputHandler, Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput,
+};
 use marklore_core::Document;
 use marklore_core::i18n::t;
 pub use marklore_core::srcmap::slot_offsets;
@@ -2131,7 +2133,6 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
 /// `unfold-level`, `fold-all`, `click-section <n> marker|rail|summary`,
 /// `source-state`, `source-caret <offset>`, `source-select <a> <b>`,
 /// `source-text`, `source-compose <text>`.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
 #[cfg(feature = "shot")]
 pub(crate) fn try_step(
     handle: &crate::script::ActiveWindow,
@@ -2249,7 +2250,7 @@ fn script_step(ed: Entity<Editor>, any: AnyWindowHandle, cmd: &str, arg: &str, c
 
 /// `type` in scripts when the note is in Source mode or the split source pane
 /// is active: text from the input method, into the source view.
-#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
 pub(crate) fn script_type(ed: &Entity<Editor>, any: AnyWindowHandle, text: &str, cx: &mut App) -> Option<Result<String, String>> {
     if cx
         .update_window(any, |_, w, cx| ed.read(cx).find_focused_input(w, cx).is_some())

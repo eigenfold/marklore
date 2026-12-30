@@ -17,6 +17,7 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Formats an HTML fragment into a Windows `CF_HTML` (Version:0.9) payload with
 /// 10-digit UTF-8 byte offsets.
+#[cfg(any(windows, test))]
 pub fn format_cf_html(fragment: &str) -> String {
     const PREFIX: &str = "<html><body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body></html>";
@@ -61,10 +62,12 @@ pub(crate) const MARKLORE_MD_MARKER: &str = r#"data-marklore-md="1""#;
 /// `StartFragment`/`EndFragment` byte offsets, or `<!--StartFragment-->` markers
 /// when no fragment offset headers are present). Returns `None` if header offsets
 /// are malformed, out of bounds, reversed, or not on UTF-8 char boundaries.
+#[cfg(any(windows, test))]
 pub fn extract_cf_html_fragment(raw: &str) -> Option<&str> {
     extract_cf_html_fragment_inner(raw, false)
 }
 
+#[cfg(any(windows, test))]
 fn extract_cf_html_fragment_inner(raw: &str, require_headers: bool) -> Option<&str> {
     let parse_offset = |rest: &str| -> Result<usize, ()> {
         let trimmed = rest.trim();
@@ -118,6 +121,7 @@ fn extract_cf_html_fragment_inner(raw: &str, require_headers: bool) -> Option<&s
 /// Parses a `CF_HTML` clipboard memory block bounded by `GlobalSize`, trimming at
 /// the first NUL byte inside the block and tolerating non-UTF-8 slack bytes after
 /// `</html>` when header offsets lie inside the valid UTF-8 prefix.
+#[cfg(any(windows, test))]
 pub fn parse_cf_html_bytes(bytes: &[u8]) -> Option<String> {
     let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let slice = &bytes[..nul];
@@ -157,6 +161,9 @@ fn write_windows_html_clipboard(html_fragment: &str, plain_text: &str) -> bool {
     }
 
     unsafe fn alloc_bytes(bytes: &[u8]) -> *mut c_void {
+        // SAFETY: `GlobalAlloc(GMEM_MOVEABLE, bytes.len())` allocates at least `bytes.len()` bytes;
+        // `ptr` is non-null while locked, so copying `bytes.len()` bytes stays in bounds. On lock
+        // failure `h` is freed before returning null; otherwise ownership returns unlocked to caller.
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
             if h.is_null() {
@@ -183,6 +190,9 @@ fn write_windows_html_clipboard(html_fragment: &str, plain_text: &str) -> bool {
     let text_bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
 
     let fmt_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    // SAFETY: `fmt_name` is NUL-terminated UTF-16 outliving the call. Each `HGLOBAL` from `alloc_bytes`
+    // transfers to Windows on a non-null `SetClipboardData` return, or is freed via `GlobalFree` otherwise.
+    // `CloseClipboard` runs on every path after `OpenClipboard` succeeds.
     unsafe {
         let cf_html = RegisterClipboardFormatW(fmt_name.as_ptr());
         if cf_html == 0 || OpenClipboard(null_mut()) == 0 {
@@ -242,6 +252,9 @@ fn read_windows_html_clipboard() -> Option<String> {
     }
 
     let fmt_name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    // SAFETY: `fmt_name` is NUL-terminated UTF-16 outliving the call. After `OpenClipboard` succeeds,
+    // `h` stays owned by the clipboard; `ptr` is valid for `GlobalSize(h)` bytes while locked until
+    // `GlobalUnlock(h)` runs, and `CloseClipboard` runs before returning.
     unsafe {
         let cf_html = RegisterClipboardFormatW(fmt_name.as_ptr());
         if cf_html == 0 || OpenClipboard(null_mut()) == 0 {

@@ -35,7 +35,6 @@ enum PreviewSizeBtnFace {
     Text(String),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn preview_zoom_btn(
     id: &'static str,
     face: PreviewSizeBtnFace,
@@ -484,7 +483,6 @@ impl NotePeek {
         Some((left, top, card_w, card_h, preview_size, hover_list, raw_body))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_card_panel(
         &self,
         peek: &Entity<Self>,

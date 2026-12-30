@@ -77,10 +77,6 @@ impl RawInner {
             .is_none_or(|ids| ids.folds.is_empty() && ids.codes.is_empty())
     }
 
-    pub(crate) fn is_some(&self) -> bool {
-        self.0.is_some()
-    }
-
     pub(crate) fn fold_id(&self, index: usize) -> Option<BlockId> {
         self.0.as_ref()?.folds.get(&index).copied()
     }
@@ -287,10 +283,6 @@ impl Block {
 
     pub fn raw(source: impl Into<String>, kind: RawKind) -> Block {
         Block::Raw { id: TransientId::new(), source: source.into(), kind, inner: RawInner::default() }
-    }
-
-    pub fn raw_with_id(id: BlockId, source: impl Into<String>, kind: RawKind) -> Block {
-        Block::Raw { id: TransientId(id), source: source.into(), kind, inner: RawInner::default() }
     }
 
     pub fn id(&self) -> Option<BlockId> {

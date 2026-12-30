@@ -637,6 +637,7 @@ impl Proposals {
         self.state.note_for(pid)
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn set_store(&mut self, store: Store, cx: &mut Context<Self>) {
         self.store = store;
         self.seen = None;
@@ -1435,7 +1436,6 @@ impl Proposals {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_review_popup(
         &self,
         id: &'static str,

@@ -91,7 +91,6 @@ pub(crate) fn ui_font_in(text_system: &TextSystem) -> Font {
 
 /// Chrome monospace font (`DESIGN.md` §4): `"Consolas"` for hex inputs, tooltip
 /// paths, and the `Aa` case toggle.
-#[allow(dead_code)]
 pub(crate) fn mono_font(cx: &App) -> Font {
     static FONT: OnceLock<Font> = OnceLock::new();
     FONT.get_or_init(|| {
@@ -185,11 +184,11 @@ pub(crate) fn chrome_text_width(text: &str, step: typography::TypeStep, window: 
 }
 
 /// Chrome typography scale (`DESIGN.md` §4).
-#[allow(dead_code)]
 pub(crate) mod typography {
     use gpui::FontWeight;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[expect(dead_code, reason = "the four steps of the DESIGN.md §4 scale; no text field uses `Md` or `Lg` yet")]
     pub enum ScaleStep {
         Xs,
         Sm,
@@ -333,7 +332,6 @@ pub(crate) fn ui_scale() -> UiScale {
 
 /// Chrome spacing grid (`DESIGN.md` §5): `4 px` multiples only (`2 px` strictly
 /// for inner track/thumb insets).
-#[allow(dead_code)]
 pub(crate) mod space {
     pub const S0: f32 = 0.0;
     pub const INSET_HAIR: f32 = 2.0;
@@ -346,14 +344,10 @@ pub(crate) mod space {
 }
 
 /// Chrome component layout geometry (`DESIGN.md` §5 & §11).
-#[allow(dead_code)]
 pub(crate) mod layout {
     pub const TOPBAR_PAD_X: f32 = 8.0;
     pub const TOPBAR_GAP: f32 = 4.0;
 
-    pub const SIDEBAR_W_WIDE: f32 = 224.0;
-    pub const SIDEBAR_W_MED: f32 = 188.0;
-    pub const SIDEBAR_W_OVERLAY: f32 = 212.0;
     pub const SIDEBAR_BREAK_WIDE: f32 = 1000.0;
     pub const SIDEBAR_BREAK_OVERLAY: f32 = 760.0;
 
@@ -565,7 +559,6 @@ pub(crate) fn frame_2<E: Styled>(el: E, color: Hsla) -> E {
 }
 
 /// Chrome border radii (`DESIGN.md` §6).
-#[allow(dead_code)]
 pub(crate) mod radius {
     pub const SM: f32 = 4.0;
     pub const MD: f32 = 8.0;
@@ -580,7 +573,6 @@ pub(crate) mod radius {
 }
 
 /// Chrome elevation levels (`DESIGN.md` §7): border OR shadow, never both.
-#[allow(dead_code)]
 pub(crate) mod elevation {
     use super::*;
 
@@ -602,6 +594,7 @@ pub(crate) mod elevation {
     }
 
     pub mod z {
+        #[expect(dead_code, reason = "the L0 row of the DESIGN.md §7 table; docked chrome is drawn without a z-index")]
         pub const DOCKED: usize = 0;
         pub const FLOAT_COMPACT: usize = 1;
         pub const FLOAT_MENU: usize = 2;
@@ -687,11 +680,11 @@ pub(crate) mod elevation {
     }
 }
 
-/// Chrome durations, easings, and interaction delays (`DESIGN.md` §9 & §11).
-#[allow(dead_code)]
+/// Chrome durations and interaction delays (`DESIGN.md` §9 & §11); the easings are in `motion.rs`.
 pub(crate) mod motion {
     use super::*;
 
+    #[cfg(test)]
     pub const TAB_SWITCH_MS: u64 = 0;
     pub const FAST_MS: u64 = 100;
     pub const BASE_MS: u64 = 140;
@@ -700,12 +693,6 @@ pub(crate) mod motion {
     pub const FAST: Duration = Duration::from_millis(FAST_MS);
     pub const BASE: Duration = Duration::from_millis(BASE_MS);
     pub const SLOW: Duration = Duration::from_millis(SLOW_MS);
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct CubicBezier(pub f32, pub f32, pub f32, pub f32);
-
-    pub const EASE_GEOMETRY: CubicBezier = CubicBezier(0.22, 1.0, 0.36, 1.0);
-    pub const EASE_OPACITY: CubicBezier = CubicBezier(0.0, 0.0, 0.58, 1.0);
 
     pub const TOOLTIP_HOVER_MS: u64 = 500;
     pub const INFO_TOOLTIP_HOVER_MS: u64 = 300;
@@ -750,7 +737,6 @@ pub(crate) mod motion {
     pub const BACKLINKS_OPEN_MS: u64 = 250;
     pub const BACKLINKS_LEAVE_GRACE_MS: u64 = 240;
     pub const SUBMENU_OPEN_MS: u64 = 120;
-    pub const SUBMENU_CLOSE_GRACE_MS: u64 = 200;
     pub const TOAST_DURATION_MS: u64 = 5000;
     pub const FONT_PROGRESS_MS: u64 = 150;
     pub const SETTINGS_HIGHLIGHT_MS: u64 = 1600;
@@ -769,17 +755,18 @@ pub(crate) mod motion {
     pub const PEEK_LIVE_REFRESH_MS: u64 = 240;
     pub const PEEK_LIVE_REFRESH: Duration = Duration::from_millis(PEEK_LIVE_REFRESH_MS);
 
+    #[cfg(test)]
     pub const fn effective_ms(ms: u64, reduce_motion: bool) -> u64 {
         if reduce_motion { 0 } else { ms }
     }
 
+    #[cfg(test)]
     pub const fn effective_duration(ms: u64, reduce_motion: bool) -> Duration {
         Duration::from_millis(effective_ms(ms, reduce_motion))
     }
 }
 
 /// Shared `L1` toast frame builder used by both shell and editor toasts (`DESIGN.md` §11).
-#[allow(dead_code)]
 pub(crate) fn toast_frame(theme: Theme, cx: &App) -> gpui::Div {
     let p = palette_for(theme);
     let md = ui_scale().md;
@@ -805,10 +792,6 @@ pub(super) mod sidebar {
     use gpui::FontWeight;
     // style.css .dock and its 1000/800 media rules, layout.css #sidebar at 760.
     pub const OVERLAY_MAX: f32 = 760.;
-    #[allow(dead_code)]
-    pub const SHADOW_X: f32 = 6.;
-    #[allow(dead_code)]
-    pub const SHADOW_BLUR: f32 = 18.;
     pub fn width(viewport: f32) -> f32 {
         if viewport <= OVERLAY_MAX { 212. } else if viewport <= 800. { 170. }
         else if viewport <= 1000. { 188. } else { WIDTH_DEFAULT }
@@ -830,16 +813,8 @@ pub(super) mod sidebar {
     pub const PANEL_TOP: f32 = super::layout::PANEL_PAD_Y;
     pub const PANEL_BOTTOM: f32 = super::layout::PANEL_PAD_Y;
     pub const GAP: f32 = super::layout::PANEL_HEADER_GAP;
-    pub const HEADER_HEIGHT: f32 = 32.;
     pub const HEADER_RIGHT: f32 = 5.;
     pub const HEADER_WEIGHT: FontWeight = FontWeight::NORMAL;
-    // layout.css .panel-controls, style.css .icon and .ui-icon.
-    #[allow(dead_code)]
-    pub const TOGGLE_LEFT: f32 = 4.;
-    #[allow(dead_code)]
-    pub const TOGGLE_SIZE: f32 = 32.;
-    #[allow(dead_code)]
-    pub const TOGGLE_ICON: f32 = 18.;
     // library-index.css #tree, summary, .file and their children; a row is `UiScale::row_h`.
     pub const STEP: f32 = 12.;
     pub const GUIDE: f32 = 1.;
@@ -908,13 +883,10 @@ pub(super) mod tabs {
     pub const GROUP_SWATCH_SIZE: f32 = 24.0;
     pub const GROUP_MENU_SWATCH_SIZE: f32 = 20.0;
     pub const GROUP_DOT_SIZE: f32 = space::S2;
-    #[allow(dead_code)]
-    pub const THEME_ICON: f32 = icons::STANDARD_GLYPH;
 }
 
 /// Windows custom title-bar window controls matching Electron `src/layout.css`
 /// (`.window-controls` and `.window-button`).
-#[allow(dead_code)]
 pub(crate) mod winchrome {
     use super::space;
 
@@ -923,8 +895,11 @@ pub(crate) mod winchrome {
     pub const GROUP_ML: f32 = space::S1;
     pub const GROUP_PL: f32 = space::S1;
     pub const GROUP_BORDER: f32 = 1.0;
+    #[cfg(any(feature = "shot", test))]
     pub const TOP_RESIZE_FRAME_PX: f32 = 8.0;
+    #[cfg(target_os = "macos")]
     pub const MACOS_TRAFFIC_LIGHT_X: f32 = 14.0;
+    #[cfg(target_os = "macos")]
     pub const MACOS_TRAFFIC_LIGHT_Y: f32 = 13.0;
     pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 76.0;
 }
@@ -936,11 +911,6 @@ pub(super) mod outline {
     pub const INDENT_STEP: f32 = 12.;
     pub const ROW_Y: f32 = 4.;
     pub const ROW_RIGHT: f32 = 10.; // style.css button padding 9 px + 1 px border.
-    pub const ROW_BORDER: f32 = 1.;
-    #[allow(dead_code)]
-    pub const TOGGLE_RIGHT: f32 = 14.;
-    #[allow(dead_code)]
-    pub const TOGGLE_GAP: f32 = 2.;
 }
 
 pub(super) mod breadcrumb {
@@ -953,8 +923,6 @@ pub(super) mod breadcrumb {
     pub const CLOSE_GRACE_MS: u64 = super::motion::SLOW_MS;
     pub const BTN_OPACITY: f32 = 0.72;
     pub const STATIC_OPACITY: f32 = 0.52;
-    #[allow(dead_code)]
-    pub const MENU_ICON: f32 = 13.;
 }
 
 /// Library search in the sidebar (`DESIGN.md` §5, §10, §11; Electron

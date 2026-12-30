@@ -60,7 +60,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 
 ## Invariants
 
-- **Block identity.** Every live `doc::Entry`, `Block::Raw` (via `TransientId`), and `Block::Details` (`Fold::id`) carries a process-unique `BlockId` that is ignored by structural `PartialEq`/`Hash` and never written to disk; `Block::Raw` also carries its inner fold/code `BlockId`s directly in `RawInner` (ignored by `PartialEq`/`Hash`, never saved or copied into `Slot`s), so undo history preserves them without side tables and drops them when evicted. Reader view state (code open/wrap, diagram zoom/scroll/width, HTML fold overrides keyed solely by inner `BlockId`, open raw block editor, table sort) follows its block automatically. Replacing a raw block's source remaps only that block's `RawInner`; a full reparse (`Document::adopt_from`) uses one 3-phase pairing rule (`pair_containers`: exact within paired containers -> unique exact across containers and raw blocks -> single compatible gap rewrites) for native and raw inner blocks, syncing `Slot` IDs (never `RawInner`); `clone_fresh` assigns new IDs and clears `RawInner`.
+- **Block identity.** Every live `doc::Entry`, `Block::Raw` (via `TransientId`), and `Block::Details` (`Fold::id`) carries a process-unique `BlockId` that is ignored by structural `PartialEq`/`Hash` and never written to disk; `Block::Raw` also carries its inner fold/code `BlockId`s directly in `RawInner` (ignored by `PartialEq`/`Hash`, never saved or copied into `Slot`s), so undo history preserves them without side tables and drops them when evicted. Reader view state (code open/wrap, diagram zoom/scroll/width, HTML fold overrides keyed solely by inner `BlockId`, open raw block editor, table sort) follows its block automatically. Each source edit gives `edit::replace_source` its range and replacement. Whole texts use the common prefix and suffix. Unchanged spans keep their IDs first. Native blocks, list items, columns and raw children use `doc::pair_containers` (local exact matches, unique remaining moves, then single compatible gap rewrites). Each new container pair reopens matching before leaf rewrites. A full reparse syncs `Slot` IDs only. Only `BlockSnapshot::from_entry` decides whether a snapshot can use a slot, including after reload, checking inner IDs too. `clone_fresh` assigns new IDs and clears `RawInner`.
 - **Versioned derived data.** Layouts, hit maps, rename plans and caches carry the revision or epoch they were built from and are checked against the live one before use; stale ones are rebuilt or dropped, never applied to newer text. (review)
 - **Animated images.** Retained operations identify a source by weak reference, never a strong reference or an atlas allocation. Resolve tiles and aggregate visible sizes after replay (including composition and popup replay). Each visible placement shares its source clock and can independently resume waiting for a decode. Count kept bytes (files, timelines, per-window atlas textures, pending CPU pixels, and prefetched frames) against the store budget and release CPU pixels once uploaded; count working bytes (active decoder canvas and resize scratch) separately without triggering eviction, releasing them when a round is kept or leaves sight. (review, `images_tests.rs`)
 - **No reentrancy.** A callback never re-enters the entity that is calling it; defer with `window.defer` / `cx.defer`. (review)
@@ -117,9 +117,13 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 | Layers | `scripts/arch-check.sh` |
 | Crate map (ARCHITECTURE.md#Map matches the Cargo manifests) | `scripts/arch-check.sh` (`scripts/arch-map.pl`) |
 | State owners (spread, fields, foreign writes) | `scripts/arch-check.sh` |
-| Side effects (disk writes in UI code) | `scripts/arch-check.sh`, `cargo xwin clippy --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods` |
+| Side effects (disk writes in UI code) | `scripts/arch-check.sh`, `cargo xwin clippy --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods -D clippy::await_holding_lock` |
 | `unsafe` only in modules a crate root allows by name | `[workspace.lints]` in `Cargo.toml`, `crates/marklore-core/tests/arch_audit.rs` |
+| Every `unsafe` block or impl has a `// SAFETY:` comment above it saying what makes it sound | `crates/marklore-core/tests/arch_audit.rs` |
+| No lock held across an `await` | `clippy::await_holding_lock` in the same clippy command |
+| No `dbg!`, `todo!` or `unimplemented!` left in | `crates/marklore-core/tests/arch_audit.rs` |
 | File budgets | `scripts/arch-check.sh` |
+| No unused code in any build, the released one included; a lint mark says why it is there | `[workspace.lints]` in `Cargo.toml` with `cargo xwin check --profile gate --target x86_64-pc-windows-msvc -p marklore-gate`, `crates/marklore-core/tests/arch_audit.rs` |
 | Architecture check rules (self-test) | `scripts/arch-check-selftest.sh` |
 | Round trip | `regress.sh`, `treeops-rich.sh` (merge verification) |
 | Chrome literals | `scripts/design-lint.sh` |
@@ -127,7 +131,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 | Non-zero tests run (and self-test) | `scripts/cargo-test-nonzero.sh` (`scripts/cargo-test-nonzero-selftest.sh`) |
 | Versioning, reentrancy, identity, write path, feature size | review only |
 
-Allowed disk-write channels in `marklore-gate` are the `#[allow(clippy::disallowed_methods)]` attributes on `mod` declarations (plus the log writer in `main.rs`).
+Allowed disk-write channels in `marklore-gate` are the `#[allow(clippy::disallowed_methods, reason = "…")]` attributes on `mod` declarations (plus the log writer in `main.rs`).
 
 ## Exceptions
 

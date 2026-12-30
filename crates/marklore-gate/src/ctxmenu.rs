@@ -571,7 +571,6 @@ pub fn with_details_entries(
 /// `修复链接…` (when on a broken link in a saved note), `复制` (when text is
 /// selected), `复制指向这里的链接`, `标记给 AI…` (when selected + available), and
 /// `添加属性` / `添加默认属性` (enabled in Read mode). No Edit-only items appear.
-#[allow(clippy::too_many_arguments)]
 pub fn build_read_entries(
     broken_link: bool,
     has_file: bool,
@@ -746,6 +745,7 @@ pub fn edge_selection(entries: &[MenuEntry], last: bool) -> Option<usize> {
     edge_menu_index(entries, last, is_entry_enabled)
 }
 
+#[cfg(any(feature = "shot", test))]
 fn item_matches(label: &str, action: CtxAction, needle: &str, lower: &str) -> bool {
     label == needle
         || match action {
@@ -797,6 +797,7 @@ fn item_matches(label: &str, action: CtxAction, needle: &str, lower: &str) -> bo
 
 /// Finds an enabled entry path `(top_index, Option<submenu_child_index>)` by
 /// Chinese label or lowercase English alias, searching submenus as well.
+#[cfg(any(feature = "shot", test))]
 pub fn find_entry_path(entries: &[MenuEntry], name: &str) -> Option<(usize, Option<usize>)> {
     let needle = name.trim();
     let lower = needle.to_ascii_lowercase();
@@ -838,7 +839,7 @@ pub fn find_entry_path(entries: &[MenuEntry], name: &str) -> Option<(usize, Opti
 }
 
 /// Finds an enabled top-level entry by Chinese label or lowercase English alias.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn find_entry_by_name(entries: &[MenuEntry], name: &str) -> Option<usize> {
     find_entry_path(entries, name).and_then(|(i, sub)| sub.is_none().then_some(i))
 }
@@ -856,6 +857,7 @@ pub fn menu_size(entries: &[MenuEntry]) -> Size<Pixels> {
 }
 
 /// Window-space bounds of top-level row `sub_ix` derived from the menu panel `origin`.
+#[cfg(any(feature = "shot", test))]
 pub(crate) fn submenu_row_rect(
     origin: Point<Pixels>,
     items: &[MenuEntry],
@@ -979,11 +981,12 @@ pub struct CtxMenuView {
 }
 
 impl CtxMenuView {
+    #[cfg(feature = "shot")]
     pub(crate) fn state(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
         (self.selected, self.open_submenu, self.sub_selected)
     }
 
-    #[cfg(feature = "shot")]
+    #[cfg(all(windows, feature = "shot"))]
     pub(crate) fn row_bound(&self, ix: usize) -> Option<Bounds<Pixels>> {
         self.row_bounds.borrow().get(&ix).copied()
     }
@@ -1119,6 +1122,7 @@ pub(crate) enum FloatDismiss {
 }
 
 pub struct ContextMenuState {
+    #[cfg(feature = "shot")]
     pub pos: Point<Pixels>,
     pub items: Vec<MenuEntry>,
     pub link_target: Option<crate::linkbox::LinkTarget>,
@@ -1135,7 +1139,6 @@ pub struct ContextMenuState {
 }
 
 impl Editor {
-    #[allow(clippy::too_many_arguments)]
     fn make_ctx_menu(
         &self,
         pos: Point<Pixels>,
@@ -1182,6 +1185,7 @@ impl Editor {
             picker: None,
         });
         ContextMenuState {
+            #[cfg(feature = "shot")]
             pos,
             items,
             link_target,
@@ -1197,7 +1201,6 @@ impl Editor {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn ctx_menu_bounds(&self) -> Option<Bounds<Pixels>> {
         self.ctx_menu.as_ref().and_then(|m| m.bounds.get())
     }
@@ -1589,7 +1592,6 @@ impl Editor {
         self.finish_open_ctx_menu(pos, None, None, table_cell, resolved_target, true, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_open_ctx_menu(
         &mut self,
         pos: Point<Pixels>,

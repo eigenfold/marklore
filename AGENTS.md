@@ -12,11 +12,12 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 
 ## Commands
 
-- Everything a branch passes before merge: `bash scripts/check.sh` (tests of every crate, shot tests, the Windows build with the disk-write lint, architecture checks and self-test, design lint, shrink-only baselines vs `origin/main`). Single steps:
+- Everything a branch passes before merge: `bash scripts/check.sh` (tests of every crate, shot tests, the Windows build with the disk-write and lock lints, architecture checks and self-test, design lint, shrink-only baselines vs `origin/main`). Single steps:
 - Core & gate unit/audit tests (core includes the strict i18n check): `cargo test -q -p marklore-core` / `cargo test -q -p marklore-gate`
-- Windows gate check & disk-write lint:
+- Every compile error of every crate at once, tests included: `bash scripts/check.sh --only check` (on GitHub: `ci.yml` with scope `check`)
+- Windows gate check, disk-write and lock lints:
   `cargo xwin check --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate`
-  `cargo xwin clippy -q --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods`
+  `cargo xwin clippy -q --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods -D clippy::await_holding_lock`
 - Mechanical checks: `bash scripts/arch-check.sh` (`scripts/arch-check-selftest.sh`), `bash scripts/design-lint.sh`, `bash scripts/i18n-check.sh --strict`
 - Local git hooks (`scripts/git-hooks/`): `git config core.hooksPath scripts/git-hooks` and `git config guard.kit <path to commit-guard.sh>` (set per clone, never committed; every commit and push is refused when `guard.kit` is unset or missing; local banned patterns: `git config --add marklore.bannedPattern '<ERE>'`)
 

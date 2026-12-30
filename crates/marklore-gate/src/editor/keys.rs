@@ -388,6 +388,12 @@ impl Editor {
         self.checkpoint(Kind::Other);
         let before = self.caret.path.clone();
         let block = self.caret.path.block;
+        if let Some(r) = self.source_selection() {
+            self.anchor = None;
+            *self.sel_edge_mut() = Default::default();
+            self.caret = self.doc.enter_source(&before, r.start, r.end);
+            return self.edited(block, cx);
+        }
         let span = self.take_selection();
         self.caret = marklore_core::rules::enter_before_heading(&mut self.doc, &self.caret)
             .unwrap_or_else(|| self.doc.enter(&self.caret));
@@ -1174,7 +1180,7 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
-        if self.is_local_raw_block_cached(&path) {
+        if self.is_local_raw_block_cached(&path) || self.doc.is_code(&path) {
             let stored = self.stored_marks.take();
             self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
             self.marked = None;
@@ -1226,13 +1232,10 @@ impl Editor {
         if let Some(m) = self.marked.clone() {
             return (m, (block, block + 1));
         }
-        if let Some((s, e)) = self.sel()
-            && s.path == e.path
-            && self.is_local_raw_block_cached(&s.path)
-        {
+        if let Some(r) = self.source_selection() {
             self.anchor = None;
-            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
-            return (s.at..e.at, (block, block + 1));
+            *self.sel_edge_mut() = Default::default();
+            return (r, (block, block + 1));
         }
         let span = self.take_selection().unwrap_or((block, block + 1));
         (self.caret.at..self.caret.at, span)
@@ -1416,14 +1419,13 @@ impl EntityInputHandler for Editor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 mod tests {
     use super::*;
 
     /// Shift+Right, Left, Backspace and Delete each take a whole emoji with
     /// its skin tone.
     #[test]
-    #[cfg(feature = "shot")]
     fn arrows_backspace_and_delete_take_one_visible_character() {
         let thumbs = "\u{1F44D}\u{1F3FD}";
         let n = thumbs.len();
@@ -1454,7 +1456,6 @@ mod tests {
     /// Left over an emoji of two characters stops at the edge of the code
     /// before it, still outside the code; Right the same from the other side.
     #[test]
-    #[cfg(feature = "shot")]
     fn a_step_to_the_edge_of_inline_code_takes_one_visible_character() {
         let heart = "\u{2764}\u{FE0F}";
         let source = format!("{heart}`code`{heart}\n");
@@ -1480,7 +1481,6 @@ mod tests {
     /// The column Up and Down keep ends when the text column moves: after
     /// the window got narrower, Down goes on from where the caret stands.
     #[test]
-    #[cfg(feature = "shot")]
     fn the_kept_column_ends_when_the_text_column_moves() {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
@@ -1503,7 +1503,6 @@ mod tests {
     /// Up and Down, with Shift too, keep the column the first press started
     /// from over a shorter block between; a move to the side ends it.
     #[test]
-    #[cfg(feature = "shot")]
     fn up_and_down_keep_the_column_over_a_short_block() {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {

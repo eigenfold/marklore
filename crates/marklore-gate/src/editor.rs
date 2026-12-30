@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EntityInputHandler, FocusHandle, Hsla, KeyBinding,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EntityInputHandler, FocusHandle, KeyBinding,
     ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, UTF16Selection, Window, actions, canvas, div, list, px,
 };
 use marklore_core::edit::{ATOM, Caret, Flat, Landing, Step, TextPath};
@@ -438,7 +438,7 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let undo = crate::undo::UndoLog::with_fresh_doc(&doc, diff_offsets.is_none(), 1);
+        let undo = crate::undo::UndoLog::with_doc(&doc, 1);
         let mut ed = Editor {
             doc,
             file,
@@ -621,7 +621,7 @@ impl Editor {
             self.anchor = None;
             self.editable = self.rich_active();
             self.bump_rev();
-            self.undo.init_shadow(&self.doc, true, self.doc_rev);
+            self.undo.init_shadow(&self.doc, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
             self.reconcile_title_edit_after_replace(keep_unlisted, cx);
@@ -705,7 +705,7 @@ impl Editor {
         if from_source {
             self.undo.follow_rev(prev_rev, self.doc_rev);
         }
-        self.undo.init_shadow(&self.doc, true, self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc_rev);
         if self.is_diff() || self.modes.verbatim.is_some() {
             self.refresh_dirty(text);
         } else {
@@ -1557,7 +1557,6 @@ fn clamp_scroll_offset(block: usize, offset_y: f32, item_count: usize) -> Option
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn can_undo_or_redo(can_format: bool, is_read: bool, rich_ok: bool, rich_blocked: bool, is_diff: bool, is_index_view: bool, is_generated_index: bool, raw_top: bool, marked: bool) -> bool {
     if marked || (is_diff && is_read) || is_generated_index { return false; }
     if is_read && (!rich_ok || rich_blocked) && !is_index_view && !raw_top { return false; }
@@ -1633,7 +1632,6 @@ impl Editor {
     }
 
     /// Puts the caret somewhere (scripts; `select`: the selection extended).
-    #[allow(dead_code)]
     pub fn place(&mut self, caret: Caret, select: bool, cx: &mut Context<Self>) {
         self.finish_composition(cx);
         self.move_to(caret, select, cx);
@@ -1649,7 +1647,6 @@ impl Editor {
         self.click_at(caret, false, shift, window.modifiers().alt, count, formula, None, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn click_at(
         &mut self,
         caret: Caret,
@@ -1789,6 +1786,7 @@ impl Editor {
     }
 
     /// The word at a caret (a double-click), or its whole block (triple).
+    #[cfg(feature = "shot")]
     pub fn select_unit(&mut self, caret: Caret, word: bool, cx: &mut Context<Self>) {
         let caret = self.sanitize_caret_cached(caret);
         let text = self.flat_cached(&caret.path).map(|f| f.text).unwrap_or_default();
@@ -2033,6 +2031,13 @@ impl Editor {
         cx.read_from_clipboard()
     }
 
+    pub(crate) fn source_selection(&self) -> Option<Range<usize>> {
+        let r = self.sel_in_block()?;
+        let path = &self.caret.path;
+        (self.node_selection().is_none() && self.cells.sel.is_none()
+            && (self.doc.is_code(path) || self.is_raw_block_open(path))).then_some(r)
+    }
+
     /// Pastes text, read as Markdown (scripts call this too).
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.paste_text_with_mode(text, crate::settings::current().type_markdown, cx);
@@ -2041,6 +2046,9 @@ impl Editor {
     pub(crate) fn paste_text_with_mode(&mut self, text: &str, markdown: bool, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
+            return;
+        }
+        if self.paste_source_selection(Some(text), cx) {
             return;
         }
         let mut prepared = if markdown {
@@ -2090,17 +2098,6 @@ impl Editor {
                 return;
             }
             self.checkpoint(Kind::Other);
-        }
-        if let Some((s, e)) = self.sel()
-            && s.path == e.path
-            && self.is_local_raw_block_cached(&s.path)
-        {
-            let block = s.path.block;
-            self.anchor = None;
-            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
-            self.caret = self.doc.replace_raw_range(&s.path, s.at, e.at, text);
-            self.edited_span(block, block + 1, cx);
-            return;
         }
         let block = self.caret.path.block;
         let (mut lo, mut hi) = self.take_selection().unwrap_or((block, block + 1));
@@ -2352,7 +2349,7 @@ impl Editor {
         }
         self.set_dirty(dirty);
         self.bump_rev();
-        self.undo.init_shadow(&self.doc, self.diff_offsets.is_none(), self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc_rev);
         self.active = None;
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
@@ -2402,6 +2399,7 @@ impl Editor {
         cx.notify();
     }
 
+    #[cfg(feature = "shot")]
     pub(crate) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             self.undo.clear();

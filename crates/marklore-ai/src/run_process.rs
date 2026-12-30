@@ -60,7 +60,7 @@ impl RunProcess {
 mod job {
     use std::{
         ffi::c_void,
-        mem::{size_of, zeroed},
+        mem::size_of,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         process::Child,
         ptr::{null, null_mut},
@@ -77,6 +77,7 @@ mod job {
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 
     #[repr(C)]
+    #[derive(Default)]
     struct BasicJobLimits {
         time_limits: [i64; 2],
         flags: u32,
@@ -88,6 +89,7 @@ mod job {
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct JobLimits {
         basic: BasicJobLimits,
         io_counters: [u64; 6],
@@ -95,6 +97,7 @@ mod job {
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct JobAccounting {
         times: [i64; 4],
         page_faults: u32,
@@ -104,6 +107,7 @@ mod job {
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct ThreadEntry {
         size: u32,
         usage: u32,
@@ -131,47 +135,66 @@ mod job {
     }
 
     pub fn new() -> Option<OwnedHandle> {
+        // SAFETY: Null attributes and name create an unnamed private job object, returning a handle or null.
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
             return None;
         }
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
-        let mut limits: JobLimits = unsafe { zeroed() };
+        let mut limits = JobLimits::default();
         limits.basic.flags = JOB_KILL_ON_CLOSE;
-        let set = unsafe {
-            SetInformationJobObject(
+        // SAFETY: `job` is a valid newly created handle exclusively owned by `OwnedHandle`; `limits` is
+        // `#[repr(C)]` matching `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` with exact size `size_of::<JobLimits>()`.
+        let (job, set) = unsafe {
+            let job = OwnedHandle::from_raw_handle(job);
+            let set = SetInformationJobObject(
                 job.as_raw_handle(), JOB_EXTENDED_LIMIT, (&limits as *const JobLimits).cast(),
                 size_of::<JobLimits>() as u32,
-            )
+            );
+            (job, set)
         };
         (set != 0).then_some(job)
     }
 
     pub fn add(job: &OwnedHandle, child: &Child) -> bool {
+        // SAFETY: Both `job` and `child` hold live, valid process/job handles for the duration of the call.
         unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0 }
     }
 
     /// Starts a process created suspended. `Child` keeps no handle of its
     /// first thread, so the thread is looked up.
     pub fn resume(process_id: u32) -> bool {
+        // SAFETY: `SNAPSHOT_THREADS` takes no pointers and returns a snapshot handle, null, or `INVALID_HANDLE_VALUE`.
         let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_THREADS, 0) };
-        // A failed snapshot is INVALID_HANDLE_VALUE, not null.
-        if snapshot as isize == -1 {
+        // A failed snapshot is INVALID_HANDLE_VALUE, not null; OwnedHandle also forbids null.
+        if snapshot.is_null() || snapshot as isize == -1 {
             return false;
         }
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let mut entry: ThreadEntry = unsafe { zeroed() };
-        entry.size = size_of::<ThreadEntry>() as u32;
+        let mut entry = ThreadEntry {
+            size: size_of::<ThreadEntry>() as u32,
+            ..Default::default()
+        };
         let mut resumed = false;
-        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+        // SAFETY: `snapshot` is a valid non-null handle exclusively owned by `OwnedHandle`;
+        // `entry` is `#[repr(C)]` matching `THREADENTRY32` with `dwSize` set to its byte size.
+        let (snapshot, mut more) = unsafe {
+            let snapshot = OwnedHandle::from_raw_handle(snapshot);
+            let more = Thread32First(snapshot.as_raw_handle(), &mut entry) != 0;
+            (snapshot, more)
+        };
         while more {
             if entry.process_id == process_id {
+                // SAFETY: `OpenThread` takes only integer flags and a thread ID, returning a handle or null.
                 let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread_id) };
                 if !thread.is_null() {
-                    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-                    resumed |= unsafe { ResumeThread(thread.as_raw_handle()) } != u32::MAX;
+                    // SAFETY: `thread` is a valid non-null handle exclusively owned by `OwnedHandle`
+                    // and kept alive across `ResumeThread`.
+                    resumed |= unsafe {
+                        let thread = OwnedHandle::from_raw_handle(thread);
+                        ResumeThread(thread.as_raw_handle())
+                    } != u32::MAX;
                 }
             }
+            // SAFETY: `snapshot` stays open and `entry` still has `size == size_of::<ThreadEntry>()`.
             more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
         }
         resumed
@@ -181,12 +204,15 @@ mod job {
     /// they are gone.
     pub fn end(job: &OwnedHandle) {
         let job = job.as_raw_handle();
+        // SAFETY: `job` is a live job object handle borrowed from `&OwnedHandle`.
         if unsafe { TerminateJobObject(job, 1) } == 0 {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let mut accounting: JobAccounting = unsafe { zeroed() };
+            let mut accounting = JobAccounting::default();
+            // SAFETY: `job` is live; `accounting` is `#[repr(C)]` matching
+            // `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` with exact size `size_of::<JobAccounting>()`.
             let read = unsafe {
                 QueryInformationJobObject(
                     job, JOB_BASIC_ACCOUNTING, (&mut accounting as *mut JobAccounting).cast(),

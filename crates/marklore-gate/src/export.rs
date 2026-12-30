@@ -30,8 +30,7 @@ use crate::settings::{
 };
 use crate::theme::Theme;
 
-// Disk-write channel named in ARCHITECTURE.md ("Side effects").
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "writes the page to print: a disk-write channel of ARCHITECTURE.md")]
 #[path = "pdf_print.rs"]
 pub(crate) mod pdf_print;
 #[path = "export_fonts.rs"]
@@ -1176,7 +1175,6 @@ pub fn export_multi_to_pdf(
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_to_folder(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -1208,7 +1206,6 @@ pub fn export_multi_to_folder(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_to_zip(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,

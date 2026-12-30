@@ -1416,7 +1416,6 @@ mod suite {
     #[cfg(feature = "shot")]
     fn open_moved_row(search: bool) {
         use crate::editor::OpenDisposition;
-        use gpui::AppContext;
         let dir = marklore_core::paths::canonical_temp_dir()
             .join(format!("marklore-moved-row-{search}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

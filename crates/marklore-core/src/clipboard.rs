@@ -2165,7 +2165,7 @@ fn try_paste(
         || doc.is_math_display(&caret.path)
         || doc.is_local_raw_block(&caret.path)
     {
-        let end = doc.paste_in_code(caret, text);
+        let end = doc.replace_raw_range(&caret.path, caret.at, caret.at, text);
         return finish(doc, end);
     }
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -2457,7 +2457,7 @@ pub(crate) fn paste_html_impl(
         || doc.is_math_display(&caret.path)
         || doc.is_local_raw_block(&caret.path)
     {
-        return (doc.paste_in_code(caret, plain), None);
+        return (doc.replace_raw_range(&caret.path, caret.at, caret.at, plain), None);
     }
     if let Some(blocks) = crate::rawview::parse_clipboard_html(html) {
         if caret.path.cell.is_some() {

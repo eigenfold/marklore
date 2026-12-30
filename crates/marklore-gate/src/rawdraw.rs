@@ -162,16 +162,6 @@ pub(crate) fn active_footnotes_pair() -> Option<(Arc<FootnoteIndex>, bool)> {
     })
 }
 
-pub(crate) fn active_footnotes_hash() -> u64 {
-    RAW_DOC_CTX.with(|c| {
-        let ctx = c.borrow();
-        match ctx.footnotes.as_ref().filter(|f| !f.is_empty()) {
-            Some(f) => (f.index_hash() << 1) | u64::from(ctx.is_read),
-            None => 0,
-        }
-    })
-}
-
 pub(crate) fn with_active_footnotes<R>(
     f: impl FnOnce(Option<(&FootnoteIndex, bool)>) -> R,
 ) -> R {
@@ -686,7 +676,6 @@ fn push_styled_segment(
 /// Converts math-free `Inline` nodes into a contiguous string and matching `TextRun`s
 /// for GPUI `StyledText` (pattern adapted from `Ely-GPUI-Components`
 /// `crates/ely-documents/src/render.rs`, MIT).
-#[allow(clippy::too_many_arguments)]
 fn push_inlines_to_runs<'a>(
     inlines: &'a [Inline],
     html_stack: &[marklore_core::HtmlMark],
@@ -932,7 +921,6 @@ fn styled_text_from_runs(
 // Inline layout element for cells/blocks containing `Inline::Math`
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn build_inline_cached(
     flat: &Flat,
     style: &TextStyle,
@@ -1373,12 +1361,12 @@ use drawn::DrawnAt;
 pub(crate) use drawn::{DrawnText, DrawnTexts};
 use html::{HtmlBox, RawHost, render_html_blocks};
 use table::{PreparedTable, TableTexts, cell_images, render_table};
-pub use table::{TableBoxes, TableHits, TablePins};
+pub use table::{TableHits, TablePins};
 pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_raw_texts, note_table};
 #[cfg(test)]
 pub(crate) use table::table_work;
 #[cfg(feature = "shot")]
-pub use table::table_cell_center;
+pub use table::{TableBoxes, table_cell_center};
 
 #[cfg(test)]
 mod tests {

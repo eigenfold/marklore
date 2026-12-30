@@ -42,7 +42,6 @@ pub(super) fn prepare_move_link_rewrites(
 
 /// Plans the new links of `all_notes` after `moves_str`: of a draft in
 /// `draft_map`, of a saved note in `disk_writes`. Gives the drafts changed.
-#[allow(clippy::too_many_arguments)]
 fn prepare_link_rewrites(
     folders: &mut Listings,
     all_notes: Vec<PathBuf>,
@@ -709,7 +708,6 @@ pub(super) fn upsert_prepared_disk_write(
 /// already planned for it. `transform` gets the text with its own line ends:
 /// one that does not keep them itself goes through `change_lines`. `folders`
 /// is the operation's listing, made before it moves anything.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn upsert_disk_write(
     folders: &mut Listings,
     disk_writes: &mut Vec<PreparedDiskWrite>,
@@ -1841,7 +1839,7 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
     const FOF_NOERRORUI: u16 = 0x0400;
 
     #[repr(C)]
-    #[allow(non_snake_case)]
+    #[expect(non_snake_case, reason = "the field names of `SHFILEOPSTRUCTW` in the Windows headers")]
     struct SHFILEOPSTRUCTW {
         hwnd: *mut c_void,
         wFunc: u32,
@@ -1873,6 +1871,8 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
     };
+    // SAFETY: `from_utf16` is double-NUL-terminated UTF-16 outliving the call; `op` matches
+    // 64-bit Windows `SHFILEOPSTRUCTW` (assumes 64-bit MSVC layout; 32-bit x86 uses 1-byte packing).
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 || op.fAnyOperationsAborted != 0 {
         Err(tf!("无法移到回收站 (code={rc})", rc => rc))
