@@ -1235,6 +1235,28 @@ impl Editor {
         }
     }
 
+    pub(crate) fn close_page_ctx_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx_menu.as_ref().is_some_and(|m| m.source_target.is_none()) {
+            self.close_ctx_menu(restore_focus, window, cx);
+        }
+    }
+
+    pub(crate) fn close_source_ctx_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctx_menu.as_ref().is_some_and(|m| m.source_target.is_some()) {
+            self.close_ctx_menu(restore_focus, window, cx);
+        }
+    }
+
     pub(crate) fn has_dismissible_float(&self, cx: &App) -> bool {
         self.math_pop.is_some()
             || self.breadcrumb.has_open_menu()

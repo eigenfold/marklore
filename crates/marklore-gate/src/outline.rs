@@ -564,10 +564,6 @@ impl Render for OutlineView {
                 let on_escape = this.on_escape.clone();
                 on_escape(window, cx);
                 cx.stop_propagation();
-            }))
-            .on_scroll(cx.listener(|this, _, _, _| {
-                this.following = false;
-                this.sync_manual_scroll();
             }));
 
         self.hierarchy

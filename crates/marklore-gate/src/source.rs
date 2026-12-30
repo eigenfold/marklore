@@ -536,8 +536,8 @@ pub struct SourceView {
     reveal_center: bool,
     reveal_tries: u8,
     sync: Option<Task<()>>,
-    /// The view losing the keys, and the window going inactive.
-    leave_subs: Option<[gpui::Subscription; 2]>,
+    /// Drag-end subscriptions (`watch_drag_end`) plus the IME commit blur listener.
+    leave_subs: Option<[gpui::Subscription; 4]>,
     pub(crate) scrollbar: Rc<crate::scrollbar::Scrollbar>,
     pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
@@ -569,7 +569,7 @@ impl SourceView {
     pub fn new(editor: WeakEntity<Editor>, text: String, shared: Rc<RefCell<String>>, style: TextStyle, read_only: bool, plain_text: bool, cx: &mut Context<Self>) -> SourceView {
         let buf = Buffer::with_shared(text, shared.clone());
         let list = ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW));
-        let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::new(list.clone(), editor.clone()));
+        let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(list.clone(), cx.entity_id()));
         SourceView {
             editor,
             read_only,
@@ -1429,6 +1429,10 @@ impl SourceView {
             return;
         }
         self.drag_pos = ev.position;
+        self.reveal = false;
+        self.reveal_center = false;
+        self.reveal_tries = 0;
+        self.find_reveal = None;
         let before_keys = self.pending_drag.take().map(|(_, _, keys)| keys)
             .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag, window, cx));
         self.pending_drag = Some((self.rev, ev.position, before_keys));
@@ -1481,13 +1485,19 @@ impl SourceView {
         });
         self.edge_track = track;
         match res {
-            crate::find::input_drag::EdgeStep::Inside | crate::find::input_drag::EdgeStep::AtEnd => {
+            crate::find::input_drag::EdgeStep::Inside => {
+                self.edge_drag = None;
+                return;
+            }
+            crate::find::input_drag::EdgeStep::AtEnd => {
+                self.edge_track.park_at_end(&self.list, pos);
                 self.edge_drag = None;
                 return;
             }
             crate::find::input_drag::EdgeStep::Wait => {}
             crate::find::input_drag::EdgeStep::Scrolled { more } => {
                 if !more {
+                    self.edge_track.park_at_end(&self.list, pos);
                     self.edge_drag = None;
                 }
                 if !self.following_scroll {
@@ -1589,6 +1599,10 @@ impl SourceView {
     /// The selection's end to the pointer; past the top or bottom edge, to the
     /// line shown there. While the page scrolls at an edge, only that moves it.
     fn drag_to(&mut self, mut pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.reveal = false;
+        self.reveal_center = false;
+        self.reveal_tries = 0;
+        self.find_reveal = None;
         let view = self.list.viewport_bounds();
         if view.size.height > px(0.0) {
             let top = (view.top() + self.toolbar_cover).min(view.bottom());
@@ -1602,10 +1616,9 @@ impl SourceView {
             if at != self.buf.head {
                 // The pointer says where the selection ends, so its end is not
                 // scrolled into view: a drag moves the page only from the edge.
-                let reveal = self.reveal;
                 self.buf.move_to(at, true);
                 self.moved(cx);
-                self.reveal = reveal;
+                self.reveal = false;
             }
         }
     }
@@ -1839,7 +1852,7 @@ impl SourceView {
     }
 
     /// After the frame: the caret brought into view (or centered after layout).
-    fn after_paint(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_painted(window.scale_factor());
         if self.reveal {
             let at = self
@@ -1933,6 +1946,13 @@ impl SourceView {
                     self.find_reveal = None;
                 }
             }
+        }
+        if self.dragging
+            && self.edge_drag.is_none()
+            && let Some(pos) = self.edge_track.resume_if_grown(&self.list, self.drag_viewport())
+        {
+            self.edge_drag = Some(pos);
+            self.edge_scroll(0.0, window, cx);
         }
     }
 }
@@ -2060,8 +2080,19 @@ impl Render for SourceView {
         SOURCE_RENDER_COUNT.set(SOURCE_RENDER_COUNT.get() + 1);
         if self.leave_subs.is_none() {
             let focus = self.focus.clone();
-            let blur = cx.on_blur(&focus, window, |v, window, cx| {
-                v.end_drag();
+            let [drag_blur, drag_act, drag_esc] = crate::find::input_drag::watch_drag_end(
+                &focus,
+                window,
+                cx,
+                |v, _, cx| {
+                    let stopped = v.end_drag();
+                    if stopped {
+                        cx.notify();
+                    }
+                    stopped
+                },
+            );
+            let ime_blur = cx.on_blur(&focus, window, |v, window, cx| {
                 let committed = v.commit_composition(cx);
                 if v.sync.take().is_some() || committed {
                     let ed = v.editor.clone();
@@ -2072,12 +2103,7 @@ impl Render for SourceView {
                     });
                 }
             });
-            let activation = cx.observe_window_activation(window, |v, window, _| {
-                if !window.is_window_active() {
-                    v.end_drag();
-                }
-            });
-            self.leave_subs = Some([blur, activation]);
+            self.leave_subs = Some([drag_blur, drag_act, drag_esc, ime_blur]);
         }
         if let Some((style, inset, cover)) = self
             .editor
@@ -2142,10 +2168,6 @@ impl Render for SourceView {
                 v.markdown_key(|b| Some(crate::editor::toolbar::markdown::footnote(b)), cx);
             }))
             .on_action(cx.listener(|v, _: &crate::editor::CloseFind, _, cx| {
-                if v.end_drag() {
-                    cx.notify();
-                    return;
-                }
                 if v.cancel_composition(cx) {
                     return;
                 }
@@ -2259,7 +2281,7 @@ impl Render for SourceView {
                             }
                         });
                         let _ = ed.update(cx, |e, cx| {
-                            e.close_ctx_menu(false, window, cx);
+                            e.close_source_ctx_menu(false, window, cx);
                             if e.source_pane_used() {
                                 cx.notify();
                             }
@@ -2279,34 +2301,15 @@ impl Render for SourceView {
                                 let before = e.body_size;
                                 e.step_body_size(step, cx);
                                 if e.body_size != before {
-                                    e.dismiss_floating_on_viewport_change(window, cx);
+                                    e.dismiss_floating_on_viewport_change(
+                                        crate::editor::ViewportChange::SharedTextSize,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             });
                         });
                         let focus = post.read(cx).focus.clone();
-                        let esc_focus = focus.clone();
-                        let esc_src = post.downgrade();
-                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
-                            if phase != gpui::DispatchPhase::Capture
-                                || ev.keystroke.key != "escape"
-                                || ev.keystroke.modifiers.modified()
-                                || !esc_focus.is_focused(window)
-                            {
-                                return;
-                            }
-                            if esc_src
-                                .update(cx, |v, cx| {
-                                    let stopped = v.end_drag();
-                                    if stopped {
-                                        cx.notify();
-                                    }
-                                    stopped
-                                })
-                                .unwrap_or(false)
-                            {
-                                cx.stop_propagation();
-                            }
-                        });
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
                         }
@@ -2447,7 +2450,7 @@ impl EntityInputHandler for SourceView {
         if self.read_only { return; }
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
-        self.dragging = false;
+        self.end_drag();
         let r = bufime::target_range(&self.buf, &self.marked, r16);
         if let Some(splice) = self.ime.finish_replace(&mut self.buf, &mut self.marked, r.clone(), text) {
             self.splice(splice);
@@ -2467,7 +2470,7 @@ impl EntityInputHandler for SourceView {
         if self.read_only { return; }
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
-        self.dragging = false;
+        self.end_drag();
         match self.ime.replace_and_mark(&mut self.buf, &mut self.marked, r16, text, new_sel) {
             MarkStep::Cancelled(Some(splice)) | MarkStep::Updated(splice) => {
                 self.splice(splice);

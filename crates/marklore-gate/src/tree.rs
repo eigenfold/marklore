@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
+use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{t, tf};
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, CaseTwins, DropPlace, IndexEdit};
@@ -605,6 +605,26 @@ impl Tree {
 
     pub(crate) fn is_dragging_or_resizing(&self) -> bool {
         self.drag.is_some() || self.resize.is_some()
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn kb_tip_for_test(&self) -> bool {
+        self.kb_tip
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn set_kb_tip_for_test(&mut self, on: bool) {
+        self.kb_tip = on;
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn scroll_to_top_for_test(&self) {
+        self.scroll.0.borrow().base_handle.set_offset(Point::default());
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn scroll_bounds_for_test(&self) -> Bounds<Pixels> {
+        self.scroll.0.borrow().base_handle.bounds()
     }
 
     /// The width to save in settings (None: the default).
@@ -1918,6 +1938,17 @@ impl Shell {
         waited | pk.update(cx, |p, cx| p.is_sidebar_active() && p.dismiss(false, None, cx))
     }
 
+    /// Runs only after the library tree actually moved or started gliding.
+    pub(super) fn on_sidebar_tree_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_list_peek(cx);
+        if let Some(tree) = self.tree.as_mut()
+            && tree.kb_tip
+        {
+            tree.kb_tip = false;
+            cx.notify();
+        }
+    }
+
     /// The search results go or change: nothing opens for their rows any more.
     pub(crate) fn dismiss_search_peek(&mut self, cx: &mut Context<Self>) {
         self.stop_sidebar_wait();
@@ -2673,28 +2704,6 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
             {
                 cx.stop_propagation();
             }
-        });
-        let owner = drag_owner.clone();
-        window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
-            if phase != DispatchPhase::Capture { return; }
-            let need = owner.upgrade().is_some_and(|shell| {
-                let s = shell.read(cx);
-                let pk = s.note_peek().read(cx);
-                !pk.card_bounds().is_some_and(|b| b.contains(&ev.position))
-                    && s.is_over_sidebar_list(ev.position)
-                    && (pk.is_sidebar_active()
-                        || s.tree.as_ref().is_some_and(|t| t.kb_tip || t.preview.is_waiting()))
-            });
-            if !need {
-                return;
-            }
-            let _ = owner.update(cx, |s, cx| {
-                s.dismiss_list_peek(cx);
-                if let Some(tree) = s.tree.as_mut() && tree.kb_tip {
-                    tree.kb_tip = false;
-                    cx.notify();
-                }
-            });
         });
     }).absolute();
     let theme = crate::theme::current();

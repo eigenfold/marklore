@@ -799,6 +799,7 @@ impl Editor {
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()
+            || (self.dragging && self.drag.edge_track.is_parked())
             || self.math_pop.is_some()
             || self.last_post_img_state != (self.image_editing(), crate::settings::revision())
         {
@@ -864,14 +865,41 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
+    /// Ends older outline/reveal navigation before a new manual wheel scroll
+    /// starts, so `note_manual_scroll` afterwards never cancels the new glide.
+    pub(crate) fn end_navigation_before_scroll(&mut self) -> bool {
+        let had_outline = self.outline_target.take().is_some();
+        let had_pending = self.pending_index_scroll.take().is_some()
+            || self.has_pending_reveal();
+        self.clear_pending_reveal();
+        if had_outline || had_pending {
+            self.smooth_scroll.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Closes every transient editor float after the page under them actually
     /// scrolled or changed size (text zoom or inline diagram zoom).
     pub(crate) fn dismiss_floating_on_viewport_change(
         &mut self,
+        kind: ViewportChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::smooth_scroll::note_scroll_effect();
+        match kind {
+            ViewportChange::PageScroll => {}
+            ViewportChange::PageLayout => {
+                crate::smooth_scroll::note_view_scroll(cx.entity_id());
+            }
+            ViewportChange::SharedTextSize => {
+                crate::smooth_scroll::note_view_scroll(cx.entity_id());
+                if let Some(src) = &self.modes.source {
+                    crate::smooth_scroll::note_view_scroll(src.entity_id());
+                }
+            }
+        }
         if self.has_peek_wait() {
             self.stop_peek_waits(cx);
         }
@@ -889,8 +917,15 @@ impl Editor {
                 self.close_backlinks_card(cx);
             }
         }
-        if self.ctx_menu.is_some() {
-            self.close_ctx_menu(true, window, cx);
+        match kind {
+            ViewportChange::SharedTextSize => {
+                if self.ctx_menu.is_some() {
+                    self.close_ctx_menu(true, window, cx);
+                }
+            }
+            ViewportChange::PageScroll | ViewportChange::PageLayout => {
+                self.close_page_ctx_menu(true, window, cx);
+            }
         }
         if self.breadcrumb.has_open_menu() {
             self.close_breadcrumb_menu(cx);
@@ -911,6 +946,16 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewportChange {
+    /// Page scrolled via `SmoothScroller` (already emitted `note_view_scroll`).
+    PageScroll,
+    /// Page layout changed without `SmoothScroller` (e.g. inline diagram zoom).
+    PageLayout,
+    /// Shared body text size changed (affects both rich page and split source pane).
+    SharedTextSize,
+}
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _editor_lease = enter_editor_lease();
@@ -927,17 +972,18 @@ impl Render for Editor {
         self.sync_focus_origin_subs(window, cx);
         if self.drag.leave_subs.is_none() {
             let focus = self.focus.clone();
-            let blur = cx.on_blur(&focus, window, |e, _, cx| {
-                if e.stop_drag() {
-                    cx.notify();
-                }
-            });
-            let activation = cx.observe_window_activation(window, |e, window, cx| {
-                if !window.is_window_active() && e.stop_drag() {
-                    cx.notify();
-                }
-            });
-            self.drag.leave_subs = Some([blur, activation]);
+            self.drag.leave_subs = Some(crate::find::input_drag::watch_drag_end(
+                &focus,
+                window,
+                cx,
+                |e, _, cx| {
+                    let stopped = e.stop_drag();
+                    if stopped {
+                        cx.notify();
+                    }
+                    stopped
+                },
+            ));
         }
         if !self.doc.blocks.is_empty() {
             self.smooth_scroll.warm_ahead_if_idle(window);
@@ -1195,10 +1241,6 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
-                if e.stop_drag() {
-                    cx.notify();
-                    return;
-                }
                 if e.cancel_image_gesture(cx) {
                     return;
                 }
@@ -1264,7 +1306,6 @@ impl Render for Editor {
                         ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let up_mouse = ctx_mouse.clone();
-                        let esc_ed = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
                             if ev.button != MouseButton::Left {
@@ -1407,24 +1448,6 @@ impl Render for Editor {
                         });
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
-                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Capture
-                                || ev.keystroke.key != "escape"
-                                || ev.keystroke.modifiers.modified()
-                                || !esc_ed.read(cx).focus.is_focused(window)
-                            {
-                                return;
-                            }
-                            if esc_ed.update(cx, |e, cx| {
-                                let stopped = e.stop_drag();
-                                if stopped {
-                                    cx.notify();
-                                }
-                                stopped
-                            }) {
-                                cx.stop_propagation();
-                            }
-                        });
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                             if phase == DispatchPhase::Capture {
                                 if mover.read(cx).index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
@@ -1494,7 +1517,7 @@ impl Render for Editor {
                                         let before = e.body_size;
                                         e.step_body_size(step, cx);
                                         if e.body_size != before {
-                                            e.dismiss_floating_on_viewport_change(window, cx);
+                                            e.dismiss_floating_on_viewport_change(ViewportChange::SharedTextSize, window, cx);
                                         }
                                     });
                                 }
@@ -1512,11 +1535,14 @@ impl Render for Editor {
                                     // (Electron's setting 触控板、滚轮与滚动条).
                                     if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                         cx.stop_propagation();
+                                        zoomer.update(cx, |e, _| {
+                                            e.end_navigation_before_scroll();
+                                        });
                                         let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                        if smooth.scroll_wheel(delta, motion, window, cx) {
+                                        if smooth.scroll_wheel(delta, motion, window, cx).moved {
                                             zoomer.update(cx, |e, cx| {
                                                 e.note_manual_scroll(cx);
-                                                e.dismiss_floating_on_viewport_change(window, cx);
+                                                e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
                                             });
                                         }
                                     }

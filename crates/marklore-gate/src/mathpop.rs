@@ -1049,6 +1049,7 @@ impl MathInput {
 
     /// After an edit: drawn again, the editor told (once this update ends).
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.drag.stop();
         *self.draft.borrow_mut() = self.buf.text.clone();
         self.invalidate_painted();
         self.goal_x = None;
@@ -1401,9 +1402,7 @@ impl Render for MathInput {
             }))
             .on_action(cx.listener(|v, _: &MathCommit, w, cx| v.finish(true, w, cx)))
             .on_action(cx.listener(|v, _: &MathCancel, w, cx| {
-                if !v.drag.stop() {
-                    v.finish(false, w, cx);
-                }
+                v.finish(false, w, cx);
             }))
             .on_action(cx.listener(|v, _: &MathSave, w, cx| v.save(w, cx)))
             .on_action(cx.listener(|v, _: &Left, _, cx| v.sideways(false, false, cx)))

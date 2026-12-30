@@ -517,6 +517,22 @@ impl NotePeek {
         }
     }
 
+    pub(super) fn contents_list_ids(&self) -> (Option<EntityId>, Option<EntityId>) {
+        let hovered = self.contents.hovered.as_ref().and_then(|r| match r.source {
+            PeekSourceKind::ContentsRow { list, .. } => Some(list),
+            _ => None,
+        });
+        let active = self
+            .is_contents_active()
+            .then(|| self.source.as_ref())
+            .flatten()
+            .and_then(|s| match s {
+                PeekSourceKind::ContentsRow { list, .. } => Some(*list),
+                _ => None,
+            });
+        (hovered, active)
+    }
+
     #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_waiting_for_contents(&self) -> bool {
         self.contents.wait.is_waiting()
@@ -553,18 +569,26 @@ pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
         window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Some(pk) = wheel.upgrade()
-                && (pk.read(cx).contents.hovered.is_some() || pk.read(cx).is_contents_active())
                 && !pk.read(cx).contains_pointer(ev.position)
             {
-                let before = crate::smooth_scroll::scroll_epoch();
-                let pk = pk.downgrade();
-                window.defer(cx, move |_, cx| {
-                    if crate::smooth_scroll::scroll_epoch() != before
-                        && let Some(pk) = pk.upgrade()
-                    {
-                        pk.update(cx, |p, cx| p.close_contents(None, cx));
-                    }
-                });
+                let (hovered_list, active_list) = pk.read(cx).contents_list_ids();
+                if hovered_list.is_some() || active_list.is_some() {
+                    let h_snap = hovered_list.map(|id| (id, crate::smooth_scroll::view_scroll_epoch(id)));
+                    let a_snap = active_list
+                        .filter(|id| Some(*id) != hovered_list)
+                        .map(|id| (id, crate::smooth_scroll::view_scroll_epoch(id)));
+                    let pk = pk.downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let Some(pk) = pk.upgrade() else {
+                            return;
+                        };
+                        for (id, before) in [h_snap, a_snap].into_iter().flatten() {
+                            if crate::smooth_scroll::view_scroll_epoch(id) != before {
+                                pk.update(cx, |p, cx| p.close_contents(Some(id), cx));
+                            }
+                        }
+                    });
+                }
             }
         });
     }).absolute().inset_0()

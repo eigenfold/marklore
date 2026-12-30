@@ -1284,7 +1284,7 @@ mod suite {
     #[test]
     fn ctrl_under_a_resting_pointer_previews_the_row_unless_it_is_a_shortcut() {
         use crate::shell_style::motion;
-        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, size};
 
         struct TempDir(PathBuf);
         impl Drop for TempDir {
@@ -1298,6 +1298,10 @@ mod suite {
         std::fs::create_dir_all(&lib).unwrap();
         for name in ["one.md", "two.md"] {
             std::fs::write(lib.join(name), "# Note\n\ntext\n").unwrap();
+        }
+        // Enough rows below them for the list to scroll.
+        for i in 0..60 {
+            std::fs::write(lib.join(format!("z-{i:02}.md")), "# Note\n").unwrap();
         }
         let lib = lib.canonicalize().unwrap_or(lib);
         let (one, two) = (lib.join("one.md"), lib.join("two.md"));
@@ -2375,7 +2379,7 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn wheel_scroll_and_folder_toggle_recompute_hovered_row_under_resting_pointer() {
-        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, size};
 
         struct TempDir(PathBuf);
         impl Drop for TempDir {
