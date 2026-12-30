@@ -511,8 +511,11 @@ impl Editor {
 
     pub(crate) fn paste_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let item = Self::read_clipboard_item(cx);
+        // Only text that was copied as text: files are classified below.
         if self.source_selection().is_some()
-            && let Some(text) = item.as_ref().and_then(|item| item.text())
+            && let Some(text) = item.as_ref()
+                .filter(|item| item.entries().iter().any(|e| matches!(e, ClipboardEntry::String(s) if !s.text().is_empty())))
+                .and_then(|item| item.text())
         {
             return self.paste_text_with_mode(&text, false, cx);
         }
@@ -1014,7 +1017,18 @@ impl Editor {
         }
         self.checkpoint_isolated();
         let block = self.caret.path.block;
-        let (lo, hi) = self.take_selection().unwrap_or((block, block + 1));
+        // Images that go after the block take the place of nothing in it.
+        let kept = self.node_selection().is_none()
+            && self.cells.sel.is_none()
+            && self.sel().is_none_or(|(s, e)| s.path == e.path)
+            && self.doc.image_goes_after(&self.caret.path).is_some();
+        let (lo, hi) = if kept {
+            self.anchor = None;
+            *self.sel_edge_mut() = Default::default();
+            (block, block + 1)
+        } else {
+            self.take_selection().unwrap_or((block, block + 1))
+        };
         self.caret = self.doc.insert_images(&self.caret, images);
         self.edited_span(lo, hi, cx);
     }
@@ -1136,6 +1150,48 @@ mod tests {
         let in_tbl = with_table_entries(base, true, true);
         let in_tbl_with_img = with_image_entry(in_tbl.clone(), true, true);
         assert_eq!(in_tbl_with_img.len(), in_tbl.len());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_image_keeps_the_source_text_selected_when_it_comes() {
+        use crate::editor::Undo;
+        let images = [ImportedImage { url: "assets/a.png".into(), label: "pic".into() }];
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            crate::editor::enable_test_clipboard();
+            for (src, open_raw) in [("```\nabcdef\n```\n\nTail\n", false), ("<div>abcdef</div>\n\nTail\n", true)] {
+                let editor = crate::editor::state_tests::test_editor("keep.md".into(), src, cx);
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    let p = TextPath::top(0);
+                    if open_raw {
+                        ed.open_raw_block(p.clone(), window, cx);
+                    }
+                    let select = |ed: &mut Editor, cx: &mut Context<Editor>| {
+                        ed.move_to(Caret { path: p.clone(), at: 1 }, false, cx);
+                        ed.move_to(Caret { path: p.clone(), at: 4 }, true, cx);
+                        assert_eq!(ed.source_selection(), Some(1..4), "setup: {src:?}");
+                    };
+
+                    // A copied image file is not its path as text.
+                    select(ed, cx);
+                    crate::editor::write_test_clipboard_item(ClipboardItem {
+                        entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(vec![PathBuf::from("C:\\a.png")].into()))],
+                    });
+                    ed.paste_clipboard(window, cx);
+                    assert_eq!(ed.note_text(), src);
+
+                    // The image arrives while the text is still selected.
+                    select(ed, cx);
+                    ed.commit_inserted_images_at(&images, None, cx);
+                    let after = src.replace("\n\nTail", "\n\n![pic](assets/a.png)\n\nTail");
+                    assert_eq!(ed.note_text(), after);
+                    ed.undo(&Undo, window, cx);
+                    assert_eq!(ed.note_text(), src);
+                });
+            }
+        });
     }
 
     #[test]

@@ -524,11 +524,64 @@ fn in_note(host: &dyn BlockHost, draw: impl FnOnce() -> AnyElement) -> AnyElemen
 }
 
 /// Whether the block at `path` is a footnote definition hidden at its inline
+/// site (shown once in the footnote list at the end instead).
+pub(crate) fn is_hidden_footnote_def_in(
+    footnotes: Option<&marklore_core::footnotes::FootnoteIndex>,
+    hide_footnote_defs: bool,
+    block: &Block,
+    path: &TextPath,
+) -> bool {
+    hide_footnote_defs
+        && matches!(block, Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source))
+        && footnotes.is_some_and(|fns| fns.is_def_path(path))
+}
+
+/// Whether the block at `path` is a footnote definition hidden at its inline
 /// site by `host` (shown once in the footnote list at the end instead).
 pub(crate) fn is_hidden_footnote_def(host: &dyn BlockHost, block: &Block, path: &TextPath) -> bool {
-    host.hide_footnote_defs()
-        && matches!(block, Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source))
-        && host.footnotes().is_some_and(|fns| fns.is_def_path(path))
+    is_hidden_footnote_def_in(
+        host.footnotes().map(Arc::as_ref),
+        host.hide_footnote_defs(),
+        block,
+        path,
+    )
+}
+
+/// Minimum height of a list item row (the marker box height).
+pub(crate) fn list_item_min_height(font_px: f32, line_height: f32) -> f32 {
+    font_px * line_height
+}
+
+/// Iterates the visible child blocks of a list item in order, skipping hidden
+/// footnote definitions and passing the exact gap before each visible child.
+/// Stops early if `visit` returns `false`.
+pub(crate) fn for_each_visible_list_child<'a>(
+    item: &'a ListItem,
+    item_ix: usize,
+    base: &TextPath,
+    footnotes: Option<&marklore_core::footnotes::FootnoteIndex>,
+    hide_footnote_defs: bool,
+    reading_style: crate::settings::ReadingStyle,
+    font_px: f32,
+    mut visit: impl FnMut(usize, &'a Block, &TextPath, f32) -> bool,
+) {
+    let mut prev_shown: Option<&'a Block> = None;
+    let mut child_path = base.clone();
+    for (c, child) in item.blocks.iter().enumerate() {
+        child_path.steps.push(Step::List(item_ix, c));
+        if is_hidden_footnote_def_in(footnotes, hide_footnote_defs, child, &child_path) {
+            child_path.steps.pop();
+            continue;
+        }
+        let gap = prev_shown
+            .map_or(0.0, |prev| crate::sections::list_child_gap(prev, child, reading_style, font_px));
+        let go = visit(c, child, &child_path, gap);
+        child_path.steps.pop();
+        prev_shown = Some(child);
+        if !go {
+            break;
+        }
+    }
 }
 
 pub(crate) fn draw_block(
@@ -700,7 +753,7 @@ fn draw_leaf(
                 let view = crate::sections::EstimateView {
                     code_look: &code_look,
                     details_folded: &details_folded,
-                    hide_footnote_defs: host.hide_footnote_defs(),
+                    hidden_footnotes: host.hide_footnote_defs().then(|| host.footnotes().map(Arc::as_ref)).flatten(),
                 };
                 body_blocks(
                     children,
@@ -820,18 +873,21 @@ fn draw_list_item(
     };
     let max_width = nested_width(ctx.max_width, px(1.6 * n));
     let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col();
-    let mut prev_shown: Option<&Block> = None;
-    for (c, (child, wrap)) in item.blocks.iter().zip(block_wrapper_aligns(&item.blocks, ctx.wrap)).enumerate() {
-        let mut child_path = base.clone();
-        child_path.steps.push(Step::List(i, c));
-        if is_hidden_footnote_def(host, child, &child_path) {
-            continue;
-        }
-        let gap = prev_shown.map_or(0.0, |prev| crate::sections::list_child_gap(prev, child, rs, n));
-        let el = draw_block(host, child, &child_path, DrawCtx { max_width, wrap, ..ctx }, window);
-        body = body.child(div().pt(px(gap)).child(el));
-        prev_shown = Some(child);
-    }
+    let wraps = block_wrapper_aligns(&item.blocks, ctx.wrap);
+    for_each_visible_list_child(
+        item,
+        i,
+        base,
+        host.footnotes().map(Arc::as_ref),
+        host.hide_footnote_defs(),
+        rs,
+        n,
+        |c, child, child_path, gap| {
+            let el = draw_block(host, child, child_path, DrawCtx { max_width, wrap: wraps[c], ..ctx }, window);
+            body.extend([div().pt(px(gap)).child(el).into_any_element()]);
+            true
+        },
+    );
     div()
         .pt(px(if i == 0 { 0.0 } else { crate::sections::list_item_gap(&items[i - 1], item, rs, n) }))
         .flex()
@@ -841,7 +897,7 @@ fn draw_list_item(
             div()
                 .flex_none()
                 .w(px(1.6 * n))
-                .h(px(n * style.line_height))
+                .h(px(list_item_min_height(n, style.line_height)))
                 .pr(px(0.35 * n))
                 .flex()
                 .items_center()
@@ -994,7 +1050,7 @@ mod tests {
             let view = crate::sections::EstimateView {
                 code_look: &look,
                 details_folded: &crate::sections::default_details_folded,
-                hide_footnote_defs: false,
+                hidden_footnotes: None,
             };
             let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &view, |_, _| false, |i, _, path| {
                 assert_eq!(path.steps, vec![Step::Details(i)]);

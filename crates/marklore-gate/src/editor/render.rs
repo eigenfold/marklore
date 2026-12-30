@@ -326,23 +326,34 @@ impl Editor {
         self.sync_footnotes_with(touch);
     }
 
-    pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
-        self.footnote_host_list_item_with(&self.footnotes)
+    pub(crate) fn last_visible_row(&self) -> Option<usize> {
+        if self.is_index_view() {
+            self.list.item_count().checked_sub(1)
+        } else {
+            crate::sections::last_visible_row(self.doc.blocks.len(), |j| self.folded_away(j))
+        }
     }
 
-    pub(crate) fn footnote_host_list_item_with(
-        &self,
-        footnotes: &marklore_core::footnotes::FootnoteIndex,
-    ) -> Option<usize> {
-        if !self.modes.is_read() || footnotes.is_empty() {
+    pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
+        if !self.modes.is_read() || self.footnotes.is_empty() {
             return None;
         }
         if let Some(ix) = self.index_view.as_ref().filter(|_| self.is_index_view()) {
             return ix.slots.len().checked_sub(1);
         }
-        (0..self.doc.blocks.len())
-            .rev()
-            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor))
+        crate::sections::last_visible_row(self.doc.blocks.len(), |j| {
+            self.folded_away(j) || self.places.get(j).is_some_and(|p| p.anchor)
+        })
+    }
+
+    pub(crate) fn column_width_for_list(&self, list_w: f32) -> f32 {
+        let font_px = f32::from(self.style.size);
+        let wide_px = if list_w > 1.0 {
+            crate::settings::wide_column_in(list_w)
+        } else {
+            0.0
+        };
+        crate::settings::with_current(|s| s.column_width_in(font_px, wide_px))
     }
 
     pub(crate) fn effective_column_width(&self, list_w: f32, col_w: f32) -> f32 {
@@ -352,6 +363,15 @@ impl Editor {
         } else {
             col_w
         }
+    }
+
+    pub(crate) fn column_layout_for(&self, list_w: f32) -> crate::modes::ColumnLayout {
+        let col_w = self.column_width_for_list(list_w);
+        let eff_col_w = self.effective_column_width(list_w, col_w);
+        let narrow_badge = list_w > 1.0
+            && ((list_w - eff_col_w) * 0.5).max(0.0)
+                < crate::shell_style::layout::BACKLINK_BADGE_MARGIN_MIN;
+        crate::modes::ColumnLayout { eff_col_w, narrow_badge }
     }
 
     pub(crate) fn block_width_and_badge_slot(
@@ -374,53 +394,184 @@ impl Editor {
         (body_w, reserve_right, badge_slot)
     }
 
-    pub(crate) fn block_usable_width(&self, ix: usize, list_w: f32, eff_col_w: f32, indent: f32) -> f32 {
-        self.block_width_and_badge_slot(ix, list_w, eff_col_w, indent).0
-    }
-
-    pub(crate) fn usable_width_changed(&self, old_list_w: f32, new_list_w: f32) -> bool {
-        let font_px = f32::from(self.style.size);
-        let col_w = crate::settings::with_current(|s| s.column_width_px(font_px));
-        let old_eff = self.effective_column_width(old_list_w, col_w);
-        let new_eff = self.effective_column_width(new_list_w, col_w);
-        if (old_eff - new_eff).abs() > 0.5 {
-            return true;
+    pub(crate) fn wrap_block_container(
+        &self,
+        mut body: AnyElement,
+        indent: f32,
+        reserve_right: f32,
+        badge: Option<(AnyElement, f32, f32, crate::backlinks::BadgeSlot)>,
+        first_prompt: Option<AnyElement>,
+    ) -> AnyElement {
+        if reserve_right > 0.0 || badge.is_some() {
+            let mut wrap = div().w_full().relative();
+            if reserve_right > 0.0 {
+                wrap = wrap.pr(px(reserve_right));
+            }
+            wrap = wrap.child(body);
+            if let Some((b, badge_top, margin_left, badge_slot)) = badge {
+                let pos = match badge_slot {
+                    crate::backlinks::BadgeSlot::RightMargin { gap } => {
+                        div().absolute().left(px(margin_left + gap)).top(px(badge_top)).child(b)
+                    }
+                    crate::backlinks::BadgeSlot::ReservedRight { .. }
+                    | crate::backlinks::BadgeSlot::None => {
+                        div().absolute().right(px(0.0)).top(px(badge_top)).child(b)
+                    }
+                };
+                wrap = wrap.child(pos);
+            }
+            body = wrap.into_any_element();
         }
-        let narrow = |lw: f32, eff: f32| {
-            lw > 1.0 && ((lw - eff) * 0.5).max(0.0) < crate::shell_style::layout::BACKLINK_BADGE_MARGIN_MIN
-        };
-        narrow(old_list_w, old_eff) != narrow(new_list_w, new_eff)
+        div()
+            .w_full()
+            .when(first_prompt.is_some(), |d| d.flex().flex_col())
+            .pl(px(indent))
+            .children(first_prompt)
+            .child(body)
+            .into_any_element()
     }
 
-    pub(super) fn estimate_note_heights(&self, rows: std::ops::Range<usize>) -> Vec<Pixels> {
+    /// Notes that every row's height estimate must be recomputed before the next layout.
+    /// What is noted here also makes the drawn coordinates stale: no caller says so again.
+    pub(crate) fn note_heights_all(&mut self) {
+        self.invalidate_drawn_layout();
+        self.modes.height_dirty.mark_all();
+    }
+
+    /// Notes that only viewport-height-dependent rows (diagrams, last row) need renewing.
+    pub(crate) fn note_heights_viewport_h(&mut self) {
+        self.invalidate_drawn_layout();
+        self.modes.height_dirty.mark_viewport_h();
+    }
+
+    /// Notes that row `ix`'s height estimate must be recomputed before the next layout.
+    pub(crate) fn note_height_row(&mut self, ix: usize, keep_reading_line: bool) {
+        self.note_height_rows([ix], keep_reading_line);
+    }
+
+    /// Notes that rows in `range` need recomputed height estimates before the next layout.
+    pub(crate) fn note_height_range(&mut self, range: std::ops::Range<usize>, keep_reading_line: bool) {
+        if range.is_empty() {
+            return;
+        }
+        self.invalidate_drawn_layout();
+        self.modes.height_dirty.mark_range(range, keep_reading_line);
+    }
+
+    /// Notes that each row in `rows` needs a recomputed height estimate before the next layout.
+    pub(crate) fn note_height_rows(
+        &mut self,
+        rows: impl IntoIterator<Item = usize>,
+        keep_reading_line: bool,
+    ) {
+        let mut rows = rows.into_iter().peekable();
+        if rows.peek().is_none() {
+            return;
+        }
+        self.invalidate_drawn_layout();
+        self.modes.height_dirty.mark_rows(rows, keep_reading_line);
+    }
+
+    /// Notes rows touched by an edit or restore that replaced `lo..old_hi` with `lo..new_hi`.
+    pub(crate) fn note_edited_heights(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
+        if self.is_index_view() {
+            return;
+        }
+        self.note_height_range(lo..new_hi, false);
+        if old_hi != new_hi && lo > 0 {
+            self.note_height_row(lo - 1, false);
+        }
+    }
+
+    /// Notes every row when the link definitions are others than those hashed
+    /// in `before`: a definition shows in rows the edit did not touch.
+    pub(crate) fn note_heights_if_refs_changed(&mut self, before: u64) {
+        if self.doc.ref_defs().hash() != before && !self.is_index_view() {
+            self.note_heights_all();
+        }
+    }
+
+    /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
+    /// became `lo..new_hi` (either range may be empty).
+    pub(crate) fn span_after_edit(&self, lo: usize, old_hi: usize) -> (usize, usize, usize) {
+        let (old, new) = (
+            if self.is_index_view() { self.undo.shadow_len() } else { self.list.item_count() },
+            self.doc.blocks.len(),
+        );
+        let lo = lo.min(old).min(new);
+        let old_hi = old_hi.max(lo + old.saturating_sub(new)).clamp(lo, old);
+        let new_hi = (old_hi + new - old).clamp(lo, new);
+        (lo, old_hi, new_hi)
+    }
+
+    pub(crate) fn has_pending_height_updates(&self) -> bool {
+        self.modes.height_dirty.is_dirty()
+    }
+
+    /// Computes and applies all noted height-estimate updates in one pass, after
+    /// folds, hidden rows, and texts are up to date. Returns `true` when all rows
+    /// were replaced (including measured heights).
+    pub(crate) fn flush_height_updates(&mut self, list_w: f32, viewport_h: f32) -> bool {
+        if self.modes.is_read() && !self.is_index_view() {
+            let _ = self.hidden_blocks();
+        }
+        let last_visible = self.last_visible_row();
+        let fn_host = (!self.is_index_view())
+            .then(|| self.footnote_host_list_item())
+            .flatten();
+        let prev_last_visible = self.modes.height_dirty.set_last_visible(last_visible);
+        if prev_last_visible != last_visible {
+            if let Some(prev) = prev_last_visible {
+                self.modes.height_dirty.mark_row(prev, false);
+            }
+            if let Some(cur) = last_visible {
+                self.modes.height_dirty.mark_row(cur, false);
+            }
+        }
+        let prev_fn_host = self.modes.height_dirty.set_last_fn_host(fn_host);
+        if prev_fn_host != fn_host {
+            if let Some(prev) = prev_fn_host {
+                self.modes.height_dirty.mark_row(prev, false);
+            }
+            if let Some(cur) = fn_host {
+                self.modes.height_dirty.mark_row(cur, false);
+            }
+        }
+        self.flush_height_updates_inner(list_w, viewport_h, last_visible, fn_host)
+    }
+
+    pub(super) fn estimate_doc_rows(
+        &self,
+        list_w: f32,
+        viewport_h: f32,
+        rows: impl IntoIterator<Item = usize>,
+        last_visible: Option<usize>,
+        fn_host: Option<usize>,
+    ) -> Vec<Pixels> {
         let font_px = f32::from(self.style.size);
-        let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
-        let col_w = crate::settings::with_current(|s| s.column_width_px(font_px));
-        let list_w = self.live_list_width(None);
-        let eff_col_w = self.effective_column_width(list_w, col_w);
+        let est = crate::sections::EstimateStyle::current(font_px, self.style.line_height);
+        let layout = self.column_layout_for(list_w);
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
+        let bottom_pad_px = f32::from(Self::bottom_pad_for_viewport(viewport_h));
         let footnotes = crate::linkpreview::footnotes_now(self);
         let is_read = self.modes.is_read();
-        let fn_host = (!self.is_index_view())
-            .then(|| self.footnote_host_list_item_with(&footnotes))
-            .flatten();
+        let hidden_footnotes = is_read.then_some(footnotes.as_ref());
         let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
             self.code_look(path, block, id)
         };
         let view = crate::sections::EstimateView {
             code_look: &code_look,
             details_folded: &crate::sections::default_details_folded,
-            hide_footnote_defs: is_read,
+            hidden_footnotes,
         };
-        crate::sections::estimate_block_heights(
-            &block_refs,
+        crate::sections::estimate_block_heights_by_index(
+            |ix| &self.doc.blocks[ix].block,
             &self.places,
             rows,
-            font_px,
-            self.style.line_height,
-            |ix, indent| self.block_usable_width(ix, list_w, eff_col_w, indent),
+            &est,
+            |ix, indent| self.block_width_and_badge_slot(ix, list_w, layout.eff_col_w, indent).0,
             top_inset,
-            |ix| f32::from(self.last_visible_bottom_pad(ix)),
+            |ix| if last_visible == Some(ix) { bottom_pad_px } else { 0.0 },
             |ix, anchor| {
                 let drawn_at_end = is_read && footnotes.is_def_block(ix);
                 let carries = fn_host == Some(ix);
@@ -430,84 +581,89 @@ impl Editor {
         )
     }
 
-    /// One entry point when display state (mode, wrap, fold, diagram source/zoom,
-    /// or pane width) changes for all rows (`None`) or a specific block range.
-    pub(crate) fn reestimate_rows(
+    fn flush_height_updates_inner(
         &mut self,
-        rows: Option<std::ops::Range<usize>>,
-        keep_reading_line: bool,
-    ) {
+        list_w: f32,
+        viewport_h: f32,
+        last_visible: Option<usize>,
+        fn_host: Option<usize>,
+    ) -> bool {
+        if !self.modes.height_dirty.is_dirty() {
+            return false;
+        }
+        let (all, vp_h_dirty, mut rows, ranges) = self.modes.height_dirty.take();
         if self.is_index_view() {
-            match rows {
-                None => {
-                    self.list.remeasure();
-                    self.invalidate_drawn_layout();
-                }
-                Some(range) => {
-                    let mut touched = false;
-                    for ix in range {
-                        if let Some(item_ix) = self.block_to_list_item(ix)
-                            && item_ix < self.list.item_count()
-                        {
-                            if keep_reading_line {
-                                self.capture_reading_pin(ix);
-                            }
-                            self.list.remeasure_items(item_ix..item_ix + 1);
-                            touched = true;
-                        }
-                    }
-                    if touched {
-                        self.invalidate_drawn_layout();
-                    }
+            if all {
+                self.list.remeasure();
+                return true;
+            }
+            for r in ranges {
+                rows.extend(r);
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            let count = self.list.item_count();
+            for ix in rows {
+                if let Some(item_ix) = self.block_to_list_item(ix)
+                    && item_ix < count
+                {
+                    self.list.remeasure_items(item_ix..item_ix + 1);
                 }
             }
-            return;
+            return false;
         }
-        match rows {
-            None => {
-                if self.doc.blocks.is_empty() || self.list.item_count() != self.doc.blocks.len() {
-                    return;
-                }
-                let hints = self.estimate_note_heights(0..self.doc.blocks.len());
-                self.modes.estimated_list_w = self.live_list_width(None);
-                self.modes.estimated_page_h = self.viewport_height(None);
-                crate::scrollbar::replace_item_height_hints(&self.list, hints);
-                self.invalidate_drawn_layout();
+        let len = self.doc.blocks.len();
+        if len == 0 || self.list.item_count() != len {
+            return false;
+        }
+        if all {
+            let layout = self.column_layout_for(list_w);
+            let hints = self.estimate_doc_rows(list_w, viewport_h, 0..len, last_visible, fn_host);
+            self.modes.estimated_layout = (list_w > 1.0).then_some(layout);
+            self.modes.estimated_page_h = viewport_h;
+            crate::scrollbar::replace_item_height_hints(&self.list, hints);
+            return true;
+        }
+        for r in ranges {
+            rows.extend(r);
+        }
+        if vp_h_dirty {
+            self.modes.estimated_page_h = viewport_h;
+            if let Some(lv) = last_visible {
+                rows.push(lv);
             }
-            Some(range) => {
-                let len = self.doc.blocks.len().min(self.list.item_count());
-                let start = range.start.min(len);
-                let end = range.end.min(len);
-                if start >= end {
-                    return;
-                }
-                if keep_reading_line {
-                    self.capture_reading_pin(start);
-                }
-                for (ix, height) in (start..end).zip(self.estimate_note_heights(start..end)) {
-                    self.list.remeasure_item_as(ix, height);
+            if let Some(fh) = fn_host {
+                rows.push(fh);
+            }
+            for ix in 0..len {
+                if crate::sections::block_has_diagram(&self.doc.blocks[ix].block) {
+                    rows.push(ix);
                 }
                 self.invalidate_drawn_layout();
             }
         }
+        rows.retain(|&ix| ix < len);
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
+            return false;
+        }
+        let heights = self.estimate_doc_rows(list_w, viewport_h, rows.iter().copied(), last_visible, fn_host);
+        for (ix, height) in rows.into_iter().zip(heights) {
+            self.list.remeasure_item_as(ix, height);
+        }
+        false
     }
 
-    /// Recomputes section places and height estimates after body size or layout changes,
-    /// dropping off-screen estimates while keeping the top row's scroll anchor.
-    pub(super) fn reestimate_note_heights(&mut self) {
-        let font_px = f32::from(self.style.size);
-        let (places_cache, places) = crate::sections::PlacesCache::init(
-            &self.doc.blocks,
-            font_px,
-            crate::settings::revision(),
-        );
-        self.places_cache = places_cache;
-        self.places = places;
-        self.places_rev = self.doc_rev;
+    /// Invalidates cached section places, diagram host widths, and queues a full
+    /// height-estimate pass before the next layout.
+    pub(super) fn invalidate_places_and_heights(&mut self) {
+        self.places_cache.invalidate();
+        self.places_rev = 0;
         if let Some(owner_id) = self.modes.folds.owner_id() {
             crate::diagram_view::clear_editor_host_widths(owner_id);
         }
-        self.reestimate_rows(None, false);
+        self.note_heights_all();
     }
 
     /// The places of the blocks and the text size they are for, unless the text
@@ -583,9 +739,9 @@ impl Editor {
         }
         let place = self.places.get(ix).copied().unwrap_or_default();
         let bottom_pad = self.last_visible_bottom_pad(ix);
-        let col_w_f = crate::settings::with_current(|s| s.column_width_px(f32::from(self.style.size)));
-        let col_w = px(col_w_f);
         let list_w = self.live_list_width(Some(window));
+        let col_w_f = self.column_width_for_list(list_w);
+        let col_w = px(col_w_f);
         let eff_col_w = px(self.effective_column_width(list_w, col_w_f));
         let (body_w, reserve_right, badge_slot) =
             self.block_width_and_badge_slot(ix, list_w, f32::from(eff_col_w), place.indent);
@@ -652,28 +808,12 @@ impl Editor {
         if let Some(folded) = self.section_heading_folded(ix) {
             body = crate::sectionfold::section_heading(ix, body, folded);
         }
-        if reserve_right > 0.0 || badge.is_some() {
+        let badge_info = badge.map(|b| {
             let badge_top = crate::backlinks::badge_first_line_top(&e.block, &self.style);
             let margin_left = f32::from((eff_col_w - px(place.indent)).max(px(120.0)));
-            let mut wrap = div().w_full().relative();
-            if reserve_right > 0.0 {
-                wrap = wrap.pr(px(reserve_right));
-            }
-            wrap = wrap.child(body);
-            if let Some(b) = badge {
-                let pos = match badge_slot {
-                    crate::backlinks::BadgeSlot::RightMargin { gap } => {
-                        div().absolute().left(px(margin_left + gap)).top(px(badge_top)).child(b)
-                    }
-                    crate::backlinks::BadgeSlot::ReservedRight { .. }
-                    | crate::backlinks::BadgeSlot::None => {
-                        div().absolute().right(px(0.0)).top(px(badge_top)).child(b)
-                    }
-                };
-                wrap = wrap.child(pos);
-            }
-            body = wrap.into_any_element();
-        }
+            (b, badge_top, margin_left, badge_slot)
+        });
+        let wrapped_body = self.wrap_block_container(body, place.indent, reserve_right, badge_info, first_prompt);
         // The note's column: 680 px by default, centred (Electron's `--note-column`).
         div()
             .w_full()
@@ -693,7 +833,7 @@ impl Editor {
                         .absolute()
                         .size_0()
                     })
-                    .when(bc_bar.is_some() || first_prompt.is_some(), |d| d.flex().flex_col())
+                    .when(bc_bar.is_some(), |d| d.flex().flex_col())
                     .children(bc_bar)
                     .child(
                         div()
@@ -701,14 +841,7 @@ impl Editor {
                             .relative()
                             .pt(px(place.space_above))
                             .children(decor)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .when(first_prompt.is_some(), |d| d.flex().flex_col())
-                                    .pl(px(place.indent))
-                                    .children(first_prompt)
-                                    .child(body),
-                            )
+                            .child(wrapped_body)
                             .children(self.section_summary(this, ix)),
                     )
                     .when(show_footnotes, |d| d.child(self.render_footnotes_section(this, ix, eff_col_w, window))),
@@ -847,7 +980,7 @@ impl Editor {
     }
 
     pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
-        if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
+        if !self.is_index_view() && self.last_visible_row() == Some(ix) {
             Self::bottom_pad_for_viewport(self.viewport_height(None))
         } else {
             px(0.0)
@@ -1117,7 +1250,11 @@ impl Render for Editor {
             self.last_list_w = preview_w;
         }
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
+        let prev_inset = self.note_top_inset;
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
+        if (f32::from(self.note_top_inset) - f32::from(prev_inset)).abs() > 0.5 {
+            self.note_height_row(0, false);
+        }
         // Recompute section places only when document content or zoom size changes.
         let font_px = f32::from(self.style.size);
         let settings_rev = crate::settings::revision();
@@ -1134,9 +1271,7 @@ impl Render for Editor {
                 self.doc_rev,
                 &mut self.places,
             );
-            for i in changed {
-                self.reestimate_rows(Some(i..i + 1), false);
-            }
+            self.note_height_rows(changed, false);
             self.places_rev = self.doc_rev;
             crate::trace::end(t_places, "places", "");
         }
@@ -1149,6 +1284,9 @@ impl Render for Editor {
         // to them, or forgotten when it belongs to others.
         if self.has_l3_modal() {
             self.clear_pressed_mark();
+        }
+        if let Some(pin_block) = self.modes.height_dirty.take_keep_reading_line() {
+            self.capture_reading_pin(pin_block);
         }
         self.sync_cached_hit_positions();
         self.begin_hit_frame(self.last_list_w);
@@ -1625,39 +1763,51 @@ impl Render for Editor {
                                     move |bounds, window, cx| {
                                         list_h.set(f32::from(bounds.size.height));
                                         let width = f32::from(bounds.size.width);
-                                        if !live && width > 1.0 {
-                                            let (prev_last, prev_est, is_index) = {
-                                                let ed = pre.read(cx);
-                                                (ed.last_list_w, ed.modes.estimated_list_w, ed.is_index_view())
-                                            };
-                                            let list_w_changed = (width - prev_last).abs() > 0.5;
-                                            let est_w_changed = !is_index && pre.read(cx).usable_width_changed(prev_est, width);
-                                            let est_h_changed = !is_index && {
-                                                let ed = pre.read(cx);
-                                                (ed.viewport_height(None) - ed.modes.estimated_page_h).abs() > 0.5
-                                            };
-                                            if list_w_changed || est_w_changed || est_h_changed {
-                                                pre.update(cx, |e, _| {
-                                                    e.last_list_w = width;
-                                                    if est_w_changed {
-                                                        crate::diagram_view::clear_editor_host_widths(pre.entity_id());
-                                                    }
-                                                    if est_w_changed || est_h_changed {
-                                                        e.reestimate_rows(None, false);
+                                        pre.update(cx, |e, _| {
+                                            let live = e.modes.window_live_resize.get();
+                                            let flush_h = e.viewport_height(Some(window));
+                                            if live {
+                                                if e.has_pending_height_updates() {
+                                                    let fallback_w = if width > 1.0 {
+                                                        width
                                                     } else {
-                                                        if !is_index {
-                                                            e.modes.estimated_list_w = width;
-                                                        }
-                                                        if list_w_changed && previous_w > 1.0 {
-                                                            e.list.remeasure();
-                                                        }
-                                                    }
-                                                    if list_w_changed || est_w_changed || est_h_changed {
-                                                        e.begin_hit_frame(width);
-                                                    }
-                                                });
+                                                        e.live_list_width(Some(window))
+                                                    };
+                                                    e.flush_height_updates(fallback_w, flush_h);
+                                                }
+                                                return;
                                             }
-                                        }
+                                            let is_index = e.is_index_view();
+                                            let prev_last = e.last_list_w;
+                                            let list_w_changed = width > 1.0 && (width - prev_last).abs() > 0.5;
+                                            if width > 1.0 {
+                                                let layout_changed = !is_index && {
+                                                    let next = e.column_layout_for(width);
+                                                    e.modes.estimated_layout.is_none_or(|prev| prev.differs(next))
+                                                };
+                                                let est_h_changed = !is_index
+                                                    && (flush_h - e.modes.estimated_page_h).abs() > 0.5;
+                                                if list_w_changed {
+                                                    e.last_list_w = width;
+                                                }
+                                                if layout_changed {
+                                                    crate::diagram_view::clear_editor_host_widths(pre.entity_id());
+                                                    e.note_heights_all();
+                                                } else if est_h_changed {
+                                                    e.note_heights_viewport_h();
+                                                }
+                                                let rebuilt_all = e.flush_height_updates(width, flush_h);
+                                                if !rebuilt_all && list_w_changed && prev_last > 1.0 {
+                                                    e.list.remeasure();
+                                                }
+                                                if list_w_changed || layout_changed || est_h_changed {
+                                                    e.begin_hit_frame(width);
+                                                }
+                                            } else if e.has_pending_height_updates() {
+                                                let fallback_w = e.live_list_width(Some(window));
+                                                e.flush_height_updates(fallback_w, flush_h);
+                                            }
+                                        });
                                         let bands_to_bump = {
                                             let ed = pre.read(cx);
                                             ed.note_list_layout_bounds(bounds);

@@ -182,19 +182,23 @@ pub(super) fn try_step(
         "wide-state" => {
             let cfg = crate::settings::current();
             let persisted = crate::settings::Settings::load(&crate::settings_path()).wide;
-            let note_size = handle
+            let col_w = handle
                 .0
                 .read(cx)
                 .ok()
-                .and_then(|s| s.editor().map(|ed| f32::from(ed.read(cx).style.size)))
-                .unwrap_or(16.0);
+                .and_then(|s| {
+                    s.editor().map(|ed| {
+                        let e = ed.read(cx);
+                        e.column_width_for_list(e.live_list_width(None))
+                    })
+                })
+                .unwrap_or_else(|| cfg.column_width_in(16.0, 0.0));
             let dirty = handle
                 .0
                 .read(cx)
                 .ok()
                 .and_then(|s| s.editor().map(|ed| ed.read(cx).is_dirty()))
                 .unwrap_or(false);
-            let col_w = cfg.column_width_px(note_size);
             Ok(format!(
                 "wide={} persisted={} col_w={:.1} dirty={}",
                 cfg.wide, persisted, col_w, dirty

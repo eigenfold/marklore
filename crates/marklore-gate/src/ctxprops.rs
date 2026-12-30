@@ -500,7 +500,7 @@ impl Editor {
             if !alone {
                 self.list.splice(0..1, 0);
             }
-            self.list.remeasure_items(0..1);
+            self.note_height_row(0, false);
             self.sync_prop_card_leading_h1();
         }
         self.finish_frontmatter_mutation(cx);
@@ -536,7 +536,7 @@ impl Editor {
         } else {
             self.list.splice(0..0, 1);
             if self.list.item_count() > 1 {
-                self.list.remeasure_items(1..2);
+                self.note_height_row(1, false);
             }
             self.sync_prop_card_leading_h1();
             self.list.scroll_to_reveal_item(0);

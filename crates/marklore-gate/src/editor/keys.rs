@@ -797,7 +797,7 @@ impl Editor {
     /// The left edge and the width of the text column, as last laid out.
     fn text_column(&self) -> (Pixels, Pixels) {
         let view = self.list.viewport_bounds();
-        let set = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let set = px(self.column_width_for_list(f32::from(view.size.width)));
         let width = set.min(view.size.width - px(crate::shell_style::layout::NOTE_PAD_X * 2.0));
         (view.center().x - width / 2.0, width)
     }

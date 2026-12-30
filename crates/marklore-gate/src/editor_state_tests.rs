@@ -2966,6 +2966,8 @@ mod drag {
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
         vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
         vcx.update(|_, cx| {
             let e = ed.read(cx);
             for ix in 1..second_head {

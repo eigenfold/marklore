@@ -437,7 +437,7 @@ impl Editor {
         if self.prop_card.last_leading_h1.is_some_and(|was| was != has_h1)
             && !self.places.is_empty()
         {
-            self.remeasure_doc_block(0);
+            self.note_height_row(0, false);
         }
         self.prop_card.last_leading_h1 = Some(has_h1);
     }
@@ -479,7 +479,7 @@ impl Editor {
     }
 
     pub(crate) fn edited_frontmatter(&mut self, block: usize, cx: &mut Context<Self>) {
-        self.remeasure_doc_block(block);
+        self.note_height_row(block, false);
         self.finish_frontmatter_mutation(cx);
     }
 
@@ -496,7 +496,7 @@ impl Editor {
         self.prop_card.edit_bounds.set(None);
         self.prop_card.edit_saw_focus = false;
         self.prop_card.editing = Some(edit);
-        self.remeasure_doc_block(block);
+        self.note_height_row(block, false);
         cx.notify();
     }
 
@@ -750,7 +750,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if remeasure {
-            self.remeasure_doc_block(block);
+            self.note_height_row(block, false);
         }
         if refocus {
             window.focus(&self.focus, cx);
@@ -779,7 +779,7 @@ impl Editor {
             None => {}
         }
         if remeasure {
-            self.remeasure_doc_block(block);
+            self.note_height_row(block, false);
         }
         cx.notify();
         true
@@ -863,14 +863,14 @@ impl Editor {
         self.active = None;
         self.upstream = false;
         window.focus(&self.focus, cx);
-        self.remeasure_doc_block(block);
+        self.note_height_row(block, false);
         cx.notify();
     }
 
     pub(crate) fn close_frontmatter_source_quiet(&mut self) -> bool {
         if let Some(b) = self.prop_card.source_open.take() {
             self.prop_card.source_emptied = self.doc.frontmatter_emptied();
-            self.remeasure_doc_block(b);
+            self.note_height_row(b, false);
             return true;
         }
         false
@@ -889,7 +889,7 @@ impl Editor {
         {
             self.caret = Caret { path: next, at: 0 };
         }
-        self.remeasure_doc_block(block);
+        self.note_height_row(block, false);
         self.take_away_emptied_frontmatter(cx);
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1269,13 +1269,13 @@ impl Editor {
         if !self.prop_card.unfolded {
             self.clear_folded_fm_value_selection();
         }
-        self.remeasure_doc_block(block_ix);
+        self.note_height_row(block_ix, false);
         cx.notify();
     }
 
     fn show_more_props(&mut self, block_ix: usize, cx: &mut Context<Self>) {
         self.prop_card.more_open = true;
-        self.remeasure_doc_block(block_ix);
+        self.note_height_row(block_ix, false);
         cx.notify();
     }
 }
@@ -1954,7 +1954,7 @@ mod tests {
                     e.editable = editable;
                     e.prop_card.unfolded = unfolded;
                     e.prop_card.more_open = more_open;
-                    e.remeasure_doc_block(0);
+                    e.note_height_row(0, false);
                     cx.notify();
                 }));
                 vcx.run_until_parked();
