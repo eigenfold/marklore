@@ -1249,7 +1249,6 @@ fn plain_typing_spares_footnote_arc_and_pre_render_jump_syncs_footnotes() {
 
 #[test]
 fn compact_details_summary_named_footnote_shows_number_in_window() {
-    crate::blockdraw::painted::take();
     let note = "<details><summary>S[^a]</summary>Body</details>\n\n[^a]: note\n";
     let mut cx = TestAppContext::single();
     let (ed, vcx) = open(&mut cx, Mode::Read, note);
@@ -1257,12 +1256,8 @@ fn compact_details_summary_named_footnote_shows_number_in_window() {
     vcx.update(|_, cx| {
         let e = ed.read(cx);
         assert_eq!(e.footnotes.entries.len(), 1);
-        let painted = crate::blockdraw::painted::take();
-        let sum = painted
-            .values()
-            .find(|t| t.lay.flat.text.starts_with('S'))
-            .expect("summary painted");
-        let links: Vec<&str> = sum.lay.links.iter().map(|(_, m)| m.dest.as_str()).collect();
+        let sum = e.painted.values().find(|t| t.1.flat.text.starts_with('S')).expect("summary painted");
+        let links: Vec<&str> = sum.1.links.iter().map(|(_, m)| m.dest.as_str()).collect();
         assert_eq!(links, vec!["#fn1"]);
     });
 }

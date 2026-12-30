@@ -3751,9 +3751,10 @@ mod tests {
         let html = export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter)
             .unwrap()
             .html;
-        assert!(!html.contains(r#"<details id="part/"></details>"#), "{html}");
-        let open_at = html.find(r#"<details id="part/">"#).unwrap_or_else(|| panic!("{html}"));
+        // The slash belongs to the id; never closed in the note, so shown open.
+        let open_at = html.find(r#"<details id="part/" open="">"#).unwrap_or_else(|| panic!("{html}"));
         let after_at = html[open_at..].find("After").unwrap_or_else(|| panic!("{html}")) + open_at;
+        assert!(!html[open_at..after_at].contains("</details>"), "{html}");
         assert!(html[after_at..].contains("</details>"), "{html}");
     }
 

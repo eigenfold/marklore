@@ -1434,7 +1434,6 @@ pub(crate) fn raw_place(
             }
         }
         RawKind::Quote => {
-            let mut raw_tags = Vec::new();
             if let Some(next_depth) = crate::rawview::raw_depth(RawKind::Quote, quote_depth) {
                 let want_recurse = (need.locs && (source.contains("[^") || source.contains("^[")))
                     || (need.targets && source.contains('<'));
@@ -1451,16 +1450,15 @@ pub(crate) fn raw_place(
                         return PlaceNode::Quote(nodes);
                     }
                 }
-                if let Some(reader) = need.folds {
-                    raw_tags = reader
-                        .raw_tags(RawKind::Quote, source, quote_depth)
-                        .into_iter()
-                        .map(&map)
-                        .collect();
-                }
-            } else if matches!(need.folds, Some(FoldReader::Raw(_))) {
-                raw_tags.push(map(0..source.len()));
             }
+            // How deep a fold is still shown is the reader's to say.
+            let raw_tags: Vec<Range<usize>> = need.folds.map_or_else(Vec::new, |reader| {
+                reader
+                    .raw_tags(RawKind::Quote, source, quote_depth)
+                    .into_iter()
+                    .map(&map)
+                    .collect()
+            });
             if raw_tags.is_empty() {
                 PlaceNode::None
             } else {
@@ -1567,6 +1565,9 @@ pub(crate) fn on_own_lines(text: &str, r: &Range<usize>, opens: bool) -> bool {
 
 /// Whether a `DisplayMath` token splits the surrounding paragraph into a
 /// separate `Block::MathDisplay`. Shared by `read.rs` and `export.rs`.
+/// The scanner gives a display token only to a formula that stands alone
+/// (whatever white space is around it), so its word is not checked again
+/// outside a tight item.
 pub(crate) fn math_splits_paragraph(
     text: &str,
     r: &Range<usize>,
@@ -1576,13 +1577,7 @@ pub(crate) fn math_splits_paragraph(
 ) -> bool {
     match token {
         Some(tok) if tok.kind == MathTokenKind::Display => {
-            if tight_item && tok.inline_export {
-                on_own_lines(text, r, false)
-            } else if tok.inline_export {
-                true
-            } else {
-                on_own_lines(text, r, opens)
-            }
+            !tight_item || on_own_lines(text, r, opens && !tok.inline_export)
         }
         Some(_) => false,
         None => on_own_lines(text, r, opens),
