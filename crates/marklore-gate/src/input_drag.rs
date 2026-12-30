@@ -752,7 +752,7 @@ mod tests {
                 match mode {
                     Mode::Source => {
                         let s = e.modes.source.as_ref().expect("source view").read(cx);
-                        let view = s.list.viewport_bounds();
+                        let view = s.drag_viewport();
                         let (vis_ix, b) = s
                             .list
                             .laid_out_item_range()

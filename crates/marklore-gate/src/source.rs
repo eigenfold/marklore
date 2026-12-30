@@ -1440,7 +1440,7 @@ impl SourceView {
         }
     }
 
-    fn drag_viewport(&self) -> Bounds<Pixels> {
+    pub(crate) fn drag_viewport(&self) -> Bounds<Pixels> {
         let view = self.list.viewport_bounds();
         let top = (view.top() + self.toolbar_cover).min(view.bottom());
         Bounds::new(point(view.left(), top), size(view.size.width, (view.bottom() - top).max(px(0.0))))

@@ -2915,6 +2915,7 @@ mod suite {
             // Max-size no-op in split source keeps shared floats open.
             svcx.update(|_, cx| sed.update(cx, |e, cx| e.set_body_size(max_size, cx)));
             svcx.run_until_parked();
+            assert!(bubble_shown_again(svcx, &sed), "split source max setup: bubble shown at the new size");
             send_scroll(svcx, split_pos, true, notch_up);
             svcx.update(|_, cx| {
                 let e = sed.read(cx);
