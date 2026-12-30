@@ -846,6 +846,7 @@ pub(crate) fn replace_source(
     replacement: &str,
     tracked: Option<(RawKind, &mut crate::model::RawInner)>,
 ) -> usize {
+    let explicit = range.is_some();
     let clean;
     let (range, text) = match range {
         Some(r) => {
@@ -867,7 +868,7 @@ pub(crate) fn replace_source(
     });
     source.replace_range(range.clone(), text);
     if let Some((kind, inner, ids, old)) = prior {
-        *inner = crate::doc::remap_single_raw_inner(kind, &old, &ids, source, &ids.ref_defs, Some(range));
+        *inner = crate::doc::remap_single_raw_inner(kind, &old, &ids, source, &ids.ref_defs, explicit.then_some(range));
     }
     at
 }
@@ -1058,8 +1059,8 @@ impl Document {
         let Some(closed) = self.closed_footnote_def(p) else {
             return false;
         };
-        if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
-            replace_source(source, None, &closed, None);
+        if let Some(block) = self.node_mut(p) {
+            block.replace_raw_source(None, &closed);
         }
         self.refresh_ref_defs();
         true
@@ -1085,8 +1086,8 @@ impl Document {
     pub fn replace_raw_range(&mut self, path: &TextPath, from: usize, to: usize, text: &str) -> Caret {
         let mut caret = Caret { path: path.clone(), at: from };
         if self.is_open_raw_block(path) {
-            if let Some(Block::Raw { kind, source, inner, .. }) = self.node_mut(path) {
-                caret.at = replace_source(source, Some(from..to), text, Some((*kind, inner)));
+            if let Some(at) = self.node_mut(path).and_then(|b| b.replace_raw_source(Some(from..to), text)) {
+                caret.at = at;
                 self.refresh_ref_defs();
             }
         } else if (self.is_code(path) || self.is_frontmatter(path) || self.is_math_display(path))
@@ -1389,10 +1390,9 @@ impl Document {
             return;
         }
         if self.is_open_raw_block(p) {
-            if let Some(Block::Raw { kind, source, inner, .. }) = self.node_mut(p)
-                && *source != f.text
+            if matches!(self.node(p), Some(Block::Raw { source, .. }) if *source != f.text)
+                && self.node_mut(p).and_then(|b| b.replace_raw_source(None, &f.text)).is_some()
             {
-                replace_source(source, None, &f.text, Some((*kind, inner)));
                 self.refresh_ref_defs();
             }
             return;
@@ -1412,12 +1412,7 @@ impl Document {
             let block = crate::imglayout::html_image_line_from_inlines(&inlines, align)
                 .unwrap_or(Block::Paragraph(inlines));
             if let Some(slot) = self.node_mut(p) {
-                match (slot, block) {
-                    (Block::Raw { source, .. }, Block::Raw { source: next, kind: RawKind::Html, .. }) => {
-                        replace_source(source, None, &next, None);
-                    }
-                    (slot, block) => *slot = block,
-                }
+                slot.replace_raw_or_set(block);
             }
             return;
         }

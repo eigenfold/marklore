@@ -593,8 +593,8 @@ impl Document {
             }
         });
         self.remember_tree(&text, node);
-        if let Some(Block::Raw { source, .. }) = self.node_mut(table) {
-            crate::edit::replace_source(source, None, &text, None);
+        if let Some(block) = self.node_mut(table) {
+            block.replace_raw_source(None, &text);
         }
         self.table_writes += 1;
     }
@@ -925,10 +925,17 @@ fn match_block_crlf(template: &str, block: &mut Block) {
     if !template.contains("\r\n") {
         return;
     }
-    match block {
+    let raw_next = match &*block {
         Block::Raw { source, kind: RawKind::Table | RawKind::Code | RawKind::Html | RawKind::Other, .. } => {
-            *source = crate::match_crlf(template, source);
+            Some(crate::match_crlf(template, source))
         }
+        _ => None,
+    };
+    if let Some(next) = raw_next {
+        block.replace_raw_source(None, &next);
+        return;
+    }
+    match block {
         Block::List { items, .. } => {
             for item in items {
                 for b in &mut item.blocks {
