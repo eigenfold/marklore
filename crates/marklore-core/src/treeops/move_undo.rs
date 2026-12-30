@@ -42,7 +42,6 @@ pub(super) fn prepare_move_link_rewrites(
 
 /// Plans the new links of `all_notes` after `moves_str`: of a draft in
 /// `draft_map`, of a saved note in `disk_writes`. Gives the drafts changed.
-#[allow(clippy::too_many_arguments)]
 fn prepare_link_rewrites(
     folders: &mut Listings,
     all_notes: Vec<PathBuf>,
@@ -688,7 +687,6 @@ pub(super) fn upsert_prepared_disk_write(
 /// already planned for it. `transform` gets the text with its own line ends:
 /// one that does not keep them itself goes through `change_lines`. `folders`
 /// is the operation's listing, made before it moves anything.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn upsert_disk_write(
     folders: &mut Listings,
     disk_writes: &mut Vec<PreparedDiskWrite>,

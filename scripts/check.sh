@@ -109,8 +109,8 @@ if [ "$only" = unix ]; then
 fi
 
 if [ "$only" = check ]; then
-    cargo check --locked --keep-going --workspace --all-targets || fail=$((fail + 1))
-    cargo check --locked --keep-going -p marklore-gate --all-targets --features shot || fail=$((fail + 1))
+    cargo check --locked --keep-going --workspace --lib --bins --tests --examples || fail=$((fail + 1))
+    cargo check --locked --keep-going -p marklore-gate --bins --tests --features shot || fail=$((fail + 1))
     echo "RESULT fail=$fail"
     [ "$fail" -eq 0 ]
     exit

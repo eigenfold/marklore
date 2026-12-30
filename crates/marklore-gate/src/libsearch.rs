@@ -989,7 +989,6 @@ impl Shell {
         }));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn show_library_results(
         &mut self,
         epoch: u64,

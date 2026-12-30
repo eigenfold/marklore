@@ -114,7 +114,6 @@ pub(super) fn visible_own_excerpt_targets(
 }
 
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn should_present_prepared_snapshot(
     cur_prep_gen: u64,
     req_prep_gen: u64,
@@ -1624,7 +1623,6 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
     PreparedIndexSnapshot { info, subfolders, recovery_folders }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_open_subfolders_bg(
     folders: &mut treeops::Listings,
     library_root: Option<&Path>,
@@ -1759,7 +1757,6 @@ pub(super) fn prepare_open_subfolders_bg(
         sub
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn walk_scan(
         st: &mut PrepState<'_>,
         scan: &IndexScan,
@@ -1911,7 +1908,6 @@ pub(super) fn prepare_open_subfolders_bg(
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_tree_children(
         st: &mut PrepState<'_>,
         items: &[FolderChild],

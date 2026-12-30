@@ -686,7 +686,6 @@ fn push_styled_segment(
 /// Converts math-free `Inline` nodes into a contiguous string and matching `TextRun`s
 /// for GPUI `StyledText` (pattern adapted from `Ely-GPUI-Components`
 /// `crates/ely-documents/src/render.rs`, MIT).
-#[allow(clippy::too_many_arguments)]
 fn push_inlines_to_runs<'a>(
     inlines: &'a [Inline],
     html_stack: &[marklore_core::HtmlMark],
@@ -932,7 +931,6 @@ fn styled_text_from_runs(
 // Inline layout element for cells/blocks containing `Inline::Math`
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn build_inline_cached(
     flat: &Flat,
     style: &TextStyle,

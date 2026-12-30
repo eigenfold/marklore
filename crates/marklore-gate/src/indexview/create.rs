@@ -562,7 +562,6 @@ pub(super) fn apply_created_page_effect(
 
 /// Applies a queued undo/redo recycle: `None` when the re-create it
 /// followed did not make anything (that failure was already shown).
-#[allow(clippy::too_many_arguments)]
 fn finish_recycle(
     ed: &mut Editor,
     r: Option<Result<(), treeops::RecycleCheckedError>>,

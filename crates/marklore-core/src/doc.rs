@@ -430,7 +430,6 @@ fn match_gaps<T: Eq + std::hash::Hash + ?Sized>(
 /// 2. Unique exact matches across ALL remaining unpaired items (cross-container
 ///    and cross-raw-block).
 /// 3. Single compatible gap remainders within each paired container.
-#[allow(clippy::too_many_arguments)]
 fn pair_containers<T: Eq + std::hash::Hash + ?Sized>(
     old_items: &[&T],
     new_items: &[&T],

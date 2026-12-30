@@ -384,7 +384,6 @@ pub fn paint_formula(
     paint_display_list(&f.list, body_px, em, origin, color, cjk, window, cx);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_display_list(
     list: &DisplayList,
     body_px: f32,

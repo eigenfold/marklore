@@ -114,7 +114,6 @@ fn content(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn measure(
     inlines: &[Inline],
     content: &Content,
@@ -217,7 +216,6 @@ pub(crate) fn holds_image(inlines: &[Inline]) -> bool {
 /// each row that stayed as it was measured in the table's last layout (the
 /// header first); only the others are measured. `fn_occ_map` has the inline
 /// footnotes counted before a cell, for a table inside another block.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn columns(
     path: &TextPath,
     kept: &[Option<&RowMeasure>],

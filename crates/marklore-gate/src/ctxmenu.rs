@@ -571,7 +571,6 @@ pub fn with_details_entries(
 /// `修复链接…` (when on a broken link in a saved note), `复制` (when text is
 /// selected), `复制指向这里的链接`, `标记给 AI…` (when selected + available), and
 /// `添加属性` / `添加默认属性` (enabled in Read mode). No Edit-only items appear.
-#[allow(clippy::too_many_arguments)]
 pub fn build_read_entries(
     broken_link: bool,
     has_file: bool,
@@ -1135,7 +1134,6 @@ pub struct ContextMenuState {
 }
 
 impl Editor {
-    #[allow(clippy::too_many_arguments)]
     fn make_ctx_menu(
         &self,
         pos: Point<Pixels>,
@@ -1589,7 +1587,6 @@ impl Editor {
         self.finish_open_ctx_menu(pos, None, None, table_cell, resolved_target, true, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_open_ctx_menu(
         &mut self,
         pos: Point<Pixels>,

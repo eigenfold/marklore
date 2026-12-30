@@ -292,6 +292,9 @@ pub(crate) fn quick_export_payload(
     }
 }
 
+/// The folded section headings of each open note, by `path_key`.
+type LiveFolds = std::collections::HashMap<String, std::collections::HashSet<usize>>;
+
 impl Shell {
     pub(crate) fn export_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
@@ -535,14 +538,10 @@ impl Shell {
 
     /// Open notes as they look now, by `path_key`: Markdown with live folds,
     /// and folded section headings.
-    #[allow(clippy::type_complexity)]
     fn collect_live_drafts(
         &self,
         cx: &gpui::App,
-    ) -> (
-        std::collections::HashMap<String, String>,
-        std::collections::HashMap<String, std::collections::HashSet<usize>>,
-    ) {
+    ) -> (std::collections::HashMap<String, String>, LiveFolds) {
         let mut drafts = self.collect_open_drafts(cx);
         let mut folds = std::collections::HashMap::new();
         for (tab, ed) in self

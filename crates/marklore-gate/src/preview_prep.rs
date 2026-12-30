@@ -397,7 +397,6 @@ impl PreviewBundle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn preview_height_hints_with(
     doc: &Document,
     places: &[Place],
@@ -453,7 +452,6 @@ pub(super) fn preview_height_hints_with(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn preview_height_hints(
     doc: &Document,
     places: &[Place],
@@ -958,7 +956,6 @@ fn resolve_preview_target_inner(
     (None, status)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_prepared_from_bundle(
     path: PathBuf,
     library_root: Option<&Path>,
@@ -1065,7 +1062,6 @@ fn build_bundle_from_doc(
     (bundle, hints_ms)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_preview_payload(
     path: PathBuf,
     library_root: Option<&Path>,
@@ -1153,7 +1149,6 @@ pub(super) fn prepare_preview_payload(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_live_preview_payload(
     path: PathBuf,
     library_root: Option<&Path>,
@@ -1223,7 +1218,6 @@ pub(super) fn prepare_live_preview_payload(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_cached_disk_preview(
     path: &Path,
     library_root: Option<&Path>,
@@ -1279,7 +1273,6 @@ fn block_matches_duplicate_heading(block: &Block, anchor: &str) -> bool {
     marklore_core::slug::is_duplicate_heading_anchor(content, anchor)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_partial_slice_preview(
     path: PathBuf,
     library_root: Option<&Path>,
@@ -1398,7 +1391,6 @@ fn build_partial_slice_preview(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_disk_preview_fast(
     path: PathBuf,
     library_root: Option<&Path>,

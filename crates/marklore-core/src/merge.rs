@@ -218,7 +218,6 @@ fn clamp_span_paired(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn multi_splice(
     source: &str,
     runs: &[(usize, usize, usize)],

@@ -131,7 +131,6 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
         .filter(|t| !t.trim().is_empty());
     if let Some(page) = &listing.index {
         let entries = &page.entries;
-        #[allow(clippy::too_many_arguments)]
         fn build(
             folders: &mut treeops::Listings,
             entry: &IndexListEntry, entries: &[IndexListEntry], folder: &Path,
@@ -561,7 +560,6 @@ fn count_descendants(nodes: &[Node]) -> usize {
 /// `listed`: what the rows above lead to, which the folders under them leave out.
 /// `get_folder` gives what is known of a folder's contents and is told whether the folder is
 /// open: only an open one is worth reading.
-#[allow(clippy::too_many_arguments)]
 fn flatten_subtree(
     node: &Node,
     level: usize,

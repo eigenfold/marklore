@@ -543,7 +543,6 @@ impl TableLook {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_prepared_cell(
     cell: &PreparedCell,
     raw_inlines: Option<&[Inline]>,
@@ -1303,7 +1302,6 @@ fn cell_notes(table: &PreparedTable, texts: &RawTexts, raw: &TextPath, path: &Te
     (map, h.finish())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_table(
     max_width: Pixels,
     table: &Rc<PreparedTable>,

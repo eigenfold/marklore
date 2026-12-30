@@ -1453,7 +1453,6 @@ impl Shell {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_menu_with(
         &mut self,
         target: TabMenuTarget,

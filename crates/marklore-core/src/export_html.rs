@@ -2168,7 +2168,6 @@ impl HtmlBlockState {
         self.open.iter().any(|(name, _, live)| *live && name == target)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_tag(
         &mut self,
         closing: bool,
@@ -2281,7 +2280,6 @@ impl HtmlBlockState {
 
     /// Updates state and appends the sanitized form of a raw HTML tag (or
     /// escaped text when `raw` is not a tag) to `out`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_tag(
         &mut self,
         raw: &str,

@@ -460,7 +460,6 @@ pub(super) fn drawn_in_children(row: gpui::Div, drawn: Option<DrawnAt>, parts: V
 }
 
 /// The flow whose text is `flat`, the text `flow_ix` of its raw block.
-#[allow(clippy::too_many_arguments)]
 fn render_html_flow(
     flow: &[HtmlInline],
     flat: &Flat,
@@ -620,7 +619,6 @@ fn render_html_flow(
     drawn_in_children(wrap, drawn, parts).into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_html_span(
     text: &str,
     marks: Marks,

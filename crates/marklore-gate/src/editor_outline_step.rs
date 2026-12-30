@@ -38,7 +38,6 @@ pub(crate) enum OutlineStep {
     ScrollToBlock,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn outline_initial_delta(
     unfolded: bool,
     top_level: bool,
@@ -77,7 +76,6 @@ pub(crate) fn outline_initial_delta(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_outline_step(
     target: &OutlineJump,
     smooth_gen: u64,

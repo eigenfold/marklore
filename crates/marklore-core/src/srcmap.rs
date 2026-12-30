@@ -566,7 +566,6 @@ fn collect_quote_mappings(
 
 /// The columns at `path`, in the first container opening in `slice` from `from`
 /// on, each read on its own as the reader does; gives where that one ends.
-#[allow(clippy::too_many_arguments)]
 fn collect_columns(
     doc: &Document,
     cols: &[ColumnBlock],
@@ -619,7 +618,6 @@ fn collect_seq_children(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_seq_children_in_slice(
     doc: &Document,
     children: &[(TextPath, &Block)],

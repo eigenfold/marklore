@@ -13,6 +13,10 @@ license = "MIT"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+[workspace.lints.clippy]
+# Drawing functions take what they draw; a struct made only to carry the arguments says no more.
+too_many_arguments = "allow"
+
 [workspace.dependencies]
 # 0.13.6 on crates.io lacks ENABLE_CJK_FRIENDLY_EMPHASIS (L7); pinned to a main commit.
 # The pin reports version 0.13.1 but holds the fixes for RUSTSEC-2026-0414 (PR #1102)

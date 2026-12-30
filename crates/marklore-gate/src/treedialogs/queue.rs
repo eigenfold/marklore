@@ -2806,7 +2806,6 @@ pub(super) fn finish_tree_op(this_shell: &mut Shell,
     pump_tree_op_queue(this_shell, window, cx);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_save_as(
     shell: &mut Shell,
     id: gpui::EntityId,

@@ -390,7 +390,6 @@ impl ImageStore {
     }
 
     #[cfg(feature = "shot")]
-    #[allow(clippy::too_many_arguments)]
     fn record_resolution(
         &self,
         block: usize,

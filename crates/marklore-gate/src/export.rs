@@ -1176,7 +1176,6 @@ pub fn export_multi_to_pdf(
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_to_folder(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -1208,7 +1207,6 @@ pub fn export_multi_to_folder(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_to_zip(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,

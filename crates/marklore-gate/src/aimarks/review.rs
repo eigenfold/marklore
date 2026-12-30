@@ -1435,7 +1435,6 @@ impl Proposals {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_review_popup(
         &self,
         id: &'static str,

@@ -414,7 +414,6 @@ fn is_preparing_content(ed: &crate::editor::Editor) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_open_trace_line(
     arg: &str,
     placeholder_ms: Option<f64>,

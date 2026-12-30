@@ -86,7 +86,6 @@ async fn trace_preview_landing(
         cx.update(|cx| super::draw(any, cx));
         let now_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        #[allow(clippy::type_complexity)]
         let snap = cx.update(|cx| {
             handle.0.read(cx).ok().map(|s| {
                 let lp = s.note_peek().read(cx);

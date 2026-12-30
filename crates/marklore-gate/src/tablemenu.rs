@@ -140,7 +140,6 @@ pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: b
 }
 
 /// Remaps cell selection, caret, and anchor after a `TableEdit` on `table`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn remap_after_table_edit(
     table: &TextPath,
     edit: TableEdit,
