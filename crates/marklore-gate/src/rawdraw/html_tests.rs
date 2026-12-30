@@ -1449,12 +1449,17 @@ fn long_html_block_open_type_jump_and_picture_stay_cached() {
     raw_source_lookups::take();
     vcx.update(|_, cx| {
         ed.update(cx, |e, cx| {
+            e.caret = Caret { path: nested_raw.clone(), at: 0 };
             e.apply_node_landing(nested_raw.clone(), cx);
-            assert_eq!(e.caret.path, nested_raw);
+            assert_eq!(e.node_selection(), Some(Some(&nested_raw)));
             cx.notify();
         });
     });
     settle(vcx);
+    vcx.update(|_, cx| {
+        let top = ed.read(cx).list.logical_scroll_top().item_ix;
+        assert!(top <= 2, "expected the caret reveal to bring back the nested raw block, got item {top}");
+    });
     assert_eq!(raw_source_lookups::take(), 0, "caret reveal retry frames must not look up by source");
 
     // Select the HTML image line without looking up by source.
@@ -1677,6 +1682,8 @@ fn raw_block_rule_table_matches_cached_editor_queries() {
             e.bump_rev();
         });
         vcx.update(|_, cx| {
+            // Drawing has read this version already: a new one is not read yet.
+            ed.update(cx, |e, _| e.bump_rev());
             let e = ed.read(cx);
             // Warm the per-version cache once.
             raw_source_lookups::take();

@@ -166,21 +166,6 @@ impl UndoLog {
         Self::ensure_shadow(&mut st, doc, doc_rev).clone()
     }
 
-    /// Materializes `Origin` entries against `old_doc` before `self.doc` is replaced.
-    #[cfg(test)]
-    pub(crate) fn detach_origins(&mut self, old_doc: &Document) {
-        for snap in self.past.iter_mut().chain(self.future.iter_mut()) {
-            for sb in &mut snap.blocks {
-                if matches!(sb, SavedBlock::Origin(_)) {
-                    sb.make_owned_mut(old_doc);
-                }
-            }
-        }
-        let mut st = self.shadow.borrow_mut();
-        st.0 = None;
-        st.1.clear();
-    }
-
     /// Materializes block snapshots into raw Markdown text against `old_doc`
     /// before `self.doc` is replaced (e.g. when syncing from Source mode).
     pub(crate) fn materialize_raw_text(&mut self, old_doc: &mut Document) {
@@ -581,36 +566,6 @@ mod tests {
         let (rlo, _, _) = log.apply_restore_live(&mut doc, pre_mut, None, 99);
         assert_eq!(rlo, 3);
         assert!(log.same_blocks_live(&log.snapshot_blocks(&doc, 99), &doc));
-    }
-
-    #[test]
-    fn detach_origins_survives_document_replacement() {
-        let src1 = "Old A.\n\nOld B.\n";
-        let doc1 = Document::open(src1);
-        let mut log = UndoLog::with_doc(&doc1, 1);
-        log.push(Snapshot {
-            blocks: log.snapshot_blocks(&doc1, 1),
-            caret: at(0, 0),
-            anchor: None,
-            inline_source: None,
-            block_gap: None,
-            quote_gap: None,
-            sel_edge: Default::default(),
-            cells: None,
-            ref_defs: None,
-            raw_text: None,
-            source_sel: None,
-            index_line: None,
-            index_page_op: None,
-            node_sel: None,
-        });
-        log.detach_origins(&doc1);
-        let mut doc2 = Document::open("New only.\n");
-        log.init_shadow(&doc2, 2);
-        let saved = log.past.pop().unwrap().blocks;
-        log.apply_restore(&mut doc2, saved, None, 2);
-        assert_eq!(doc2.blocks.len(), 2);
-        assert_eq!(doc2.blocks[0].origin, Some(0));
     }
 
     #[test]
