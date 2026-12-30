@@ -1104,7 +1104,7 @@ mod drag {
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.reveal_find_match_at("number 5 ", None, w, cx)));
             vcx.run_until_parked();
             let before = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
-            vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_current_match(w, cx)));
             vcx.run_until_parked();
             let after = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
             assert_ne!(after.0, before.0);

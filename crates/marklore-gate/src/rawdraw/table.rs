@@ -2495,7 +2495,7 @@ mod tests {
                     e.open_find(w, cx);
                     e.find_input.update(cx, |f, cx| f.set_text("NEEDLE_ROW_900", cx));
                     e.refresh_find(true, cx);
-                    e.scroll_to_current_match(w);
+                    e.scroll_to_current_match(w, cx);
                 });
             });
             settle_frames(vcx);

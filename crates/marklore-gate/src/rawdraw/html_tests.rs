@@ -929,7 +929,7 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
                 e.open_find(w, cx);
                 e.find_input.update(cx, |inp, cx| inp.set_text("far_needle", cx));
                 e.refresh_find(true, cx);
-                e.scroll_to_current_match(w);
+                e.scroll_to_current_match(w, cx);
                 assert!(e.has_pending_reveal(), "{action}: expected queued find reveal");
                 match action {
                     "close" => e.close_find(w, cx),
@@ -1109,7 +1109,7 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open(&mut cx, mode, &note);
         search(vcx, &ed, "unique_foot_term", 1);
-        vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_current_match(w, cx)));
         settle(vcx);
         vcx.update(|_, cx| {
             let e = ed.read(cx);
@@ -1154,7 +1154,7 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
                     crate::find::MAX_REVEAL_TRIES,
                 ),
                 w,
-                Some(cx),
+                cx,
             );
         });
     });
@@ -1964,7 +1964,7 @@ fn sort_table_and_fold_details_invalidate_layout_before_find() {
             e.open_find(w, cx);
             e.find_input.update(cx, |inp, cx| inp.set_text("alpha_hit", cx));
             e.refresh_find(true, cx);
-            e.scroll_to_current_match(w);
+            e.scroll_to_current_match(w, cx);
         });
     });
     settle(vcx);
@@ -1990,7 +1990,7 @@ fn sort_table_and_fold_details_invalidate_layout_before_find() {
             assert!(!e.drawn_layout_valid(), "toggle_fold must invalidate drawn layout");
             e.find_input.update(cx, |inp, cx| inp.set_text("after_fold_hit", cx));
             e.refresh_find(true, cx);
-            e.scroll_to_current_match(w);
+            e.scroll_to_current_match(w, cx);
         });
     });
     settle(vcx);
@@ -2023,7 +2023,7 @@ fn long_footnote_find_next_prev_hits_tail_and_link_goes_to_top() {
         if step > 0 {
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.step_find(true, w, cx)));
         } else {
-            vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_current_match(w, cx)));
         }
         settle(vcx);
         let y = vcx.update(|_, cx| {
@@ -2122,7 +2122,7 @@ fn find_in_read_footnote_leaves_source_section_folded() {
         assert!(e.folded_away(def_block), "def block should be hidden before find");
     });
     search(vcx, &ed, "folded_section_foot_needle", 1);
-    vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_current_match(w, cx)));
     settle(vcx);
     vcx.update(|_, cx| {
         let e = ed.read(cx);
@@ -2156,7 +2156,7 @@ fn undrawn_reveal_target_stops_after_max_tries() {
                     3,
                 ),
                 w,
-                Some(cx),
+                cx,
             );
         });
     });

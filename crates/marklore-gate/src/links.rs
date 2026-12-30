@@ -90,15 +90,11 @@ pub(crate) enum RevealTarget {
         anchor: String,
         record_history: bool,
     },
-    HistoryOffset {
-        offset: gpui::ListOffset,
-        expand_path: Option<TextPath>,
-    },
 }
 
 /// One unified request to bring the caret, a find match, an AI mark, a
-/// footnote, a heading link, an outline entry, or a history offset into view
-/// once the list paints the live document revision and valid layout.
+/// footnote, a heading link, an outline entry, or the heading of a visited
+/// place into view while the drawn places are those of the live note.
 #[derive(Clone, Debug)]
 pub(crate) struct RevealRequest {
     pub(crate) id: u64,
@@ -123,7 +119,6 @@ impl RevealRequest {
         match &self.target {
             RevealTarget::TextRange { path, .. } => Some(path),
             RevealTarget::Outline { place: OutlinePlace::DocPath(path), .. } => Some(path),
-            RevealTarget::HistoryOffset { expand_path, .. } => expand_path.as_ref(),
             RevealTarget::Caret { .. }
             | RevealTarget::Outline { place: OutlinePlace::IndexSlot(_), .. }
             | RevealTarget::FootnoteDef { .. }
@@ -1389,7 +1384,7 @@ impl Editor {
                     crate::find::MAX_REVEAL_TRIES,
                 ),
                 window,
-                Some(cx),
+                cx,
             );
             return;
         }
@@ -1502,7 +1497,7 @@ impl Editor {
                 4,
             ),
             window,
-            Some(cx),
+            cx,
         );
         if let Some(orig) = origin {
             let dest = crate::history::NavAnchor {
@@ -1603,11 +1598,6 @@ impl Editor {
                 // section containing their source definition.
                 list_item: self.footnote_host_list_item(),
                 unfold_path: None,
-                index_slot: None,
-            },
-            RevealTarget::HistoryOffset { offset, expand_path } => ResolvedShowPlace {
-                list_item: (offset.item_ix < self.list.item_count()).then_some(offset.item_ix),
-                unfold_path: expand_path.clone(),
                 index_slot: None,
             },
             RevealTarget::PendingAnchor { .. } => ResolvedShowPlace {
@@ -1750,7 +1740,7 @@ impl Editor {
                 crate::find::MAX_REVEAL_TRIES,
             ),
             window,
-            Some(cx),
+            cx,
         );
         cx.notify();
     }
@@ -1778,7 +1768,6 @@ impl Editor {
                     && self.footnote_host_list_item().is_some()
             }
             RevealTarget::PendingAnchor { .. } => true,
-            RevealTarget::HistoryOffset { offset, .. } => offset.item_ix < self.list.item_count(),
         };
         if !target_ok {
             return false;
@@ -1858,13 +1847,14 @@ impl Editor {
         self.forget_paint();
     }
 
-    /// Records a reveal request without scrolling before a frame is painted
-    /// with valid places; actual scrolling happens in `step_pending_reveal`.
+    /// Records a reveal request and takes its first step. The step moves the
+    /// page at once when the places on screen are those of the live note and
+    /// layout; otherwise the request waits for the frame that paints them.
     pub(crate) fn queue_reveal(
         &mut self,
         req: RevealRequest,
         window: &mut Window,
-        cx: Option<&mut Context<Self>>,
+        cx: &mut Context<Self>,
     ) {
         if !self.is_reveal_request_live(&req) {
             self.cancel_reveal();
@@ -1891,10 +1881,8 @@ impl Editor {
             *u = unfolded;
         }
         self.drag_state_mut().reveal.set(req);
-        if let Some(cx) = cx {
-            cx.notify();
-        }
-        self.smooth_scroll.request_reveal_frame(window);
+        cx.notify();
+        self.step_pending_reveal(window, cx);
     }
 
     /// Where what `req` asks for stands in the drawn view; `None` when it is not drawn.
@@ -1935,8 +1923,7 @@ impl Editor {
             }
             RevealTarget::Caret { .. }
             | RevealTarget::Outline { .. }
-            | RevealTarget::PendingAnchor { .. }
-            | RevealTarget::HistoryOffset { .. } => None,
+            | RevealTarget::PendingAnchor { .. } => None,
         }
     }
 
@@ -1944,7 +1931,7 @@ impl Editor {
         &mut self,
         req: &RevealRequest,
         window: &mut Window,
-        cx: Option<&mut Context<Self>>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let Some(rects) = self.drawn_rects(req) else {
             return false;
@@ -1970,12 +1957,7 @@ impl Editor {
             };
             let delta = f32::from(rects[0].top() - view.top() - inset);
             if delta.abs() > 1.0 {
-                if let Some(cx) = cx {
-                    self.smooth_scroll.clone().scroll_by_for_request(delta, Some(req.id), window, cx);
-                } else {
-                    self.list.scroll_by(px(delta));
-                    moved = true;
-                }
+                self.smooth_scroll.clone().scroll_by_for_request(delta, Some(req.id), window, cx);
             }
             if moved {
                 self.forget_paint();
@@ -2010,8 +1992,9 @@ impl Editor {
         true
     }
 
-    /// Completes the single queued reveal request after a frame is painted with
-    /// valid places.
+    /// Takes the queued reveal request one step further: when it is queued, and
+    /// after each paint until it is done. It waits while the places on screen
+    /// are not those of the live note and layout.
     pub(crate) fn step_pending_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut req) = self.drag_state_mut().reveal.take() else {
             return;
@@ -2038,30 +2021,6 @@ impl Editor {
             RevealTarget::PendingAnchor { anchor, record_history } => {
                 let (anchor, record_history) = (anchor.clone(), *record_history);
                 self.scroll_to_heading_internal(&anchor, record_history, window, cx);
-                if self.drag_state().reveal.is_some() {
-                    self.step_pending_reveal(window, cx);
-                }
-            }
-            RevealTarget::HistoryOffset { offset, expand_path } => {
-                let (offset, expand_path) = (*offset, expand_path.clone());
-                self.list.scroll_to(offset);
-                self.forget_paint();
-                if let Some(path) = expand_path {
-                    self.reveal_path_for_navigation(&path);
-                    if !path.steps.is_empty() && f32::from(offset.offset_in_item) <= 0.5 && req.tries < req.max_tries {
-                        req.target = RevealTarget::TextRange {
-                            path,
-                            spans: Vec::new(),
-                            index_slot: None,
-                            block_fallback: false,
-                            align_top: true,
-                        };
-                        req.tries += 1;
-                        self.drag_state_mut().reveal.put_back(req);
-                    }
-                }
-                cx.notify();
-                self.smooth_scroll.request_reveal_frame(window);
             }
             RevealTarget::Outline {
                 place,
@@ -2388,7 +2347,7 @@ impl Editor {
                     self.drag_state_mut().reveal.put_back(req);
                     return;
                 }
-                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                if self.try_reveal_drawn(&req, window, cx) {
                     return;
                 }
                 if req.asker == RevealAsker::HeadingLink
@@ -2436,7 +2395,7 @@ impl Editor {
                 }
             }
             RevealTarget::FootnoteDef { .. } => {
-                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                if self.try_reveal_drawn(&req, window, cx) {
                     return;
                 }
                 let Some(host_item) = self.footnote_host_list_item() else {

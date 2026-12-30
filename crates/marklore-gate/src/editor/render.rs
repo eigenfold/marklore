@@ -639,7 +639,6 @@ impl Editor {
                 if crate::sections::block_has_diagram(&self.doc.blocks[ix].block) {
                     rows.push(ix);
                 }
-                self.invalidate_drawn_layout();
             }
         }
         rows.retain(|&ix| ix < len);
@@ -1774,6 +1773,7 @@ impl Render for Editor {
                                                         e.live_list_width(Some(window))
                                                     };
                                                     e.flush_height_updates(fallback_w, flush_h);
+                                                    e.begin_hit_frame(e.last_list_w);
                                                 }
                                                 return;
                                             }
@@ -1800,12 +1800,13 @@ impl Render for Editor {
                                                 if !rebuilt_all && list_w_changed && prev_last > 1.0 {
                                                     e.list.remeasure();
                                                 }
-                                                if list_w_changed || layout_changed || est_h_changed {
-                                                    e.begin_hit_frame(width);
-                                                }
+                                                // The heights noted since the render began
+                                                // belong to the frame painted now.
+                                                e.begin_hit_frame(e.last_list_w);
                                             } else if e.has_pending_height_updates() {
                                                 let fallback_w = e.live_list_width(Some(window));
                                                 e.flush_height_updates(fallback_w, flush_h);
+                                                e.begin_hit_frame(e.last_list_w);
                                             }
                                         });
                                         let bands_to_bump = {

@@ -2529,22 +2529,9 @@ impl Editor {
             if let Some(id) = &anchor.target_id {
                 self.scroll_to_heading_internal(id, false, window, cx);
             } else if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.list.item_count()) {
-                if expand {
-                    self.queue_reveal(
-                        crate::links::RevealRequest::new(
-                            crate::links::RevealAsker::History,
-                            self.doc_rev(),
-                            crate::links::RevealTarget::HistoryOffset { offset: off, expand_path: None },
-                            5,
-                        ),
-                        window,
-                        Some(cx),
-                    );
-                } else {
-                    self.list.scroll_to(off);
-                    window.refresh();
-                    cx.notify();
-                }
+                self.list.scroll_to(off);
+                window.refresh();
+                cx.notify();
             }
             return;
         }
@@ -2556,25 +2543,32 @@ impl Editor {
         if let Some(id) = &anchor.target_id {
             self.scroll_to_heading_internal(id, false, window, cx);
         } else if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.doc.blocks.len()) {
-            if expand {
-                let target_path = self.nav_anchor_reveal_path(anchor, off.item_ix);
+            let expand_path = expand.then(|| self.nav_anchor_reveal_path(anchor, off.item_ix));
+            if let Some(path) = &expand_path {
+                self.reveal_path_for_navigation(path);
+            }
+            self.list.scroll_to(off);
+            window.refresh();
+            cx.notify();
+            if let Some(path) = expand_path.filter(|path| !path.steps.is_empty() && anchor.offset_y <= 0.5) {
+                // The rows on screen are still those of the place left.
+                self.forget_paint();
                 self.queue_reveal(
                     crate::links::RevealRequest::new(
                         crate::links::RevealAsker::History,
                         self.doc_rev(),
-                        crate::links::RevealTarget::HistoryOffset {
-                            offset: off,
-                            expand_path: Some(target_path),
+                        crate::links::RevealTarget::TextRange {
+                            path,
+                            spans: Vec::new(),
+                            index_slot: None,
+                            block_fallback: false,
+                            align_top: true,
                         },
-                        5,
+                        4,
                     ),
                     window,
-                    Some(cx),
+                    cx,
                 );
-            } else {
-                self.list.scroll_to(off);
-                window.refresh();
-                cx.notify();
             }
         }
     }
@@ -2895,7 +2889,7 @@ impl Editor {
                 outline_step::OUTLINE_MAX_SETTLE_STEPS,
             ),
             window,
-            Some(cx),
+            cx,
         );
     }
 
