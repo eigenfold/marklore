@@ -445,6 +445,7 @@ pub(crate) struct DocAnchorTable {
     headings: HeadingTable,
     targets: HtmlTargets,
     block_ids: HashMap<String, TextPath>,
+    marked_block: Vec<usize>,
 }
 
 impl DocAnchorTable {
@@ -458,7 +459,19 @@ impl DocAnchorTable {
             }
             None::<()>
         });
-        Self { headings: HeadingTable::from_doc(doc), targets: HtmlTargets::of(doc), block_ids }
+        let mut marked_block = vec![0; doc.blocks.len()];
+        let mut next = doc.blocks.len();
+        for bix in (0..doc.blocks.len()).rev() {
+            if !marklore_core::outline::is_anchor_only(&doc.blocks[bix].block) {
+                next = bix;
+            }
+            marked_block[bix] = if next < doc.blocks.len() { next } else { bix };
+        }
+        Self { headings: HeadingTable::from_doc(doc), targets: HtmlTargets::of(doc), block_ids, marked_block }
+    }
+
+    pub(crate) fn marked_block(&self, bix: usize) -> usize {
+        self.marked_block.get(bix).copied().unwrap_or(bix)
     }
 
     pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
@@ -519,6 +532,10 @@ impl<'a> AnchorLookup<'a> {
 
     pub(crate) fn doc(&self) -> &'a Document {
         self.doc
+    }
+
+    pub(crate) fn marked_block(&self, bix: usize) -> usize {
+        self.table.marked_block(bix)
     }
 
     /// [`find_anchor_path`] in this document.
@@ -1210,7 +1227,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let origin = record_history.then(|| self.nav_anchor(None));
-        if self.modes.is_source() && self.modes.source_pending() {
+        if self.modes.source_pending() {
             self.commit_pending_source(cx);
         }
         self.sync_footnotes();
@@ -2026,7 +2043,44 @@ mod tests {
                 let found = find_anchor_path_exact(&doc, name).map(|(path, _)| path.block);
                 assert_eq!(found, block, "{}: {name}", row[0]);
             }
-            assert_eq!(find_anchor_path_exact(&doc, row[4]), None, "{}", row[0]);
+            if row[4] != "-" {
+                assert_eq!(find_anchor_path_exact(&doc, row[4]), None, "{}", row[0]);
+            }
+            let old = row[6];
+            if old != "-" {
+                assert_eq!(find_anchor_path_exact(&doc, old), None, "{}: exact {old}", row[0]);
+                assert_eq!(
+                    DocAnchorTable::build(&doc).path(&doc, old).map(|(p, _)| p.block),
+                    block,
+                    "{}: old {old}",
+                    row[0]
+                );
+            }
+        }
+    }
+
+    /// `marklore-core`'s table of exact HTML jump target paths.
+    #[test]
+    fn html_places() {
+        let format_path = |p: &TextPath| -> String {
+            if p.steps.is_empty() {
+                return p.block.to_string();
+            }
+            let steps: Vec<String> = p
+                .steps
+                .iter()
+                .map(|s| format!("{s:?}").replace(' ', ""))
+                .collect();
+            format!("{}/{}", p.block, steps.join("/"))
+        };
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/html-places.tsv");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let (what, md, target, want_path) = (row[0], row[1].replace("␊", "\n"), row[2], row[3]);
+            let doc = Document::open(&md);
+            let found = find_anchor_path_exact(&doc, target)
+                .map(|(path, _)| format_path(&path));
+            assert_eq!(found.as_deref(), Some(want_path), "{what}: {target}");
         }
     }
 

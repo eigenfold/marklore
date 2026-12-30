@@ -55,6 +55,7 @@ pub mod note_images;
 pub mod outline;
 #[cfg_attr(any(windows, target_os = "macos"), expect(unsafe_code, reason = "files are opened and named by handle through system calls"))]
 pub mod paths;
+pub mod places;
 pub mod preview_scan;
 pub mod properties;
 pub mod quote;

@@ -120,90 +120,65 @@ pub fn raw_quote_path(doc: &Document, block: usize) -> TextPath {
 
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
-    parse_quote_children_with_spans(raw, col_indent, next_depth, false, None, false).0
+    parse_quote_children_with_places(raw, col_indent, next_depth, None).0
 }
 
-pub(crate) fn parse_quote_children_with_spans(
+pub(crate) fn parse_quote_children_with_places(
     raw: &str,
     col_indent: usize,
     next_depth: usize,
-    want_headings: bool,
-    folds_of: Option<crate::read::FoldReader>,
-    want_locs: bool,
-) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<crate::read::FoldNode>, Vec<crate::read::LocNode>) {
-    let want_folds = folds_of.is_some();
+    need: Option<crate::places::PlaceNeed>,
+) -> (Vec<Block>, Vec<crate::places::PlaceNode>) {
     let inner = quote_inner(raw, col_indent);
     if inner.trim().is_empty() {
         let b = vec![Block::Paragraph(Vec::new())];
-        let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
-        let l = if want_locs { vec![crate::read::LocNode::None] } else { Vec::new() };
-        return (b, Vec::new(), f, l);
+        let p = if need.is_some() {
+            vec![crate::places::PlaceNode::None]
+        } else {
+            Vec::new()
+        };
+        return (b, p);
     }
     let spans = split(&inner);
     if spans.is_empty() {
         let b = vec![Block::Paragraph(Vec::new())];
-        let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
-        let l = if want_locs { vec![crate::read::LocNode::None] } else { Vec::new() };
-        return (b, Vec::new(), f, l);
+        let p = if need.is_some() {
+            vec![crate::places::PlaceNode::None]
+        } else {
+            Vec::new()
+        };
+        return (b, p);
     }
-    let places = (want_headings || want_folds || want_locs).then(|| quote_places(raw, &inner, 0));
+    let places = need.map(|_| quote_places(raw, &inner, 0));
     let map_span = |r: Range<usize>| -> Range<usize> {
         let Some(pl) = places.as_deref() else { return r };
         quote_range(pl, r).unwrap_or(0..0)
     };
-    let map_off = |pos: usize| -> usize {
-        places.as_deref().and_then(|pl| pl.get(pos).copied()).unwrap_or(pos)
-    };
     let mut out = Vec::new();
-    let mut heading_spans = Vec::new();
-    let mut folds = Vec::new();
-    let mut locs = Vec::new();
+    let mut out_places = Vec::new();
     for s in spans {
         let text = &inner[s.from..s.to];
         match s.raw {
             Some(kind) => {
-                if let Some(reader) = folds_of {
+                if let Some(need) = need {
                     let map = |r: Range<usize>| map_span(s.from + r.start..s.from + r.end);
-                    folds.push(crate::read::FoldNode::raw(reader, kind, text, next_depth, map));
-                }
-                if want_locs {
-                    locs.push(crate::read::raw_loc(kind, text, |off| map_off(s.from + off)));
+                    out_places.push(crate::read::raw_place(kind, text, next_depth, need, map));
                 }
                 out.push(Block::raw(text, kind));
             }
             None => {
-                if want_headings || want_folds || want_locs {
-                    let (b, bh, mut bf, mut bl) = crate::read::parse_blocks_depth_with_spans(
-                        text,
-                        next_depth,
-                        want_headings,
-                        folds_of,
-                        want_locs,
-                    );
+                if let Some(need) = need {
+                    let (b, mut bp) =
+                        crate::read::parse_blocks_depth_with_places(text, next_depth, need);
                     if b.is_empty() {
                         out.push(Block::raw(text, RawKind::Other));
-                        if want_folds {
-                            folds.push(crate::read::FoldNode::None);
-                        }
-                        if want_locs {
-                            locs.push(crate::read::LocNode::None);
-                        }
+                        out_places.push(crate::places::PlaceNode::None);
                     } else {
-                        if want_headings {
-                            heading_spans.extend(bh.into_iter().map(|opt| {
-                                opt.map(|r| map_span(s.from + r.start..s.from + r.end))
-                            }));
-                        }
-                        if want_folds {
-                            for f in &mut bf {
-                                f.map_ranges(&|r| map_span(s.from + r.start..s.from + r.end));
-                            }
-                            folds.extend(bf);
-                        }
-                        if want_locs {
-                            crate::read::LocNode::map_offsets(&mut bl, |off| map_off(s.from + off));
-                            locs.extend(bl);
-                        }
+                        crate::places::PlaceNode::map_ranges(&mut bp, |r| {
+                            map_span(s.from + r.start..s.from + r.end)
+                        });
+                        bp.resize_with(b.len(), || crate::places::PlaceNode::None);
+                        out_places.extend(bp);
                         out.extend(b);
                     }
                 } else {
@@ -219,14 +194,11 @@ pub(crate) fn parse_quote_children_with_spans(
     }
     if out.is_empty() {
         out.push(Block::Paragraph(Vec::new()));
-        if want_folds {
-            folds.push(crate::read::FoldNode::None);
-        }
-        if want_locs {
-            locs.push(crate::read::LocNode::None);
+        if need.is_some() {
+            out_places.push(crate::places::PlaceNode::None);
         }
     }
-    (out, heading_spans, folds, locs)
+    (out, out_places)
 }
 
 // ---------------------------------------------------------------------------

@@ -257,46 +257,35 @@ fn pairs<'a>(texts: impl Iterator<Item = Option<&'a str>>) -> Vec<(usize, usize)
 
 /// Sibling blocks with every paired `<details>`…`</details>` made a fold.
 pub fn fold_blocks(blocks: Vec<Block>) -> Vec<Block> {
-    fold_blocks_with_folds(blocks, None, None).0
+    fold_blocks_with_places(blocks, None).0
 }
 
-pub(crate) fn fold_blocks_with_folds(
+pub(crate) fn fold_blocks_with_places(
     blocks: Vec<Block>,
-    folds: Option<Vec<crate::read::FoldNode>>,
-    locs: Option<Vec<crate::read::LocNode>>,
-) -> (Vec<Block>, Vec<crate::read::FoldNode>, Vec<crate::read::LocNode>) {
+    places: Option<Vec<crate::places::PlaceNode>>,
+) -> (Vec<Block>, Vec<crate::places::PlaceNode>) {
     let found = pairs(blocks.iter().map(html_text));
     if found.is_empty() {
-        return (blocks, folds.unwrap_or_default(), locs.unwrap_or_default());
+        return (blocks, places.unwrap_or_default());
     }
     let close_of: std::collections::HashMap<usize, usize> = found.into_iter().collect();
     let mut slots: Vec<Option<Block>> = blocks.into_iter().map(Some).collect();
-    let mut fold_slots: Vec<Option<crate::read::FoldNode>> = match folds {
-        Some(mut f) => {
-            f.resize_with(slots.len(), || crate::read::FoldNode::None);
-            f.into_iter().map(Some).collect()
-        }
-        None => Vec::new(),
-    };
-    let mut loc_slots: Vec<Option<crate::read::LocNode>> = match locs {
-        Some(mut l) => {
-            l.resize_with(slots.len(), || crate::read::LocNode::None);
-            l.into_iter().map(Some).collect()
+    let mut place_slots: Vec<Option<crate::places::PlaceNode>> = match places {
+        Some(mut p) => {
+            p.resize_with(slots.len(), || crate::places::PlaceNode::None);
+            p.into_iter().map(Some).collect()
         }
         None => Vec::new(),
     };
     fn build(
         slots: &mut [Option<Block>],
-        fold_slots: &mut [Option<crate::read::FoldNode>],
-        loc_slots: &mut [Option<crate::read::LocNode>],
+        place_slots: &mut [Option<crate::places::PlaceNode>],
         base: usize,
         close_of: &std::collections::HashMap<usize, usize>,
-        out_folds: Option<&mut Vec<crate::read::FoldNode>>,
-        out_locs: Option<&mut Vec<crate::read::LocNode>>,
+        out_places: Option<&mut Vec<crate::places::PlaceNode>>,
     ) -> Vec<Block> {
         let mut out = Vec::new();
-        let mut out_folds = out_folds;
-        let mut out_locs = out_locs;
+        let mut out_places = out_places;
         let mut i = 0;
         while i < slots.len() {
             if let Some(&j) = close_of.get(&(base + i)) {
@@ -306,99 +295,92 @@ pub(crate) fn fold_blocks_with_folds(
                 let (head, summary, tail) = match_open(html_text(&open).unwrap()).unwrap();
                 let open_attr = written_open(&head);
                 let mut children = vec![Block::Paragraph(summary_inlines(&summary))];
-                let mut inner_folds = Vec::new();
-                let mut inner_locs = Vec::new();
-                let inner_out = if out_folds.is_some() {
-                    Some(&mut inner_folds)
-                } else {
-                    None
-                };
-                let inner_loc_out = if out_locs.is_some() {
-                    Some(&mut inner_locs)
+                let mut inner_places = Vec::new();
+                let inner_out = if out_places.is_some() {
+                    Some(&mut inner_places)
                 } else {
                     None
                 };
                 children.extend(build(
                     &mut slots[i + 1..j],
-                    fold_slots,
-                    loc_slots,
+                    place_slots,
                     base + i + 1,
                     close_of,
                     inner_out,
-                    inner_loc_out,
                 ));
-                if let Some(of) = out_folds.as_deref_mut() {
-                    let open_tag = fold_slots
+                if let Some(op) = out_places.as_deref_mut() {
+                    let (open_tag, head_targets, summary_targets) = place_slots
                         .get_mut(base + i)
                         .and_then(Option::take)
-                        .and_then(|n| match n {
-                            crate::read::FoldNode::HtmlOpen { open_tag, .. } => Some(open_tag),
+                        .and_then(|n| match &n {
+                            crate::places::PlaceNode::Raw(r) => {
+                                if let Some(d) = r.details_open.clone() {
+                                    Some((d.open_tag, d.head_targets, d.summary_targets))
+                                } else {
+                                    r.ref_loc.map(|(off, _)| (off..off, Vec::new(), Vec::new()))
+                                }
+                            }
                             _ => None,
                         })
-                        .unwrap_or(0..0);
-                    if let Some(c) = fold_slots.get_mut(base + j) {
+                        .unwrap_or((0..0, Vec::new(), Vec::new()));
+                    if let Some(c) = place_slots.get_mut(base + j) {
                         c.take();
                     }
-                    let mut all_children = Vec::with_capacity(inner_folds.len() + 1);
-                    all_children.push(crate::read::FoldNode::None);
-                    all_children.extend(inner_folds);
-                    of.push(crate::read::FoldNode::Details(open_tag, all_children));
-                }
-                if let Some(ol) = out_locs.as_deref_mut() {
-                    let open_start = loc_slots
-                        .get_mut(base + i)
-                        .and_then(Option::take)
-                        .and_then(|n| match n {
-                            crate::read::LocNode::Leaf(off, _) => Some(off),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    if let Some(c) = loc_slots.get_mut(base + j) {
-                        c.take();
+                    let mut all_children = Vec::with_capacity(inner_places.len() + 1);
+                    if summary_targets.is_empty() {
+                        all_children.push(crate::places::PlaceNode::None);
+                    } else {
+                        all_children.push(crate::places::PlaceNode::Paragraph {
+                            start: None,
+                            targets: summary_targets,
+                        });
                     }
-                    let mut all_locs = Vec::with_capacity(inner_locs.len() + 1);
-                    all_locs.push(crate::read::LocNode::None);
-                    all_locs.extend(inner_locs);
-                    ol.push(crate::read::LocNode::Details(open_start, all_locs));
+                    all_children.extend(inner_places);
+                    op.push(crate::places::PlaceNode::Details(Box::new(
+                        crate::places::DetailsPlace {
+                            open_tag,
+                            head_targets,
+                            children: all_children,
+                        },
+                    )));
                 }
                 let close = html_text(&close).unwrap().to_string();
-                out.push(Block::Details { fold: Fold { id: crate::model::BlockId::new(), head, tail, close, open: open_attr, folded: !open_attr }, children });
+                out.push(Block::Details {
+                    fold: Fold {
+                        id: crate::model::BlockId::new(),
+                        head,
+                        tail,
+                        close,
+                        open: open_attr,
+                        folded: !open_attr,
+                    },
+                    children,
+                });
                 i = j + 1;
             } else {
                 out.extend(slots[i].take());
-                if let Some(of) = out_folds.as_deref_mut() {
-                    let node = fold_slots
+                if let Some(op) = out_places.as_deref_mut() {
+                    let node = place_slots
                         .get_mut(base + i)
                         .and_then(Option::take)
-                        .unwrap_or(crate::read::FoldNode::None);
-                    of.push(node);
-                }
-                if let Some(ol) = out_locs.as_deref_mut() {
-                    let node = loc_slots
-                        .get_mut(base + i)
-                        .and_then(Option::take)
-                        .unwrap_or(crate::read::LocNode::None);
-                    ol.push(node);
+                        .unwrap_or(crate::places::PlaceNode::None);
+                    op.push(node);
                 }
                 i += 1;
             }
         }
         out
     }
-    let want_folds = !fold_slots.is_empty();
-    let want_locs = !loc_slots.is_empty();
-    let mut out_folds = Vec::new();
-    let mut out_locs = Vec::new();
+    let want_places = !place_slots.is_empty();
+    let mut out_places = Vec::new();
     let out = build(
         &mut slots,
-        &mut fold_slots,
-        &mut loc_slots,
+        &mut place_slots,
         0,
         &close_of,
-        want_folds.then_some(&mut out_folds),
-        want_locs.then_some(&mut out_locs),
+        want_places.then_some(&mut out_places),
     );
-    (out, out_folds, out_locs)
+    (out, out_places)
 }
 
 /// Top-level spans with each outermost fold made one span (read as one

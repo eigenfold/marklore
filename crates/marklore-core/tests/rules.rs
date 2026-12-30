@@ -11,7 +11,7 @@ use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
 use marklore_core::{
     Block, Document, Entry, RawKind, backlinks, breadcrumb, codeblock, export, export_multi,
-    images, index_list, library, rawview, treeops,
+    footnotes, htmltarget, images, index_list, library, rawview, slug, treeops,
 };
 
 fn no_twins() -> CaseTwins {
@@ -1509,9 +1509,10 @@ fn html_anchors() {
     let (mut notes, mut links) = (Vec::new(), Vec::new());
     // The note, the name a link uses, the `id` of the exported element.
     let mut targets: Vec<(usize, String, String)> = Vec::new();
+    let mut old_targets: Vec<(usize, String, String)> = Vec::new();
     let mut none: Vec<(usize, String)> = Vec::new();
     for (ix, row) in rows(include_str!("fixtures/rules/html-anchors.tsv")).enumerate() {
-        let [what, md, line, wanted, no, preview] = row[..] else { panic!("{row:?}") };
+        let [what, md, line, wanted, no, preview, old] = row[..] else { panic!("{row:?}") };
         let (md, line) = (written(md), line.parse::<usize>().unwrap());
         let wanted: Vec<(&str, &str)> = wanted
             .split(' ')
@@ -1548,10 +1549,24 @@ fn html_anchors() {
             );
             none.push((ix, no.to_string()));
         }
+        if old != "-" {
+            assert!(!taken.contains(old), "{what}: old {old} is taken");
+            assert_eq!(placed(old), None, "{what}: old {old} listed as primary");
+            let id = places.by_old_name(old).expect("old name resolves").id.clone();
+            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            old_targets.push((ix, old.to_string(), id.clone()));
+            links.push(format!("[ol{}](r{ix}.md#{enc})", old_targets.len() - 1));
+        }
         // A note's own links, in its own page.
         let own: String = wanted.iter().map(|(name, _)| format!(" [to {name}](#{name})")).collect();
+        let own_old = if old != "-" {
+            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            format!(" [to-old](#{enc})")
+        } else {
+            String::new()
+        };
         let html = export::export_html_document(
-            &format!("{md}\n\nlinks{own}\n"),
+            &format!("{md}\n\nlinks{own}{own_old}\n"),
             &export::ExportOptions { name: "main.md".into(), ..Default::default() },
             &mut export::PlainFormulaRenderer,
             &export::NoopHighlighter,
@@ -1563,6 +1578,13 @@ fn html_anchors() {
             assert!(
                 html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to {name}</a>")),
                 "{what}: link to {name} in {html}"
+            );
+        }
+        if old != "-" {
+            let id = places.by_old_name(old).unwrap().id.as_str();
+            assert!(
+                html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to-old</a>")),
+                "{what}: old link {old} in {html}"
             );
         }
         let path = src_dir.join(format!("r{ix}.md"));
@@ -1600,6 +1622,10 @@ fn html_anchors() {
         assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "one page: id {id} in {html}");
         assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">l{n}</a>")), "one page: r{ix}#{name} in {html}");
     }
+    for (n, (ix, old, id)) in old_targets.iter().enumerate() {
+        let id = format!("n{}-{id}", ix + 1);
+        assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">ol{n}</a>")), "one page: r{ix}#{old} in {html}");
+    }
     for (ix, no) in &none {
         assert!(!html.contains(&format!(" id=\"n{}-{no}\"", ix + 1)), "one page: r{ix}#{no} in {html}");
     }
@@ -1627,6 +1653,59 @@ fn html_anchors() {
             links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">l{n}</a>")),
             "folder: r{ix}#{name} in {links_html}"
         );
+    }
+    for (n, (ix, old, id)) in old_targets.iter().enumerate() {
+        assert!(
+            links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">ol{n}</a>")),
+            "folder: r{ix}#{old} in {links_html}"
+        );
+    }
+}
+
+#[test]
+fn html_places_table() {
+    let format_path = |p: &marklore_core::edit::TextPath| -> String {
+        if p.steps.is_empty() {
+            return p.block.to_string();
+        }
+        let steps: Vec<String> = p
+            .steps
+            .iter()
+            .map(|s| format!("{s:?}").replace(' ', ""))
+            .collect();
+        format!("{}/{}", p.block, steps.join("/"))
+    };
+    for row in rows(include_str!("fixtures/rules/html-places.tsv")) {
+        let [what, md_raw, target, want_path, entries_raw] = row[..] else {
+            panic!("{row:?}");
+        };
+        let md = written(md_raw);
+        let doc = Document::open(&md);
+        let headings = slug::HeadingTable::from_doc(&doc);
+        let fn_index = footnotes::FootnoteIndex::build(&doc);
+        let places = htmltarget::HtmlTargets::of_with_footnotes(&doc, &fn_index);
+        let found = match places.spot(&headings, target) {
+            Some(htmltarget::Spot::Element(p)) => format_path(&p.path),
+            other => panic!("{what}: expected element {target}, got {other:?}"),
+        };
+        assert_eq!(found, want_path, "{what}: window path");
+        let lines = htmltarget::TargetLines::of_with(&doc, &md, &headings, &fn_index);
+        let got: Vec<String> = lines
+            .targets
+            .iter()
+            .flat_map(|t| {
+                t.target.names().map(|name| {
+                    format!(
+                        "{name}@{}|{}|{}",
+                        t.line,
+                        t.heading.as_deref().unwrap_or(""),
+                        t.label
+                    )
+                })
+            })
+            .collect();
+        let want: Vec<&str> = entries_raw.split(';').collect();
+        assert_eq!(got, want, "{what}: target lines");
     }
 }
 

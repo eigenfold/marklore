@@ -966,7 +966,6 @@ pub(crate) fn prescan_note(
     note_ix: usize,
     open_drafts: &HashMap<String, String>,
 ) -> Result<PrescannedNote, ExportError> {
-    let prefix = format!("n{note_ix}");
     let markdown = if let Some(ref inline) = note.inline_markdown {
         inline.clone()
     } else if let Some(ref path) = note.path {
@@ -974,7 +973,15 @@ pub(crate) fn prescan_note(
     } else {
         String::new()
     };
+    Ok(prescan_note_text(note, note_ix, markdown))
+}
 
+pub(crate) fn prescan_note_text(
+    note: &PlannedNote,
+    note_ix: usize,
+    markdown: String,
+) -> PrescannedNote {
+    let prefix = format!("n{note_ix}");
     let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
     let fallback_name = note
         .path
@@ -989,7 +996,7 @@ pub(crate) fn prescan_note(
         .iter()
         .map(|e| e.refs.len() as u32)
         .collect();
-    let html_targets = HtmlTargets::of(&doc);
+    let html_targets = HtmlTargets::of_with_footnotes(&doc, &footnote_index);
     let title_source =
         resolve_note_title(front, leading_title(&doc), note.index_label.as_deref(), &fallback_name);
     let min_body_heading = with_export_events(rest_src, |events| {
@@ -1024,7 +1031,7 @@ pub(crate) fn prescan_note(
         min_body_heading
     });
 
-    Ok(PrescannedNote {
+    PrescannedNote {
         prefix,
         markdown,
         title_source,
@@ -1034,7 +1041,7 @@ pub(crate) fn prescan_note(
         footnote_index: Some(footnote_index),
         footnote_ref_counts,
         html_targets,
-    })
+    }
 }
 
 pub(crate) fn is_web_or_contact(link: &LinkTarget) -> bool {
