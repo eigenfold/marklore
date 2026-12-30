@@ -41,6 +41,13 @@ struct Directory {
     error: Option<std::io::Error>,
 }
 
+impl Directory {
+    /// The entries named `name` up to letter case.
+    fn alike(&self, name: &OsStr) -> &[OsString] {
+        self.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static READ_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -132,11 +139,6 @@ impl Listings {
         Ok(FolderNames::new(owned.iter().map(String::as_str)))
     }
 
-    /// The entries of `folder` named `name` up to letter case.
-    fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
-        self.list(folder).by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
-    }
-
     /// Which entry in `path`'s folder `path` means ([`FolderNames::resolve`]),
     /// spelled as listed on disk.
     pub fn resolve(&mut self, path: &Path) -> FolderMatch<PathBuf> {
@@ -152,7 +154,7 @@ impl Listings {
             }
             return FolderMatch::Unreadable;
         }
-        let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice);
+        let alike = dir.alike(name);
         let names: Vec<String> = alike.iter().map(|listed| listed.to_string_lossy().into_owned()).collect();
         FolderNames::new(names.iter().map(String::as_str))
             .resolve(&name.to_string_lossy())
@@ -314,8 +316,7 @@ impl CaseTwins {
                     }
                     continue;
                 }
-                let alike = dir.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice);
-                for other in alike.iter().filter(|other| *other != name) {
+                for other in dir.alike(name).iter().filter(|other| *other != name) {
                     twins.push((path_key(&parent.to_string_lossy()), other.to_string_lossy().into_owned()));
                 }
             }
