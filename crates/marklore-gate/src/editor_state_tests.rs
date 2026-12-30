@@ -63,7 +63,7 @@ fn swap_generated_index_document_leaves_a_note_draft_alone() {
             let rev = ed.doc_rev;
             assert!(ed.has_changes());
             ed.swap_generated_index_document(Document::open("# Folder\n"), "# Folder\n".into());
-            assert_eq!(ed.file_text(), "# Draft\n");
+            assert_eq!(ed.note_text(), "# Draft\n");
             assert_eq!(ed.saved_text().as_str(), "# Saved\n");
             assert!(ed.has_changes());
             assert_eq!(ed.doc_rev, rev);

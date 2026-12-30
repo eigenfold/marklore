@@ -1611,7 +1611,7 @@ impl Shell {
         }
         let (text, anchor, look) = {
             let ed = editor.read(cx);
-            (ed.file_text(), ed.nav_anchor(None), review::RowLook::of(ed))
+            (ed.note_text(), ed.nav_anchor(None), review::RowLook::of(ed))
         };
         let focus = self.ai_marks.proposals.update(cx, |p, cx| {
             p.enter_review(tab_id, path, &text, Some(anchor), look, id, cx)
@@ -1647,7 +1647,7 @@ impl Shell {
             return;
         };
         let proposals = self.ai_marks.proposals.read(cx);
-        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).file_text()) {
+        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).note_text()) {
             return;
         }
         let elsewhere = window.focused(cx).filter(|focus| !proposals.review_holds(focus, cx));
@@ -1874,7 +1874,7 @@ impl Shell {
                     let tab = &self.tabs[ix];
                     tab.untitled
                         && !tab.dirty
-                        && tab.editor().is_some_and(|e| e.read(cx).file_text().is_empty())
+                        && tab.editor().is_some_and(|e| e.read(cx).note_text().is_empty())
                 };
                 if clean {
                     self.remove(ix, window, cx);
@@ -2051,7 +2051,7 @@ impl Shell {
         };
         let (before_exact, own) = {
             let e = ed.read(cx);
-            (e.file_text(), e.has_changes())
+            (e.note_text(), e.has_changes())
         };
         let plan = match self.ai_marks.proposals.read(cx).plan_finish_for(&before_exact, &prop) {
             Ok(plan) => plan,
@@ -2112,7 +2112,7 @@ impl Shell {
                 let open = shell.tabs.iter().any(|t| t.editor_id() == Some(tab_id));
                 let fits = {
                     let e = ed.read(cx);
-                    accepted_edit_fits(open, &e.file, &file_now, &e.file_text(), &before_exact)
+                    accepted_edit_fits(open, &e.file, &file_now, &e.note_text(), &before_exact)
                 };
                 if !fits {
                     shell.ai_marks.proposals.update(cx, |p, cx| p.set_busy(false, cx));

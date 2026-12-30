@@ -535,6 +535,12 @@ impl Editor {
         self.has_pending_index_input() || self.has_non_title_input(cx)
     }
 
+    /// Whether a write from outside (external change, tree operation, queued link repair)
+    /// may replace this page whole.
+    pub(crate) fn may_replace_from_outside(&self, cx: &App) -> bool {
+        !crate::extsync::editor_dirty_for_sync(self, cx)
+    }
+
     fn has_non_title_input(&self, cx: &App) -> bool {
         self.marked.is_some()
             || self.prop_card.editing.is_some()
@@ -1557,7 +1563,7 @@ impl Editor {
             .on_action(cx.listener(|e, _: &crate::editor::CloseFind, w, cx| {
                 if e.find.is_some() {
                     e.close_find(w, cx);
-                } else {
+                } else if !e.try_index_escape(w, cx) {
                     cx.propagate();
                 }
             }))
@@ -1654,7 +1660,7 @@ impl Editor {
             src.update(cx, |s, cx| s.apply_from_rich(&text, cx));
             self.modes.sync_echo_guard.set(false);
         }
-        self.refresh_dirty(&self.note_text());
+        self.refresh_dirty(&self.written_text());
         self.undo.ended(&self.caret);
         self.active = None;
         self.upstream = false;
@@ -2272,7 +2278,7 @@ mod tests {
             ed.update(cx, |e, cx| e.leave_tab(window, cx));
             assert!(src.read(cx).marked.is_none());
             assert!(!src.update(cx, |s, cx| s.commit_composition(cx)));
-            assert_eq!(ed.read(cx).file_text(), "nibody");
+            assert_eq!(ed.read(cx).note_text(), "nibody");
             assert_eq!(ed.read(cx).undo.past.len(), 1);
         });
     }

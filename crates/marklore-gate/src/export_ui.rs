@@ -267,7 +267,7 @@ fn format_export_toast(action: ExportAction, res: &ExportResult) -> String {
 }
 
 /// Builds the Markdown text and fold options for direct single-note export
-/// from the live document (`raw_text` = `ed.file_text()`, including pending
+/// from the live document (`raw_text` = `ed.note_text()`, including pending
 /// Source edits) and its live fold states.
 pub(crate) fn quick_export_payload(
     action: ExportAction,
@@ -334,7 +334,7 @@ impl Shell {
         let image_grants = (*crate::images::grants_snapshot(cx)).clone();
         let (doc, folded, raw_text, note_path, options) = {
             let ed = ed_entity.read(cx);
-            let raw_text = ed.file_text();
+            let raw_text = ed.note_text();
             let title = single_export_title(Some(&ed.file), &raw_text);
             let mut options = export_options_for_index_title(
                 Some(&ed.file),
@@ -498,7 +498,7 @@ impl Shell {
         let image_grants = (*crate::images::grants_snapshot(cx)).clone();
         let (markdown, options) = {
             let ed = ed_entity.read(cx);
-            let raw_text = ed.file_text();
+            let raw_text = ed.note_text();
             let title = single_export_title(Some(&ed.file), &raw_text);
             let mut options = export_options_for_index_title(
                 Some(&ed.file),
@@ -550,7 +550,7 @@ impl Shell {
             .iter()
             .filter_map(|t| (!t.untitled && !t.path.as_os_str().is_empty()).then(|| (t, t.editor()))?.1.map(|e| (t, e.read(cx))))
         {
-            let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, ed.file_text());
+            let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, ed.note_text());
             let key = marklore_core::backlinks::path_key(&tab.path);
             drafts.insert(key.clone(), live.markdown);
             folds.insert(key, live.folded_headings);
@@ -574,7 +574,7 @@ impl Shell {
         let (note_path, title, raw_markdown, live_markdown, folded_headings) = {
             let ed = ed_entity.read(cx);
             let note_path = (!ed.file.as_os_str().is_empty()).then(|| ed.file.clone());
-            let raw = ed.file_text();
+            let raw = ed.note_text();
             let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, raw.clone());
             let title = single_export_title(note_path.as_deref(), &raw);
             (note_path, title, raw, live.markdown, live.folded_headings)
@@ -715,7 +715,7 @@ impl Shell {
             .tabs
             .iter()
             .find(|t| t.path == note_path)
-            .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+            .and_then(|t| t.editor().map(|e| e.read(cx).note_text()))
             .or_else(|| {
                 marklore_core::library::read_text_head(
                     &note_path,
@@ -884,7 +884,7 @@ fn tab_export_entry(t: &crate::tabs::Tab, cx: &gpui::App) -> ((Option<PathBuf>, 
         .editor()
         .map(|e| {
             let ed = e.read(cx);
-            let md = ed.file_text();
+            let md = ed.note_text();
             (md.clone(), LiveNote::of(&ed.doc, &ed.modes.folds.folded, md))
         })
         .unwrap_or_default();
@@ -1240,7 +1240,7 @@ mod tests {
                     e.modes.mark_source_pending();
                     *e.modes.source_text.borrow_mut() = "## A\n\nPending source edit\n".to_string();
                     assert_eq!(e.doc.save(), "## A\n\nSaved body\n");
-                    assert_eq!(e.file_text(), "## A\n\nPending source edit\n");
+                    assert_eq!(e.note_text(), "## A\n\nPending source edit\n");
                 });
                 s.export_html_to_path(&dest, 1.0, cx).unwrap();
             })

@@ -2462,7 +2462,7 @@ mod tests {
                 assert_eq!(ed.img_edit.selected, Some(first), "B is still where it was picked");
                 ed.undo(&crate::editor::Undo, window, cx);
                 ed.snapshot_images();
-                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.note_text(), src);
                 assert!(ed.img_edit.selected.is_none(), "A stands there now");
             });
         });
@@ -2523,7 +2523,7 @@ mod tests {
                 assert!(ed.img_edit.selected.is_none());
                 assert!(ed.img_edit.selected_id.is_none());
                 ed.image_mouse_up(point(px(100.0), px(0.0)), cx);
-                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.note_text(), src);
                 ed.snapshot_images();
                 assert!(ed.img_edit.selected.is_none());
             });
@@ -2544,7 +2544,7 @@ mod tests {
                 assert!(ed.img_edit.moving.is_none());
                 assert!(ed.img_edit.selected.is_none());
                 ed.image_mouse_up(point(px(10.0), px(10.0)), cx);
-                assert_eq!(ed.file_text(), "![B](same.png)\n");
+                assert_eq!(ed.note_text(), "![B](same.png)\n");
             });
 
             // Divider drag + undo without waiting for snapshot_images.
@@ -2569,7 +2569,7 @@ mod tests {
                 assert!(ed.img_edit.divider_drag.is_none());
                 assert!(ed.img_edit.hits.preview.borrow().is_none());
                 ed.image_mouse_up(point(px(0.0), px(0.0)), cx);
-                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.note_text(), src);
             });
 
             // Non-undo document revision change cancels drag and moving in snapshot_images,
@@ -2656,13 +2656,13 @@ mod tests {
                 let rev_before = ed.doc_rev();
                 assert!(ed.delete_selection_and_land(cx));
                 assert_ne!(ed.doc_rev(), rev_before);
-                let after_delete = ed.file_text();
+                let after_delete = ed.note_text();
                 assert!(after_delete.contains("![B](b.png)"));
                 assert!(!after_delete.contains("a.png"));
 
                 ed.image_mouse_up(point(px(300.0), px(40.0)), cx);
                 assert!(ed.img_edit.drag.is_none());
-                assert_eq!(ed.file_text(), after_delete);
+                assert_eq!(ed.note_text(), after_delete);
             });
 
             // Divider drag + preview + ordinary edit, then release without a frame:
@@ -2686,7 +2686,7 @@ mod tests {
                 assert!(ed.img_edit.hits.preview.borrow().is_some());
 
                 assert!(ed.delete_selection_and_land(cx));
-                let after_delete = ed.file_text();
+                let after_delete = ed.note_text();
                 assert!(after_delete.contains("alt=\"B\" width=\"32%\""));
                 assert!(after_delete.contains("alt=\"C\" width=\"32%\""));
                 assert!(!after_delete.contains("a.png"));
@@ -2694,7 +2694,7 @@ mod tests {
                 ed.image_mouse_up(point(px(60.0), px(40.0)), cx);
                 assert!(ed.img_edit.divider_drag.is_none());
                 assert!(ed.img_edit.hits.preview.borrow().is_none());
-                assert_eq!(ed.file_text(), after_delete);
+                assert_eq!(ed.note_text(), after_delete);
             });
         });
     }
@@ -2803,7 +2803,7 @@ mod tests {
                     assert!(would_move(ed));
 
                     assert!(ed.delete_selection_and_land(cx));
-                    let after_delete = ed.file_text();
+                    let after_delete = ed.note_text();
                     assert!(!after_delete.contains("a.png"));
                     assert!(would_move(ed), "the old place and drop still make a move, of B");
 
@@ -2813,7 +2813,7 @@ mod tests {
                     }
                     ed.image_mouse_up(drop, cx);
                     assert!(ed.img_edit.moving.is_none());
-                    assert_eq!(ed.file_text(), after_delete);
+                    assert_eq!(ed.note_text(), after_delete);
                 });
             })
             .unwrap();
@@ -2834,26 +2834,26 @@ mod tests {
                     ed.select_image(first.clone(), cx);
                     type_alt(ed, "Typed", cx);
                     assert!(ed.delete_selection_and_land(cx));
-                    let after_delete = ed.file_text();
+                    let after_delete = ed.note_text();
                     assert_eq!(after_delete.matches(".png").count(), 1);
                     ed.on_image_box_blur(cx);
-                    assert_eq!(ed.file_text(), after_delete, "the box was A's");
+                    assert_eq!(ed.note_text(), after_delete, "the box was A's");
                     after_delete
                 });
                 let click = image_bar_click(editor.clone(), first.clone(), Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
-                assert_eq!(editor.read(cx).file_text(), after_delete, "the button was A's");
+                assert_eq!(editor.read(cx).note_text(), after_delete, "the button was A's");
 
                 // A box and a button made for the image that stands there now work.
                 editor.update(cx, |ed, cx| {
                     ed.select_image(first.clone(), cx);
                     type_alt(ed, "Typed", cx);
                     ed.on_image_box_blur(cx);
-                    assert!(ed.file_text().contains("![Typed]("));
+                    assert!(ed.note_text().contains("![Typed]("));
                 });
                 let click = image_bar_click(editor.clone(), first, Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
-                assert!(!editor.read(cx).file_text().contains(".png"));
+                assert!(!editor.read(cx).note_text().contains(".png"));
             }
         });
     }
@@ -2875,7 +2875,7 @@ mod tests {
             let click = image_bar_click(editor.clone(), at.clone(), Editor::remove_image);
             click(&gpui::ClickEvent::default(), window, cx);
             editor.update(cx, |ed, _| {
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false));
+                assert_eq!((ed.note_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false));
                 assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
@@ -2907,7 +2907,7 @@ mod tests {
                             1 => ed.delete_forward(cx),
                             _ => ed.cut(&crate::editor::Cut, window, cx),
                         }
-                        assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false), "op={op}");
+                        assert_eq!((ed.note_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false), "op={op}");
                         assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
                         assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
                         assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
@@ -2938,10 +2938,10 @@ mod tests {
                         1 => ed.delete_forward(cx),
                         _ => ed.cut(&crate::editor::Cut, window, cx),
                     }
-                    assert_eq!(ed.file_text(), want, "op={op}");
+                    assert_eq!(ed.note_text(), want, "op={op}");
                     assert!(ed.img_edit.selected.is_none(), "selection cleared op={op}");
                     ed.undo(&crate::editor::Undo, window, cx);
-                    assert_eq!(ed.file_text(), accepted, "undo restores op={op}");
+                    assert_eq!(ed.note_text(), accepted, "undo restores op={op}");
                 });
                 let clip = crate::editor::read_test_clipboard_text();
                 if op == 2 {
@@ -2962,9 +2962,9 @@ mod tests {
                 ed.caret.at = ed.doc.flat(&ed.caret.path).unwrap().text.len();
                 assert!(ed.current_image().is_some());
                 ed.delete_back(cx);
-                assert!(!ed.file_text().contains(".png"));
+                assert!(!ed.note_text().contains(".png"));
                 ed.undo(&crate::editor::Undo, window, cx);
-                assert_eq!(ed.file_text(), row);
+                assert_eq!(ed.note_text(), row);
             });
         });
     }
@@ -2998,7 +2998,7 @@ mod tests {
                 other.update(cx, |ed, cx| {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.paste_clipboard(window, cx);
-                    let text = ed.file_text();
+                    let text = ed.note_text();
                     let pasted = if with_markdown { "![A](a%20b.png)" } else { "<img src=\"a%20b.png\" alt=\"A\">" };
                     assert!(text.contains(pasted) && !text.contains("file:"), "{text}");
                 });
@@ -3028,7 +3028,7 @@ mod tests {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.select_image(at, cx);
                     ed.delete_forward(cx);
-                    assert_ne!(ed.file_text(), src);
+                    assert_ne!(ed.note_text(), src);
                     assert_eq!((ed.caret.path.steps.as_slice(), ed.caret.at), ([want.0].as_slice(), want.1), "{src:?} {index}");
                 });
             }
@@ -3048,19 +3048,19 @@ mod tests {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(ImagePlace { line: line.clone(), index: 1 }, cx);
                 ed.delete_forward(cx);
-                let removed = ed.file_text();
+                let removed = ed.note_text();
                 assert!(!removed.contains("b.png") && removed.contains("a.png") && removed.contains("c.png"), "{removed:?}");
                 let next = ed.image_atom_offset(&ImagePlace { line: line.clone(), index: 1 });
                 assert_eq!((&ed.caret.path, Some(ed.caret.at)), (&line, next), "before C");
                 assert!(ed.doc.flat(&line).unwrap().text.is_char_boundary(ed.caret.at));
                 ed.delete_back(cx);
-                assert!(ed.file_text().contains("a.png") && ed.file_text().contains("c.png"), "only the gap goes");
+                assert!(ed.note_text().contains("a.png") && ed.note_text().contains("c.png"), "only the gap goes");
                 for _ in 0..2 {
                     ed.undo(&crate::editor::Undo, window, cx);
                 }
-                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.note_text(), src);
                 ed.redo(&crate::editor::Redo, window, cx);
-                assert_eq!(ed.file_text(), removed);
+                assert_eq!(ed.note_text(), removed);
             });
         });
     }
@@ -3103,7 +3103,7 @@ mod tests {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.select_image(ImagePlace { line, index }, cx);
                     ed.delete_forward(cx);
-                    let removed = ed.file_text();
+                    let removed = ed.note_text();
                     assert!(!removed.contains("class=\"columns\"") && removed != src, "{removed:?}");
                     let path = TextPath { block: 0, steps: steps.to_vec(), cell: None };
                     let at = want.unwrap_or_else(|index| {
@@ -3112,9 +3112,9 @@ mod tests {
                     });
                     assert_eq!(ed.caret, Caret { path, at }, "{src:?} {index}");
                     ed.undo(&crate::editor::Undo, window, cx);
-                    assert_eq!(ed.file_text(), src);
+                    assert_eq!(ed.note_text(), src);
                     ed.redo(&crate::editor::Redo, window, cx);
-                    assert_eq!(ed.file_text(), removed);
+                    assert_eq!(ed.note_text(), removed);
                 });
             }
         });
@@ -3134,7 +3134,7 @@ mod tests {
                 let line = TextPath { block: 0, steps: vec![Step::Column(1, 0)], cell: None };
                 ed.select_image(ImagePlace { line, index: 0 }, cx);
                 ed.delete_forward(cx);
-                assert_ne!(ed.file_text(), col_src);
+                assert_ne!(ed.note_text(), col_src);
                 assert!(!ed.doc.is_folded_away(&ed.caret.path), "caret folded: {:?}", ed.caret);
                 assert_eq!(
                     ed.caret,
@@ -3150,7 +3150,7 @@ mod tests {
                 let line = TextPath { block: 0, steps: vec![Step::Quote(1)], cell: None };
                 ed.select_image(ImagePlace { line, index: 0 }, cx);
                 ed.delete_forward(cx);
-                assert_ne!(ed.file_text(), q_src);
+                assert_ne!(ed.note_text(), q_src);
                 assert!(!ed.doc.is_folded_away(&ed.caret.path), "caret folded: {:?}", ed.caret);
                 assert_eq!(
                     ed.caret,
@@ -3177,7 +3177,7 @@ mod tests {
                 });
                 let click = image_bar_click(editor.clone(), at, Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
-                assert_eq!(editor.read(cx).file_text(), saved, "{file}");
+                assert_eq!(editor.read(cx).note_text(), saved, "{file}");
             }
         });
     }
@@ -3194,10 +3194,10 @@ mod tests {
                 ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
                 let rev = ed.doc_rev();
                 ed.on_image_box_blur(cx);
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev()), (src, rev), "nothing was changed");
+                assert_eq!((ed.note_text().as_str(), ed.doc_rev()), (src, rev), "nothing was changed");
                 type_alt(ed, "New", cx);
                 ed.on_image_box_blur(cx);
-                assert_eq!(ed.file_text(), src.replace("A&#10;B", "New"), "the title stays as written");
+                assert_eq!(ed.note_text(), src.replace("A&#10;B", "New"), "the title stays as written");
             });
         });
     }
@@ -3219,7 +3219,7 @@ mod tests {
         cx.update_window(win, |_, _, cx| {
             editor.update(cx, |ed, cx| {
                 ed.on_image_box_blur(cx);
-                assert_eq!(ed.file_text(), "![Typed](a.png)\n\nFrom disk.\n");
+                assert_eq!(ed.note_text(), "![Typed](a.png)\n\nFrom disk.\n");
             });
         })
         .unwrap();
@@ -3247,12 +3247,12 @@ mod tests {
                 type_alt(ed, "Typed", cx);
                 stamp(ed, "2");
                 ed.on_image_box_blur(cx);
-                assert_eq!(ed.file_text(), src.replace("modified: 1", "modified: 2").replace("![A]", "![Typed]"));
+                assert_eq!(ed.note_text(), src.replace("modified: 1", "modified: 2").replace("![A]", "![Typed]"));
             });
             let click = image_bar_click(editor.clone(), at, Editor::remove_image);
             editor.update(cx, |ed, _| stamp(ed, "3"));
             click(&gpui::ClickEvent::default(), window, cx);
-            assert!(!editor.read(cx).file_text().contains(".png"));
+            assert!(!editor.read(cx).note_text().contains(".png"));
         });
     }
 
@@ -3273,7 +3273,7 @@ mod tests {
                 assert_ne!(ed.doc_rev(), rev, "the formula was written");
                 type_alt(ed, "Typed", cx);
                 ed.on_image_box_blur(cx);
-                assert_eq!(ed.file_text(), "![Typed](a.png)\n\n$y$\n");
+                assert_eq!(ed.note_text(), "![Typed](a.png)\n\n$y$\n");
             });
         });
     }
@@ -3303,7 +3303,7 @@ mod tests {
                 editor.update(cx, |ed, cx| {
                     assert!(ed.img_edit.selected.is_none(), "{second} is another image");
                     ed.on_image_box_blur(cx);
-                    assert_eq!(ed.file_text(), reloaded);
+                    assert_eq!(ed.note_text(), reloaded);
                 });
             })
             .unwrap();
@@ -3330,7 +3330,7 @@ mod tests {
                 ed.on_image_box_blur(cx);
                 ed.snapshot_images();
                 assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
-                assert!(ed.file_text().contains("alt=\"Typed\" width=\"50%\""));
+                assert!(ed.note_text().contains("alt=\"Typed\" width=\"50%\""));
             });
         });
     }
@@ -3532,7 +3532,7 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-s");
         vcx.run_until_parked();
         let text = "![Atyped](a.png)\n\nText\n";
-        assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).note_text()), text);
         assert_eq!(*saves.borrow(), [text]);
         assert!(vcx.update(|window, cx| alt.read(cx).is_focused(window)));
     }
@@ -3624,7 +3624,7 @@ mod tests {
                         input.marked = Some(6..8);
                     });
                     leave(ed, window, cx);
-                    assert_eq!(ed.file_text(), typed, "{way}, split: {split}");
+                    assert_eq!(ed.note_text(), typed, "{way}, split: {split}");
                     assert!(ed.has_changes(), "{way}, split: {split}");
                     assert!(alt.read(cx).marked.is_none(), "{way}, split: {split}");
                     if let Some(src) = &ed.modes.source {
@@ -3634,7 +3634,7 @@ mod tests {
             })
             .unwrap();
             cx.run_until_parked();
-            let text = cx.update(|cx| editor.read(cx).file_text());
+            let text = cx.update(|cx| editor.read(cx).note_text());
             assert_eq!(text, typed, "{way}, split: {split}, after the box heard of it");
         }
     }
@@ -3734,7 +3734,7 @@ mod tests {
             let (win, editor, _) = shell_with_typed_box(&dir, &mut cx);
             win.update(&mut cx, |shell, window, cx| {
                 close(shell, window, cx);
-                assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n", "{way}");
+                assert_eq!(editor.read(cx).note_text(), "![Typed](a.png)\n\nText\n", "{way}");
                 assert!(shell.tabs[0].has_changes(cx), "{way}");
                 assert_eq!(shell.has_pending_confirm(), asks, "{way}");
             })
@@ -3755,7 +3755,7 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-s");
         vcx.run_until_parked();
         vcx.update(|window, cx| {
-            assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n");
+            assert_eq!(editor.read(cx).note_text(), "![Typed](a.png)\n\nText\n");
             assert!(alt.read(cx).is_focused(window));
             alt.update(cx, |input, _| {
                 input.text = "Typed ni".into();
@@ -3800,10 +3800,10 @@ mod tests {
             }
             cx.update_window(win, |_, window, cx| {
                 editor.update(cx, |ed, cx| ed.on_image_box_blur(cx));
-                assert_eq!(editor.read(cx).file_text(), after, "the box was the removed image's");
+                assert_eq!(editor.read(cx).note_text(), after, "the box was the removed image's");
                 let click = image_bar_click(editor.clone(), first.clone(), Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
-                assert_eq!(editor.read(cx).file_text(), after, "the button was the removed image's");
+                assert_eq!(editor.read(cx).note_text(), after, "the button was the removed image's");
             })
             .unwrap();
         }
@@ -3843,7 +3843,7 @@ mod tests {
                         let y = top + px(if on_caption { 90.0 } else { 40.0 });
                         assert!(ed.image_mouse_down(point(left + px(50.0), y), cx).is_some());
                         let typed = src.replace("![A]", "![Typed]");
-                        assert_eq!(ed.file_text(), typed);
+                        assert_eq!(ed.note_text(), typed);
                         assert_eq!(ed.img_edit.selected.as_ref(), Some(&place));
                         assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "B");
                         assert!(alt.read(cx).marked.is_none());
@@ -3851,7 +3851,7 @@ mod tests {
 
                         type_alt(ed, "Next", cx);
                         ed.on_image_box_blur(cx);
-                        assert_eq!(ed.file_text(), typed.replace("![B]", "![Next]"));
+                        assert_eq!(ed.note_text(), typed.replace("![B]", "![Next]"));
                     });
                 })
                 .unwrap();
@@ -3875,13 +3875,13 @@ mod tests {
                 type_alt(ed, "Typed", cx);
                 assert!(crate::extsync::editor_dirty_for_sync(ed, cx) && ed.has_active_input(cx));
                 assert!(!ed.reload_external_text(disk, cx));
-                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.note_text(), src);
                 assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "Typed");
 
                 // Escape gives the box its old text back.
                 ed.reload_image_box_inputs(cx);
                 assert!(ed.reload_external_text(disk, cx));
-                assert_eq!(ed.file_text(), disk);
+                assert_eq!(ed.note_text(), disk);
             });
         });
     }
@@ -4004,7 +4004,7 @@ mod tests {
             vcx.run_until_parked();
             vcx.update(|_, cx| {
                 assert_eq!(
-                    editor.read(cx).file_text(),
+                    editor.read(cx).note_text(),
                     "<img src=\"b.png\" alt=\"B\" width=\"49%\"> <img src=\"a.png\" alt=\"Typed\" width=\"49%\">\n"
                 );
             });
@@ -4042,7 +4042,7 @@ mod tests {
             vcx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
             vcx.run_until_parked();
             vcx.update(|_, cx| {
-                let text = editor.read(cx).file_text();
+                let text = editor.read(cx).note_text();
                 assert!(text.contains("alt=\"Resized\""), "{text:?}");
                 assert!(text.contains("width=\""), "{text:?}");
             });
@@ -4083,7 +4083,7 @@ mod tests {
             vcx.run_until_parked();
             vcx.update(|_, cx| {
                 assert_eq!(
-                    editor.read(cx).file_text(),
+                    editor.read(cx).note_text(),
                     "<img src=\"b.png\" alt=\"B\" width=\"49%\"> <img src=\"a.png\" alt=\"Kept\" width=\"49%\">\n"
                 );
             });
@@ -4129,9 +4129,9 @@ mod tests {
         }
         vcx.simulate_mouse_up(*to.last().expect("a drop"), MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
-        let text = vcx.update(|_, cx| editor.read(cx).file_text());
+        let text = vcx.update(|_, cx| editor.read(cx).note_text());
         vcx.update(|window, cx| editor.update(cx, |ed, cx| ed.undo(&crate::editor::Undo, window, cx)));
-        assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), src);
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).note_text()), src);
         (marked, text)
     }
 
@@ -4246,7 +4246,7 @@ mod tests {
         });
         vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
-        let text = vcx.update(|_, cx| editor.read(cx).file_text());
+        let text = vcx.update(|_, cx| editor.read(cx).note_text());
         assert!(text.contains("Text 4\n\n![A](a.png)\n\nText 5\n"), "{text}");
     }
 

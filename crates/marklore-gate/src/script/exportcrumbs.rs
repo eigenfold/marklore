@@ -38,7 +38,7 @@ pub(super) fn try_step(
                             crate::export_ui::ExportAction::Pdf,
                             &ed.doc,
                             &ed.modes.folds.folded,
-                            ed.file_text(),
+                            ed.note_text(),
                             options,
                         )
                     };

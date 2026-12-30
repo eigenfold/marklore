@@ -2841,7 +2841,7 @@ mod tests {
             assert!(s.tree_dialog.is_none());
             assert!(ed.read(cx).focus.is_focused(w));
             assert!(ed.read(cx).has_changes());
-            assert_eq!(ed.read(cx).file_text(), draft);
+            assert_eq!(ed.read(cx).note_text(), draft);
         }));
 
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_folder_page(folder.clone(), OpenDisposition::Default, w, cx)));

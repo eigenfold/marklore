@@ -58,8 +58,10 @@ impl SaveAsFocus {
     pub(crate) fn restore(&self, shell: &mut Shell, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Shell>) {
         let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else { return };
         if shell.shell_busy(cx) || !shell.accepting_input() { return; }
-        // What has the keyboard on screen keeps it: the person may have gone there meanwhile.
-        if window.focused(cx).is_some_and(|now| now != shell.focus && now.is_rendered(window)) { return; }
+        let left_at = self.focused.as_ref().and_then(|h| h.upgrade());
+        if window.focused(cx).is_some_and(|now| now != shell.focus && left_at.as_ref() != Some(&now)) {
+            return;
+        }
         if let Some(field) = ed.read(cx).title_edit()
             && !field.renaming()
             && self.title == Some(field.input().entity_id())
@@ -68,8 +70,9 @@ impl SaveAsFocus {
             return;
         }
         if self.title.is_none()
-            && let Some(handle) = self.focused.as_ref().and_then(|h| h.upgrade())
-            && handle.is_rendered(window)
+            && let Some(handle) = left_at
+            && handle != shell.focus
+            && (window.focused(cx).as_ref() == Some(&handle) || handle.is_rendered(window))
         {
             window.focus(&handle, cx);
         } else {
@@ -2664,7 +2667,7 @@ mod tests {
             }
 
             fn text(&mut self) -> String {
-                self.with(|s, _, cx| s.editor().unwrap().read(cx).file_text())
+                self.with(|s, _, cx| s.editor().unwrap().read(cx).note_text())
             }
 
             /// What the watcher tells after `note` got `text` from outside.
@@ -3058,7 +3061,7 @@ mod tests {
                 let ed = s.editor().unwrap().clone();
                 ed.update(cx, |e, cx| e.undo(&crate::editor::Undo, w, cx));
                 assert!(!ed.read(cx).has_changes());
-                assert_eq!(ed.read(cx).file_text(), "# C\n\nsaved\n");
+                assert_eq!(ed.read(cx).note_text(), "# C\n\nsaved\n");
                 s.open(&next, OpenDisposition::Default, w, cx);
             });
             assert_eq!(desk.strip(), "c+ d *e");

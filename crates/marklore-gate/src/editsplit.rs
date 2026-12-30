@@ -1372,7 +1372,7 @@ impl Shell {
                         ed_cf.update(cx, |e, cx| {
                             if e.find.is_some() {
                                 e.close_find(w, cx);
-                            } else {
+                            } else if !e.try_index_escape(w, cx) {
                                 cx.propagate();
                             }
                         });

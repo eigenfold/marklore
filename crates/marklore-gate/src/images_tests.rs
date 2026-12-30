@@ -356,7 +356,7 @@ mod suite {
             .update(&mut cx, |s, _, cx| {
                 assert_eq!(s.tabs.len(), 1);
                 let ed = s.editor().unwrap().read(cx);
-                assert_eq!(ed.file_text(), "other\n");
+                assert_eq!(ed.note_text(), "other\n");
                 assert_ne!(ed.images.entity_id(), old.entity_id());
                 assert_eq!(ed.images.read(cx).stats(), (0, 0, 0, 0, 0));
             })

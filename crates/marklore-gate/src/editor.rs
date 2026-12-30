@@ -590,7 +590,7 @@ impl Editor {
     ) -> marklore_core::treeops::AppliedDraftPatch {
         if self.is_diff() || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
-                text: if self.is_diff() { self.saved_text().clone() } else { self.file_text() },
+                text: if self.is_diff() { self.saved_text().clone() } else { self.page_text() },
                 applied_edits: Vec::new(),
                 skipped_conflicts: if self.is_diff() { 0 } else { patch.edits.len() },
             };
@@ -598,7 +598,7 @@ impl Editor {
         if !self.modes.is_source() && !self.modes.sync_echo_guard.get() {
             self.commit_pending_source(cx);
         }
-        let live_text = self.file_text();
+        let live_text = self.page_text();
         let applied = marklore_core::treeops::apply_draft_patch_preserving_edits(&live_text, patch);
         if applied.applied_edits.is_empty() {
             return applied;
@@ -616,6 +616,7 @@ impl Editor {
             self.undo.init_shadow(&self.doc, true, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
+            self.reconcile_title_edit_after_replace(cx);
             self.on_find_doc_edited(cx);
             cx.notify();
             return applied;
@@ -705,6 +706,7 @@ impl Editor {
         self.upstream = false;
         self.sync_list_after_replace(lo, old_hi, new_hi);
         self.settle();
+        self.reconcile_title_edit_after_replace(cx);
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -2134,13 +2136,24 @@ impl Editor {
         &mut self,
         request: &crate::indexview::RenameRequest,
         done: bool,
+        follow: Option<crate::indexview::RenameFollow<'_>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(field) = self.index_title.as_mut().filter(|f| f.waiting_for(request)) else { return false };
+        if !self.index_title.as_ref().is_some_and(|f| f.waiting_for(request)) {
+            return false;
+        }
         if done {
             return self.close_title_if(|_| true, cx);
         }
-        field.retry(cx);
+        if let Some(field) = self.index_title.as_mut() {
+            field.retry(cx);
+        }
+        if let Some(f) = follow && self.is_index_view() {
+            let scan = std::rc::Rc::new(marklore_core::index_list::scan_index(&self.written_text()));
+            if let Some(field) = self.index_title.as_mut() {
+                field.follow_rename(&scan, &f);
+            }
+        }
         true
     }
 
@@ -2198,16 +2211,16 @@ impl Editor {
     }
     /// `bump_rev` with the undo shadow following the new revision.
     pub(crate) fn bump_rev_follow_shadow(&mut self) { let prev = self.bump_rev(); self.undo.follow_shadow_rev(prev, self.doc_rev); }
-    /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the note.
-    pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.note_text()); }
+    /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the written text.
+    pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.written_text()); }
     /// Backlink repair (tree-op queue) rewrote the file under unsaved edits: new baseline, file id cleared.
-    pub(crate) fn mark_saved_external(&mut self, text: String) { self.baseline.mark_saved_external(text); self.refresh_dirty(&self.file_text()); }
+    pub(crate) fn mark_saved_external(&mut self, text: String) { self.baseline.mark_saved_external(text); self.refresh_dirty(&self.written_text()); }
     /// A confirmed tree rewrite (move, rename, recycle or restore of this note or a folder above it) changed
     /// the file this note saved against: forget its identity so a later save never compares against a stale one.
     pub(crate) fn forget_saved_identity(&mut self) { self.baseline.forget_saved_id(); }
     /// Backlink repair rewrote a file with no unsaved edits: take its text whole, then clear the file id.
     pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        if crate::extsync::editor_dirty_for_sync(self, cx) || self.has_changes() {
+        if !self.may_replace_from_outside(cx) {
             return false;
         }
         self.baseline.rebase_keep_id(text.to_string());
@@ -2220,10 +2233,6 @@ impl Editor {
     pub(crate) fn swap_generated_index_document(&mut self, doc: Document, saved: String) {
         if !self.is_generated_index() { return; }
         self.doc = doc; self.baseline.rebase_keep_id(saved); self.bump_rev();
-    }
-
-    pub(crate) fn file_text(&self) -> String {
-        self.note_text()
     }
 
     pub(crate) fn apply_proposal_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2642,7 +2651,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.baseline.record_save(text.to_string(), saved_id);
-        self.refresh_dirty(&self.note_text());
+        self.refresh_dirty(&self.written_text());
         self.notify_index_saved(text, cx);
         crate::breadcrumb::invalidate_breadcrumb_cache(Some(std::slice::from_ref(&self.file)));
         self.modes.save_failed = false;
@@ -2696,7 +2705,7 @@ impl Editor {
             &crate::backups_dir(),
         )?;
         self.baseline.record_save(text.clone(), Some(saved.and_then(|(_, id)| id)));
-        self.set_dirty(false);
+        self.refresh_dirty(&self.written_text());
         Ok(())
     }
 

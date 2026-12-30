@@ -387,7 +387,7 @@ impl Editor {
             };
             src.buf.line_of(self.source_offset_for_block(block, src.text().len()))
         } else {
-            let text = self.file_text();
+            let text = self.note_text();
             let starts = crate::sourcebuf::line_starts(&text);
             let at = starts.get(anchor.block).copied().unwrap_or(text.len());
             let block = self.block_for_source_offset(at, text.len());
@@ -586,9 +586,9 @@ mod tests {
                 ed.prop_value_input.update(cx, |v, cx| v.set_text("alpha", cx));
                 ed.set_file_path("a.diff".into(), cx);
                 assert!(ed.is_dirty());
-                assert!(ed.file_text().contains("tags: [alpha]"));
+                assert!(ed.note_text().contains("tags: [alpha]"));
                 ed.set_file_path("b.md".into(), cx);
-                let text = ed.file_text();
+                let text = ed.note_text();
                 assert!(text.contains("tags: [alpha]"));
                 let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, before);
@@ -628,7 +628,7 @@ mod tests {
                 for snap in ed.undo.past.iter().chain(&ed.undo.future) {
                     assert!(snap.index_line.is_none() && snap.index_page_op.is_none());
                 }
-                let text = ed.file_text();
+                let text = ed.note_text();
                 let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, "");
             });

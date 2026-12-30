@@ -1053,6 +1053,15 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> bool {
+    let had_focus = this_ed
+        .title_edit()
+        .is_some_and(|f| !f.renaming() && f.input().read(cx).is_focused(window))
+        || this_ed
+            .index_view
+            .as_ref()
+            .and_then(|ix| ix.new_page.as_ref())
+            .is_some_and(|np| np.input.read(cx).is_focused(window))
+        || window.focused(cx).is_none();
     let mut changed = this_ed.give_up_title(cx);
     if let Some(ix) = &mut this_ed.index_view {
         if ix.new_page.take().is_some() {
@@ -1063,7 +1072,7 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
         }
     }
     if changed {
-        if refocus {
+        if refocus && had_focus {
             window.focus(&this_ed.focus, cx);
         }
         cx.notify();
@@ -1293,14 +1302,22 @@ pub(super) fn settle_index_rename(
     request: &RenameRequest,
     committed: bool,
     focus_field: bool,
+    follow: Option<super::title::RenameFollow<'_>>,
     window: Option<&mut Window>,
     cx: &mut Context<Editor>,
 ) -> bool {
-    if !this_ed.finish_title_rename(request, committed, cx) {
+    if !this_ed.finish_title_rename(request, committed, follow, cx) {
         return false;
     }
-    if !committed && focus_field && let Some(window) = window {
-        focus_open_title(this_ed, window, cx);
+    if !committed {
+        if let Some(row_id) = this_ed.title_edit().and_then(|f| f.row_id()).map(str::to_owned)
+            && let Some(ix) = &mut this_ed.index_view
+        {
+            ix.focused_ix_id = Some(row_id);
+        }
+        if focus_field && let Some(window) = window {
+            focus_open_title(this_ed, window, cx);
+        }
     }
     if let Some(ix) = &mut this_ed.index_view {
         ix.mark_dirty();
@@ -1342,7 +1359,6 @@ pub(super) fn hand_in_index_title(
             cx.notify();
             return TitleHandIn::Held;
         }
-        Submission::Nothing if window.is_none() => return TitleHandIn::Nothing,
         Submission::Nothing => None,
         Submission::Label(edit, line) => Some((edit, line)),
         Submission::Rename { folder, old_name, shown, next, line } => {
@@ -1365,7 +1381,7 @@ pub(super) fn hand_in_index_title(
                         .unwrap_or(false);
                     let _ = ed_weak.update(cx, |e, cx| {
                         e.show_toast(marklore_core::i18n::t("无法发起改名"), cx);
-                        e.settle_index_rename(&request, false, active, Some(window), cx);
+                        e.settle_index_rename(&request, false, active, None, Some(window), cx);
                     });
                 }
             });
