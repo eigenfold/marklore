@@ -72,6 +72,7 @@ impl InlineLabel {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 window,
             );
@@ -112,6 +113,7 @@ impl InlineLabel {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 window,
             );
@@ -126,6 +128,7 @@ impl InlineLabel {
                     &self.style,
                     width,
                     &self.formulas,
+                    None,
                     None,
                     None,
                     None,

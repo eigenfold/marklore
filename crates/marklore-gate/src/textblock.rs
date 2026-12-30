@@ -296,8 +296,8 @@ impl ShownNotes {
         Self::of_in(flat, footnotes, path, None, occ_offsets)
     }
 
-    /// Looks up the footnotes of `flat` at `path`, using strict
-    /// `RefPlace::InFootnote` lookup when `in_footnote` is `Some(owner)`.
+    /// Looks up the footnotes of `flat` at `path`, strictly by `RefPlace`
+    /// (`InFootnote` when `in_footnote` is `Some(owner)`, else `Body`).
     pub(crate) fn of_in(
         flat: &Flat,
         footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
@@ -308,25 +308,23 @@ impl ShownNotes {
         let Some((index, links)) = footnotes.filter(|(index, _)| !index.is_empty()) else {
             return Self::default();
         };
+        let Some(p) = path else {
+            return Self::default();
+        };
+        let place = marklore_core::footnotes::RefPlace::at(in_footnote, p.clone());
         let mut seen: HashMap<&str, usize> = HashMap::new();
         let mut nums = Vec::new();
         for (at, atom) in flat.objects() {
             let Inline::Raw { source } = atom else { continue };
-            let mut occ = 0;
-            if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
-                let next = seen
-                    .entry(source.as_str())
-                    .or_insert_with(|| occ_offsets.iter().find(|(s, _)| s == source).map_or(0, |&(_, n)| n));
-                occ = *next;
-                *next += 1;
+            if !marklore_core::footnotes::is_any_footnote_ref(source) {
+                continue;
             }
-            let num = match (in_footnote, path) {
-                (Some(owner), Some(p)) => index
-                    .ref_at(&marklore_core::footnotes::RefPlace::InFootnote { owner, path: p.clone() }, source, occ)
-                    .map(|r| r.num),
-                _ => index.number_for_raw(path, source, occ),
-            };
-            if let Some(num) = num {
+            let next = seen
+                .entry(source.as_str())
+                .or_insert_with(|| occ_offsets.iter().find(|(s, _)| s == source).map_or(0, |&(_, n)| n));
+            let occ = *next;
+            *next += 1;
+            if let Some(num) = index.ref_at(&place, source, occ).map(|r| r.num) {
                 nums.push((at, num));
             }
         }
@@ -341,7 +339,6 @@ impl ShownNotes {
 
 /// What an object atom draws as, and its width. `note`: the number of the footnote it shows
 /// and whether that reads as a link.
-#[allow(clippy::too_many_arguments)]
 fn atom_draw(
     a: &Inline,
     read: bool,
@@ -668,7 +665,6 @@ pub fn layout(
     layout_with_broken(flat, style, width, formulas, marked, img_ctx, code_highlights, None, window)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn layout_with_broken(
     flat: &Flat,
     style: &TextStyle,
@@ -683,7 +679,6 @@ pub fn layout_with_broken(
     layout_full(flat, style, width, true, true, formulas, marked, img_ctx, code_highlights, broken_links, &ShownNotes::default(), window)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_with_notes(
     flat: &Flat,
     style: &TextStyle,
@@ -696,7 +691,6 @@ pub(crate) fn layout_with_notes(
 }
 
 /// Measure unwrapped text and image boxes capped to the available room.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_unwrapped_with_footnotes_at(
     flat: &Flat,
     style: &TextStyle,
@@ -705,6 +699,7 @@ pub(crate) fn layout_unwrapped_with_footnotes_at(
     img_ctx: Option<(&crate::images::ImageContext, &App)>,
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
     fn_path: Option<&TextPath>,
+    fn_owner: Option<usize>,
     fn_occ_offsets: &[(String, usize)],
     window: &mut Window,
 ) -> BlockLayout {
@@ -719,7 +714,7 @@ pub(crate) fn layout_unwrapped_with_footnotes_at(
         img_ctx,
         None,
         None,
-        &ShownNotes::of(flat, footnotes, fn_path, fn_occ_offsets),
+        &ShownNotes::of_in(flat, footnotes, fn_path, fn_owner, fn_occ_offsets),
         window,
     )
 }
@@ -731,7 +726,6 @@ pub(crate) const UNWRAPPED_W: Pixels = Pixels::MAX;
 /// `rawdraw.rs`, a diff's bands) with optional images, code highlighting, footnotes
 /// (looked up at `path`, with the occurrence offsets, and whether they read as
 /// links), and the alignment of the text and of its lines of images (`effective_image_align`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_at(
     flat: &Flat,
     path: Option<&TextPath>,
@@ -753,7 +747,6 @@ pub(crate) fn layout_read_only_at(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_in(
     flat: &Flat,
     path: Option<&TextPath>,
@@ -781,7 +774,6 @@ fn offsets_in(offsets: &[usize], r: Range<usize>) -> &[usize] {
     &offsets[offsets.partition_point(|&at| at < r.start)..offsets.partition_point(|&at| at < r.end)]
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_full(
     flat: &Flat,
     style: &TextStyle,
@@ -2273,7 +2265,6 @@ fn align_image_lines(lines: &mut [Line], width: Pixels, align: marklore_core::im
 }
 
 /// The layout of the text block at `path` of `editor`; `preset` and `fn_occ` as in `TextBlock`.
-#[allow(clippy::too_many_arguments)]
 fn build(
     editor: &Entity<Editor>,
     path: &TextPath,
@@ -2348,7 +2339,6 @@ pub(crate) fn has_image_atom(flat: &Flat) -> bool {
 /// A block's layout out of `LAYOUT_CACHE`, laid out when it is not there. The editors and every
 /// read-only drawing go through here, so the entry holds all that `layout_full` reads; reference
 /// definitions are the ones active around the call (`with_ref_defs_arc`).
-#[allow(clippy::too_many_arguments)]
 fn cached_layout(
     flat: &Flat,
     path: Option<&TextPath>,
@@ -2575,7 +2565,7 @@ impl Element for TextBlock {
                 ed.link_box_bounds(),
                 ed.bubble_bounds(),
                 ed.color_picker_bounds(),
-                ed.modal_dialog.is_some(),
+                ed.has_l3_modal(),
                 !ed.ai_marks.spans.is_empty(),
                 ed.ai_marks.popup.clone(),
                 ed.node_selection() == Some(None),
@@ -2788,7 +2778,7 @@ impl Element for TextBlock {
                         let matched = ed.drag_state().pressed_mark.borrow().as_deref() == Some(id.as_str());
                         if matched {
                             *ed.drag_state().pressed_mark.borrow_mut() = None;
-                            if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
+                            if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.has_l3_modal() {
                                 let shell = ed.ai_marks.shell.clone();
                                 crate::aimarks::EditorMarks::open(shell, id, window, cx);
                             }

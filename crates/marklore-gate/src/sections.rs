@@ -160,10 +160,16 @@ enum BlockShape {
 
 impl BlockShape {
     fn of(b: &Block) -> Self {
+        // Only what stands aside of a note's text has one of these three shapes.
+        if TitleRole::of(b) == TitleRole::Aside {
+            return match b {
+                Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
+                b if is_anchor(b) => Self::Anchor,
+                _ => Self::RawDefinition,
+            };
+        }
         match b {
             Block::Heading { level, .. } => Self::Heading(*level),
-            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
-            b if is_anchor(b) => Self::Anchor,
             Block::Paragraph(inl) => {
                 if marklore_core::images::is_image_line(inl) {
                     Self::ImagePara
@@ -200,9 +206,7 @@ impl BlockShape {
                         Self::RawHtmlOther
                     }
                 }
-                RawKind::FrontMatter => Self::FrontMatter,
-                RawKind::Other if TitleRole::of(b) == TitleRole::Aside => Self::RawDefinition,
-                RawKind::IndexRun | RawKind::Other => Self::RawOther,
+                RawKind::FrontMatter | RawKind::IndexRun | RawKind::Other => Self::RawOther,
             },
         }
     }
@@ -219,6 +223,7 @@ impl BlockShape {
 }
 
 impl Sig {
+    /// The role `BlockShape::of` was given for the block.
     fn title_role(self) -> TitleRole {
         match self {
             Self::Head(level) => TitleRole::Heading(level),
@@ -593,7 +598,6 @@ impl PlacesCache {
 
     /// Updates `places` for `blocks` and returns top-level indices whose
     /// `indent` or `space_above` changed (for list remeasurement).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         blocks: &[marklore_core::Entry],
@@ -786,7 +790,6 @@ pub(crate) fn undrawn_row_height(
 /// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
 /// so the scrollbar thumb starts near its true size and position before idle layout
 /// measures every block.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_block_heights(
     blocks: &[&Block],
     places: &[Place],
@@ -884,7 +887,6 @@ pub(crate) fn list_item_height_hint_in(
 }
 
 /// One item with the gap to the item before it; `inner_w` is the width beside the marker.
-#[allow(clippy::too_many_arguments)]
 fn estimate_list_item(
     items: &[ListItem],
     i: usize,

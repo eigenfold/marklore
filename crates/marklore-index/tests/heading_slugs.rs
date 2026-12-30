@@ -3,6 +3,7 @@
 //! `desktop/slug.mjs` (JS `\p{L}\p{N}\s`) for every character.
 
 use fancy_regex::Regex;
+use marklore_core::htmltarget::old_name;
 use marklore_core::slug::{SLUG_CASES, heading_slug};
 use marklore_index::parse::parse_note;
 
@@ -31,7 +32,9 @@ fn index_matches_html_anchors_rule_table() {
             parsed.anchors.iter().filter(|a| !a.heading_kind).map(|a| (a.id.as_str(), a.line)).collect();
         assert_eq!(got, want, "{}", cols[0]);
         assert!(want.iter().all(|(id, _)| parsed.has_anchor(id)), "{}", cols[0]);
-        assert!(!parsed.has_anchor(cols[4]), "{}", cols[0]);
+        // A link copied with the character references of the HTML still leads there.
+        let copied = old_name(cols[4]).is_some_and(|name| want.iter().any(|(id, _)| *id == name));
+        assert_eq!(parsed.has_anchor(cols[4]), copied, "{}", cols[0]);
     }
 }
 
@@ -74,6 +77,7 @@ fn index_matches_heading_anchors_rule_table() {
     for amb in ambigs {
         assert!(!parsed.has_anchor(&amb), "index has_anchor accepted ambiguous {amb}");
     }
+    assert!(!parsed.has_anchor("x-y"), "bare `<` must not eat text before HTML tag");
 
     // Lone-CR quote headings preserve line numbers.
     let cr_parsed = parse_note("> Alpha\r> Beta\r> ---\r\r>     ## Fake\r>\r> ## Target\r", "cr.md");

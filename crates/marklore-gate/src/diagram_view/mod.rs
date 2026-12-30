@@ -1089,7 +1089,6 @@ fn compile_on_bg(
 
 /// Starts compiling `raw` and pre-rasterising it at the target display size
 /// off the UI thread, deduplicated by `key`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn request_compile(
     key: CompileKey,
     raw: Arc<str>,
@@ -1428,7 +1427,6 @@ impl Waiter {
 /// When `paint_placeholder` is true, paints a quiet theme paper surface while
 /// waiting on rasterisation; when false (e.g. a viewer detail crop), leaves
 /// what is underneath visible.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_diagram(
     compiled: &Compiled,
     crop: Option<[f32; 4]>,
@@ -1588,7 +1586,6 @@ pub(super) fn diagram_frame_size(
 
 /// One decision shared by drawing and height estimation for whether a code block
 /// shows its source, source with error message, compiling placeholder, or drawn figure.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_diagram(
     raw: &str,
     parsed: Option<&CodeBlock>,
@@ -1748,7 +1745,6 @@ impl Editor {
     /// A raw block drawn as a diagram: `Ok` with the drawing (or quiet
     /// reserved placeholder while compiling off-thread), or `Err` to draw it
     /// as source as before, with `Some` error line under it.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_diagram(
         &self,
         this: &Entity<Editor>,

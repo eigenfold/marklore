@@ -6,6 +6,8 @@ use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
 use crate::i18n::{t, tf};
 use crate::library;
+use crate::index_list::{self, FolderNames, IndexScan};
+use crate::backlinks::split_str_path;
 use super::fs_io::{
     open_rewrite_file_with, read_open_file_held, replace_tree_file_checked_with,
 };
@@ -40,7 +42,6 @@ pub(super) fn prepare_move_link_rewrites(
 
 /// Plans the new links of `all_notes` after `moves_str`: of a draft in
 /// `draft_map`, of a saved note in `disk_writes`. Gives the drafts changed.
-#[allow(clippy::too_many_arguments)]
 fn prepare_link_rewrites(
     folders: &mut Listings,
     all_notes: Vec<PathBuf>,
@@ -97,6 +98,7 @@ pub(super) fn relocate_batch_or_rollback(
         if let Err(e) = relocate_path_checked(src, dst, exp_id.as_ref()) {
             let mut stopped = WriteDrift {
                 file: file_label(src),
+                reason: None,
                 report: RollbackReport::default(),
                 rolled_back_ids: Vec::new(),
                 remaining_writes: Vec::new(),
@@ -177,8 +179,10 @@ pub(super) fn write_prepared_disk_chunks<'a>(
 /// before it are put back (`roll_back_writes`), the rest never made, and the
 /// caller puts back its moves (`roll_back_moves`).
 pub(super) struct WriteDrift {
-    /// The file found changed.
+    /// The file where writing stopped.
     pub(super) file: String,
+    /// Non-drift write error message, or `None` when another program changed the file.
+    pub(super) reason: Option<String>,
     pub(super) report: RollbackReport,
     /// The identities the files put back took.
     pub(super) rolled_back_ids: Vec<(PathBuf, Option<FileIdentity>)>,
@@ -186,14 +190,16 @@ pub(super) struct WriteDrift {
     pub(super) remaining_writes: Vec<FileRewriteRecord>,
 }
 
-/// Puts back the writes in `written` (latest first) after `file` drifted:
+/// Puts back the writes in `written` (latest first) after `file` failed:
 /// one already changed again by another program is left as it is.
 pub(super) fn roll_back_writes(
     file: String,
+    reason: Option<String>,
     written: &[(&PreparedDiskWrite, FileRewriteRecord)],
 ) -> WriteDrift {
     let mut drift = WriteDrift {
         file,
+        reason,
         report: RollbackReport::default(),
         rolled_back_ids: Vec::new(),
         remaining_writes: Vec::new(),
@@ -299,15 +305,24 @@ impl std::fmt::Display for BatchError {
     }
 }
 
-/// `batch_error` after a file was found changed by another program.
+/// `batch_error` after a file was found changed by another program or a
+/// coupled write failed.
 pub(super) fn drift_error(
-    drift: WriteDrift,
+    mut drift: WriteDrift,
     remaining: (Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>),
     last_move_path: Option<&Path>,
     prev_last_move: Option<Vec<u8>>,
     partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
 ) -> BatchError {
-    let (reason, undone) = (t("文件在写入前变化"), t("关联文件刚被修改，请重试"));
+    let err = drift.reason.take();
+    let undone_io;
+    let (reason, undone) = match err.as_deref() {
+        Some(msg) => {
+            undone_io = format!("{}: {msg}", drift.file);
+            (msg, undone_io.as_str())
+        }
+        None => (t("文件在写入前变化"), t("关联文件刚被修改，请重试")),
+    };
     batch_error(drift, reason, undone, remaining, last_move_path, prev_last_move, partial_undo)
 }
 
@@ -350,11 +365,13 @@ fn batch_error(
 
 /// Writes `disk_writes` in order. A file found changed by another program
 /// stops the batch: the writes before it are put back and returned as a
-/// `WriteDrift` for the caller to finish the rollback.
+/// `WriteDrift` for the caller to finish the rollback. Of the first `together`
+/// writes, which hand text from one file to another, any failure does.
 pub(super) fn apply_prepared_disk_writes(
     disk_writes: &[PreparedDiskWrite],
     planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
     all_rewritten_paths: bool,
+    together: usize,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<AppliedDiskWrites, WriteDrift> {
     let mut out = AppliedDiskWrites {
@@ -366,11 +383,16 @@ pub(super) fn apply_prepared_disk_writes(
         failed: Vec::new(),
     };
     let mut written: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
-    for (w, result) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write) {
-        if let Err(ReplaceCheckedError::Drifted(_)) = &result {
-            return Err(roll_back_writes(file_label(&w.now_path), &written));
-        }
-        let rec_res = result.map(Some).map_err(ReplaceCheckedError::into_message);
+    for (ix, (w, result)) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write).enumerate() {
+        let rec_res = match result {
+            Err(ReplaceCheckedError::Drifted(_)) => {
+                return Err(roll_back_writes(file_label(&w.now_path), None, &written));
+            }
+            Err(ReplaceCheckedError::Io(msg)) if ix < together => {
+                return Err(roll_back_writes(file_label(&w.now_path), Some(msg), &written));
+            }
+            other => other.map(Some).map_err(ReplaceCheckedError::into_message),
+        };
         if let Some(rec) = kept(&mut out.failed, &w.now_path, rec_res) {
             written.push((w, rec.clone()));
             if w.counts_as_link_rewrite {
@@ -482,6 +504,7 @@ pub struct MovePlan {
     pub to_dir: PathBuf,
     pub name: String,
     pub directory: bool,
+    source_page: Option<(IndexScan, Vec<DestMatch>)>,
     pub moving_alone: Vec<SubtreeItem>,
     pub moving_with: Option<Vec<SubtreeItem>>,
     pub children: Vec<String>,
@@ -551,9 +574,16 @@ fn plan_move_inner(
         let key = path_key(&p.to_string_lossy());
         drafts.get(&key).cloned().or_else(|| library::read_text_capped(&p).ok())
     });
-    let tree = index_text
-        .as_deref()
-        .map(|t| subtree_of(t, &name))
+    let source_page = index_text.as_deref().map(|text| {
+        let mut parsed = index_list::parse_page(text, true, true);
+        let destinations = std::mem::take(&mut parsed.destinations);
+        (index_list::from_parse(text, parsed), destinations)
+    });
+    let from_dir_names = folders.names(&from_dir);
+    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
+    let tree = source_page
+        .as_ref()
+        .map(|(scan, _)| index_text::subtree_in(scan, &from_names, Some(&from_dir_names), &name))
         .unwrap_or_default();
 
     let mut pages = Vec::new();
@@ -628,6 +658,7 @@ fn plan_move_inner(
         to_dir,
         name,
         directory,
+        source_page,
         moving_alone,
         moving_with,
         children,
@@ -677,7 +708,6 @@ pub(super) fn upsert_prepared_disk_write(
 /// already planned for it. `transform` gets the text with its own line ends:
 /// one that does not keep them itself goes through `change_lines`. `folders`
 /// is the operation's listing, made before it moves anything.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn upsert_disk_write(
     folders: &mut Listings,
     disk_writes: &mut Vec<PreparedDiskWrite>,
@@ -840,74 +870,100 @@ pub(super) fn execute_library_move_inner(
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let from_idx_opt = find_index_in(&mut folders, &plan.from_dir);
     let to_idx_opt = find_index_in(&mut folders, &plan.to_dir);
-    let apply_remove = |t: &str| -> Option<String> {
-        let mut cur = t.to_string();
-        for it in items.iter().rev() {
-            if let Some(next) = remove_entry(&cur, &it.name) {
-                cur = next;
-            }
-        }
-        (cur != t).then_some(cur)
-    };
-    let moved_names: HashSet<String> = items.iter().map(|i| i.name.to_lowercase()).collect();
-    let apply_insert = |t: &str| -> Option<String> {
-        let mut cur = t.to_string();
-        for (idx, it) in items.iter().enumerate() {
-            let is_folder = idx == 0 && plan.directory;
-            let custom_title = (!it.title.is_empty() && it.title != title_for(&it.name, is_folder))
-                .then_some(it.title.as_str());
-            let under = it
-                .parent
-                .as_deref()
-                .filter(|p| moved_names.contains(&p.to_lowercase()));
-            if let Some(next) = insert_entry(&cur, &it.name, is_folder, custom_title, under) {
-                cur = next;
-            }
-        }
-        (cur != t).then_some(cur)
-    };
-
+    let from_dir_names = folders.names(&plan.from_dir);
+    let to_dir_names = folders.names(&plan.to_dir);
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut unchecked = Vec::new();
-    if let Some(from_idx) = &from_idx_opt {
-        let from_key = path_key(&from_idx.to_string_lossy());
-        if let Some(dtext) = drafts.get(&from_key) {
-            if let Some(next) = apply_remove(dtext) {
-                draft_map.insert(from_key, (from_idx.clone(), dtext.clone(), next));
+    let mut prepare_index = |path: &Path, transform: &mut dyn FnMut(&str) -> Option<String>| -> Result<(), String> {
+        let key = path_key(&path.to_string_lossy());
+        if let Some(text) = drafts.get(&key) {
+            if let Some(next) = transform(text) {
+                draft_map.insert(key, (path.to_owned(), text.clone(), next));
             }
+            Ok(())
         } else {
             upsert_disk_write(
-                &mut folders,
-                &mut disk_writes,
-                from_idx,
-                from_idx.clone(),
-                None,
-                false,
-                &mut unchecked,
-                &apply_remove,
-            )?;
+                &mut folders, &mut disk_writes, path, path.to_owned(), None, false,
+                &mut unchecked, transform,
+            )
         }
-    }
-    if let Some(to_idx) = &to_idx_opt {
-        let to_key = path_key(&to_idx.to_string_lossy());
-        if let Some(dtext) = drafts.get(&to_key) {
-            if let Some(next) = apply_insert(dtext) {
-                draft_map.insert(to_key, (to_idx.clone(), dtext.clone(), next));
-            }
-        } else {
-            upsert_disk_write(
-                &mut folders,
-                &mut disk_writes,
-                to_idx,
-                to_idx.clone(),
-                None,
-                false,
-                &mut unchecked,
-                &apply_insert,
+    };
+    // Both index changes are part of the same undo batch. If the receiving
+    // page cannot accept an item, its listing stays with its original body.
+    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
+    let source = plan.source_page.as_ref().zip(from_idx_opt.as_ref())
+        .and_then(|((scan, dests), path)| {
+            Some((scan, dests, path, from_names.entry_of(&scan.entries, &plan.name)?))
+        });
+    let paths: Vec<_> = moves_str.iter()
+        .map(|(a, b)| (split_str_path(a), split_str_path(b))).collect();
+    let mut cut = None;
+    if let Some(to) = &to_idx_opt {
+        let dest_names = FolderNames::new(
+            to_dir_names.iter().map(String::as_str).chain(items.iter().map(|i| i.name.as_str())),
+        );
+        let moving: HashMap<usize, &str> = items
+            .iter()
+            .filter_map(|i| Some((from_names.find(&i.name)?, i.name.as_str())))
+            .collect();
+        prepare_index(to, &mut |text| {
+            let Some((scan, dests, from, root)) = source else {
+                return insert_entry_in(text, &dest_names, &plan.name, plan.directory, None, None);
+            };
+            let old = split_str_path(&from.to_string_lossy());
+            let old_dir = dir_of(&from.to_string_lossy());
+            let new_dir = dir_of(&to.to_string_lossy());
+            let key = path_key(&to.to_string_lossy());
+            let (left, right) = index_list::transfer_entry(
+                scan, &index_list::scan_index(text), root, &from_names, &moving, &dest_names, dests,
+                |raw, kind| link_rewrite::rewrite_destination(
+                    raw, kind, &old, &old_dir, Some(&new_dir), &paths, &twins, &key, None,
+                ),
             )?;
+            cut = Some(left);
+            Some(right)
+        })?;
+    }
+    if let Some((scan, _, from, _)) = source {
+        // A listing left behind must point to the new path. Ordinary links
+        // are handled by the optional reference update below.
+        let retained;
+        let page = match cut.as_deref() {
+            Some(text) => {
+                retained = index_list::scan_index(text);
+                &retained
+            }
+            None => scan,
+        };
+        let old = split_str_path(&from.to_string_lossy());
+        let old_dir = dir_of(&from.to_string_lossy());
+        let key = path_key(&from.to_string_lossy());
+        let edits: Vec<_> = page.entries.iter().filter_map(|e| {
+            e.name.as_ref()?;
+            let start = page.lines[e.line].start;
+            let a = start + e.address.from;
+            let b = start + e.address.to;
+            let value = link_rewrite::rewrite_destination(
+                &page.source[a..b], DestKind::Inline, &old, &old_dir, None, &paths, &twins, &key, None,
+            )?;
+            Some((a, b, value))
+        }).collect();
+        if !edits.is_empty() {
+            cut = index_text::splice_byte_edits(&page.source, edits);
+        }
+        if let Some(left) = cut {
+            let mut matched = false;
+            prepare_index(from, &mut |text| {
+                matched = text == scan.source.as_str();
+                matched.then(|| left.clone())
+            })?;
+            if !matched {
+                return Err(t("关联文件刚被修改，请重试").into());
+            }
         }
     }
 
+    let index_writes = disk_writes.len();
     let rewritten_drafts = prepare_link_rewrites(
         &mut folders, all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked,
     )?;
@@ -952,7 +1008,7 @@ pub(super) fn execute_library_move_inner(
     };
     relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {})?;
 
-    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, before_write) {
+    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, index_writes, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
@@ -1815,6 +1871,8 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
         hNameMappings: std::ptr::null_mut(),
         lpszProgressTitle: std::ptr::null(),
     };
+    // SAFETY: `from_utf16` is double-NUL-terminated UTF-16 outliving the call; `op` matches
+    // 64-bit Windows `SHFILEOPSTRUCTW` (assumes 64-bit MSVC layout; 32-bit x86 uses 1-byte packing).
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 || op.fAnyOperationsAborted != 0 {
         Err(tf!("无法移到回收站 (code={rc})", rc => rc))
@@ -1891,14 +1949,18 @@ pub(super) fn trash_entry_in(
 
     if !is_index_name(&name) {
         if let Some(index) = find_index(&parent) {
+            let dir_names = Listings::default().names(&parent);
+            let names = FolderNames::new(
+                dir_names.iter().map(String::as_str).chain(std::iter::once(name.as_str())),
+            );
             let idx_key = path_key(&index.path.to_string_lossy());
             if let Some(dtext) = drafts.get(&idx_key) {
-                if let Some(next) = remove_entry(dtext, &name) {
+                if let Some(next) = remove_entry_in(dtext, &names, &name) {
                     let draft = DraftPatch::from_texts(index.path, dtext.clone(), next);
                     return Ok(ParentIndexChange { draft: Some(draft), ..Default::default() });
                 }
             } else if let Ok(Some(rewritten)) =
-                rewrite_selected_index(index, backups, |t| remove_entry(t, &name))
+                rewrite_selected_index(index, backups, |t| remove_entry_in(t, &names, &name))
             {
                 return Ok(rewritten);
             }

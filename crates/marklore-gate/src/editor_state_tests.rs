@@ -1116,26 +1116,48 @@ mod drag {
     #[test]
     fn a_thumb_let_go_by_a_dialog_is_drawn_again() {
         let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
-        in_note(&text, Mode::Source, |ed, vcx| {
-            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
-            let thumb = |vcx: &mut gpui::VisualTestContext| {
-                src.read_with(vcx, |s, _| s.scrollbar.snapshot().expect("the note is long").2)
-            };
-            vcx.update(|_, cx| src.update(cx, |s, cx| {
-                s.scrollbar.hold_for_test(&s.list, &s.smooth);
-                s.list.scroll_by(px(4.0));
-                cx.notify();
-            }));
-            vcx.run_until_parked();
-            assert!((thumb(vcx) - 0.5).abs() < 0.01, "the thumb is under the pointer");
-            vcx.update(|w, cx| ed.update(cx, |e, cx| e.begin_shell_modal(w, cx)));
-            vcx.run_until_parked();
-            let page = src.read_with(vcx, |s, _| {
-                let (offset, content, view) = crate::scrollbar::estimated_metrics(&s.list);
-                offset / (content - view)
-            });
-            assert!((thumb(vcx) - page).abs() < 0.01, "{} is not at {page}", thumb(vcx));
+        let settings = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-thumb-dialog-{}.cfg", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
         });
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            crate::shell::Shell::new(None, Default::default(), test_style(), "test", 18, settings, w, cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+        let ed = vcx.update(|w, cx| {
+            let ed = shell.update(cx, |s, cx| {
+                s.new_note(w, cx);
+                s.editor().cloned().expect("the note is open")
+            });
+            ed.update(cx, |e, cx| {
+                e.apply_document_text(text, false, cx);
+                e.set_mode(Mode::Source, w, cx);
+            });
+            ed
+        });
+        vcx.run_until_parked();
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        let thumb = |vcx: &mut gpui::VisualTestContext| {
+            src.read_with(vcx, |s, _| s.scrollbar.snapshot().expect("the note is long").2)
+        };
+        vcx.update(|_, cx| src.update(cx, |s, cx| {
+            s.scrollbar.hold_for_test(&s.list, &s.smooth);
+            s.list.scroll_by(px(4.0));
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        assert!((thumb(vcx) - 0.5).abs() < 0.01, "the thumb is under the pointer");
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
+        vcx.run_until_parked();
+        let page = src.read_with(vcx, |s, _| {
+            let (offset, content, view) = crate::scrollbar::estimated_metrics(&s.list);
+            offset / (content - view)
+        });
+        assert!((thumb(vcx) - page).abs() < 0.01, "{} is not at {page}", thumb(vcx));
     }
 
     /// A press beside the thumb brings its middle to the pointer and the page

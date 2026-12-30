@@ -54,6 +54,14 @@ impl DrawnText {
         }
         rects
     }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn layout(&self) -> Option<&BlockLayout> {
+        match &self.form {
+            Form::Laid(lay, _) => Some(lay),
+            Form::Pieces(_) => None,
+        }
+    }
 }
 
 fn holds(part: &Range<usize>, span: &HitSpan) -> bool {

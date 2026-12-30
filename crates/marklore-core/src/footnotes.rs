@@ -227,6 +227,15 @@ pub enum RefPlace {
     InFootnote { owner: usize, path: TextPath },
 }
 
+impl RefPlace {
+    pub fn at(owner: Option<usize>, path: TextPath) -> Self {
+        match owner {
+            Some(owner) => Self::InFootnote { owner, path },
+            None => Self::Body(path),
+        }
+    }
+}
+
 /// Resolved number (`1`-based) and back-reference HTML id for one footnote reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FootnoteRef {
@@ -262,7 +271,7 @@ pub struct FootnoteIndex {
     ref_blocks: HashSet<usize>,
     block_count: usize,
     refs_at: HashMap<RefPlace, Vec<RefRecord>>,
-    inline_by_source: HashMap<String, Vec<usize>>,
+    fn_ref_owners: HashSet<usize>,
     inline_bodies: Vec<Option<String>>,
     def_bodies: Vec<Option<String>>,
     defined_labels: HashSet<String>,
@@ -469,8 +478,25 @@ struct CollectCtx<'a> {
     parsed_raws: &'a mut HashMap<TextPath, crate::rawview::RawView>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_build_count() {
+    BUILD_COUNT.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn build_count() -> usize {
+    BUILD_COUNT.get()
+}
+
 impl FootnoteIndex {
     pub fn build(doc: &Document) -> Self {
+        #[cfg(test)]
+        BUILD_COUNT.set(BUILD_COUNT.get() + 1);
         let mut has_any_inline = false;
         let mut may_affect = false;
         for e in &doc.blocks {
@@ -528,7 +554,7 @@ impl FootnoteIndex {
             ref_blocks: nested_def_blocks,
             block_count: doc.blocks.len(),
             refs_at: HashMap::new(),
-            inline_by_source: HashMap::new(),
+            fn_ref_owners: HashSet::new(),
             inline_bodies: Vec::new(),
             def_bodies: Vec::new(),
             defined_labels,
@@ -692,10 +718,10 @@ impl FootnoteIndex {
             ctx.entry_depths.push(0);
             (idx + 1, 0)
         };
-        let place = match ctx.place_owner {
-            Some(owner) => RefPlace::InFootnote { owner, path: place_path.clone() },
-            None => RefPlace::Body(place_path.clone()),
-        };
+        let place = RefPlace::at(ctx.place_owner, place_path.clone());
+        if let Some(owner) = ctx.place_owner {
+            self.fn_ref_owners.insert(owner);
+        }
         self.refs_at.entry(place).or_default().push(RefRecord {
             source: norm_ref_source(source).into_owned(),
             num,
@@ -723,16 +749,15 @@ impl FootnoteIndex {
         self.def_bodies.push(None);
         ctx.entry_depths.push(ctx.inline_depth + 1);
         let key = norm_ref_source(source).into_owned();
-        let place = match ctx.place_owner {
-            Some(owner) => RefPlace::InFootnote { owner, path: place_path.clone() },
-            None => RefPlace::Body(place_path.clone()),
-        };
+        let place = RefPlace::at(ctx.place_owner, place_path.clone());
+        if let Some(owner) = ctx.place_owner {
+            self.fn_ref_owners.insert(owner);
+        }
         self.refs_at.entry(place).or_default().push(RefRecord {
-            source: key.clone(),
+            source: key,
             num,
             backref_id: Self::backref_id(num, 0),
         });
-        self.inline_by_source.entry(key).or_default().push(num);
     }
 
     fn collect_inlines(&mut self, inlines: &[Inline], path: &TextPath, ctx: &mut CollectCtx<'_>) {
@@ -931,6 +956,14 @@ impl FootnoteIndex {
         self.ref_blocks.contains(&block_ix)
     }
 
+    pub fn owner_has_refs(&self, owner: usize) -> bool {
+        self.fn_ref_owners.contains(&owner)
+    }
+
+    pub fn has_anchor(&self, anchor: &str) -> bool {
+        self.entry_by_anchor(anchor).is_some() || self.ref_target_by_anchor(anchor).is_some()
+    }
+
     pub fn is_inline(&self, num: usize) -> bool {
         self.inline_body(num).is_some()
     }
@@ -963,28 +996,6 @@ impl FootnoteIndex {
         if in_cell && key.contains("\\|") {
             let unescaped = key.replace("\\|", "|");
             return find(&unescaped);
-        }
-        None
-    }
-
-    pub fn number_for_inline(&self, path: Option<&TextPath>, source: &str, occ: usize) -> Option<usize> {
-        if let Some(p) = path
-            && let Some(r) = self.ref_at(&RefPlace::Body(p.clone()), source, occ)
-        {
-            return Some(r.num);
-        }
-        let key = norm_ref_source(source);
-        self.inline_by_source
-            .get(key.as_ref())
-            .and_then(|nums| nums.get(occ).or_else(|| nums.first()).copied())
-    }
-
-    pub fn number_for_raw(&self, path: Option<&TextPath>, source: &str, inline_occ: usize) -> Option<usize> {
-        if let Some(label) = parse_footnote_ref(source) {
-            return self.number_for(label);
-        }
-        if parse_inline_footnote(source).is_some() {
-            return self.number_for_inline(path, source, inline_occ);
         }
         None
     }
@@ -1055,6 +1066,27 @@ impl FootnoteIndex {
     pub fn defined_labels(&self) -> &HashSet<String> {
         &self.defined_labels
     }
+}
+
+/// Whether `anchor` is a valid footnote (`fn{N}`) or back-reference
+/// (`fnref{N}` / `fnref{N}:{occ}`) anchor given each footnote's reference count.
+pub fn is_footnote_anchor(ref_counts: &[u32], anchor: &str) -> bool {
+    if let Some(rest) = anchor.strip_prefix("fnref") {
+        let (n_s, occ) = match rest.split_once(':') {
+            Some((n, k)) => match k.parse::<u32>() {
+                Ok(k) => (n, k),
+                Err(_) => return false,
+            },
+            None => (rest, 0),
+        };
+        let Ok(n) = n_s.parse::<usize>() else { return false };
+        return n >= 1 && ref_counts.get(n - 1).is_some_and(|&cnt| occ < cnt);
+    }
+    if let Some(rest) = anchor.strip_prefix("fn") {
+        let Ok(n) = rest.parse::<usize>() else { return false };
+        return n >= 1 && n <= ref_counts.len();
+    }
+    false
 }
 
 /// Where the inline footnotes of `flat` are counted (`path`) and how many of
@@ -1355,12 +1387,12 @@ mod tests {
         assert_eq!(idx.entries[1].num, 2);
         assert_eq!(idx.entries[2].num, 3);
         assert_eq!(idx.entries[3].num, 4);
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[**Proof** with [a](b.md)]", 0), Some(1));
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[dup]", 0), Some(2));
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[dup]", 1), Some(3));
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[adj]", 0), Some(4));
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[lit]", 0), None);
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[in code]", 0), None);
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(0)), "^[**Proof** with [a](b.md)]", 0).map(|r| r.num), Some(1));
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(0)), "^[dup]", 0).map(|r| r.num), Some(2));
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(0)), "^[dup]", 1).map(|r| r.num), Some(3));
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(1)), "^[adj]", 0).map(|r| r.num), Some(4));
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(1)), "^[lit]", 0), None);
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(1)), "^[in code]", 0), None);
     }
 
     #[test]
@@ -1404,11 +1436,11 @@ mod tests {
         assert_eq!(doc.blocks.len(), 2);
         let idx = FootnoteIndex::build(&doc);
         assert_eq!(idx.entries.len(), 3);
-        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[Same]", 0), Some(1));
+        assert_eq!(idx.ref_at(&RefPlace::Body(TextPath::top(0)), "^[Same]", 0).map(|r| r.num), Some(1));
         let col0 = TextPath { block: 1, steps: vec![Step::Column(0, 0)], cell: None };
         let col1 = TextPath { block: 1, steps: vec![Step::Column(1, 0)], cell: None };
-        assert_eq!(idx.number_for_inline(Some(&col0), "^[Same]", 0), Some(2));
-        assert_eq!(idx.number_for_inline(Some(&col1), "^[Same]", 0), Some(3));
+        assert_eq!(idx.ref_at(&RefPlace::Body(col0), "^[Same]", 0).map(|r| r.num), Some(2));
+        assert_eq!(idx.ref_at(&RefPlace::Body(col1), "^[Same]", 0).map(|r| r.num), Some(3));
     }
 
     #[test]

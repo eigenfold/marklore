@@ -35,6 +35,10 @@ jobs:
     if: ${{ (inputs.what || 'tests') == 'tests' }}
     runs-on: macos-15
     timeout-minutes: 45
+    # This shell stops at a failing command in a pipe, so `tee` does not hide it.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -45,25 +49,26 @@ jobs:
           rustc -V
           sw_vers
 
-      # Every error of every crate, not only the first crate's.
+      # Every error of every crate, not only the first crate's. A step that fails does not
+      # keep the next ones from running, and the job fails at the end.
       - name: Check all targets
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo check --locked --keep-going --workspace --exclude ondine-compiler --all-targets 2>&1 | tee check.log
 
       - name: Check the gate with window scripts
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo check --locked --keep-going -p marklore-gate --all-targets --features shot 2>&1 | tee check-shot.log
 
       - name: Tests of the crates below the gate
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p marklore-core -p marklore-index -p marklore-ai -p marklore-math 2>&1 | tee test-lower.log
 
       - name: Gate tests
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p marklore-gate 2>&1 | tee test-gate.log
 
       - name: Release build of the app
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo build --locked --release -p marklore-gate 2>&1 | tee build.log
 
       - name: Summary
@@ -72,7 +77,7 @@ jobs:
           for f in check check-shot test-lower test-gate build; do
             [ -f "$f.log" ] || continue
             echo "== $f: $(grep -c '^error' "$f.log") error lines, $(grep -c '^warning' "$f.log") warning lines"
-            grep -E '^test result|FAILED|panicked' "$f.log" | head -20
+            grep -E '^test result|FAILED|panicked' "$f.log" | head -20 || true
           done
           ls -la target/release/marklore-gate 2>/dev/null || true
 

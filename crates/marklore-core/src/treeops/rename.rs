@@ -350,7 +350,6 @@ pub(super) fn prepare_held_note_link_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn disk_link_update(
     file: &Path,
     now_path: PathBuf,
@@ -476,6 +475,8 @@ pub(crate) fn try_lock_exclusive(file: &File) -> bool {
             OffsetHigh: 0,
             hEvent: std::ptr::null_mut(),
         };
+        // SAFETY: `file` stays open; `ov` is a zeroed stack `#[repr(C)] Overlapped` matching
+        // `OVERLAPPED` and outlives the synchronous non-blocking call.
         unsafe {
             LockFileEx(
                 file.as_raw_handle(),
@@ -495,6 +496,7 @@ pub(crate) fn try_lock_exclusive(file: &File) -> bool {
         unsafe extern "C" {
             fn flock(fd: i32, operation: i32) -> i32;
         }
+        // SAFETY: `file` stays open; `flock` takes only the file descriptor and integer flags.
         unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
     }
     #[cfg(not(any(windows, unix)))]
@@ -534,17 +536,21 @@ pub(super) fn is_live_marklore_process(pid: u32) -> bool {
                 lpdwSize: *mut u32,
             ) -> i32;
         }
+        // SAFETY: `OpenProcess` takes only integer access flags and PID, returning a handle or null.
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if raw.is_null() {
             return false;
         }
         let handle = WinHandle(raw);
         let mut code: u32 = 0;
+        // SAFETY: `handle.0` is an open process handle owned by `handle`; `&mut code` is a valid stack `u32`.
         if unsafe { GetExitCodeProcess(handle.0, &mut code) } == 0 || code != STILL_ACTIVE {
             return false;
         }
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
+        // SAFETY: `handle.0` stays open; `buf` holds `len` (1024) `u16` elements and Windows writes
+        // fewer than `len` elements on success.
         if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) } == 0 {
             return false;
         }
@@ -1661,7 +1667,7 @@ pub(super) fn execute_library_rename_with_hooks(
 
     for (w, result) in write_prepared_disk_chunks(&disk_writes, planned_backups, before_write_hook) {
         if let Err(ReplaceCheckedError::Drifted(_)) = &result {
-            let mut drift = roll_back_writes(file_label(&w.now_path), &written_entries);
+            let mut drift = roll_back_writes(file_label(&w.now_path), None, &written_entries);
             let remaining = if moved {
                 roll_back_moves(&moves, std::slice::from_ref(&plan.source_id), &mut drift)
             } else {

@@ -11,11 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::doc::Document;
 use crate::edit::TextPath;
-use crate::htmltarget::for_each_block_target;
 use crate::i18n::t;
 use crate::linktarget::{LinkTarget, Place};
-use crate::model::Block;
-use crate::slug::walk_block;
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
     find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan,
@@ -1087,29 +1084,6 @@ pub fn line_col_place(doc: &Document, source: &str, line: usize, col: usize) -> 
         })
         .sum();
     Some(LineColPlace { block, links, at })
-}
-
-/// Returns a short display label for any top-level block (`src/backlinks.js::blockLabel`),
-/// plus the names of every HTML jump target in it.
-pub fn block_anchor_ids(doc: &Document, block_ix: usize) -> Vec<String> {
-    let mut ids = Vec::new();
-    let Some(entry) = doc.blocks.get(block_ix) else {
-        return ids;
-    };
-    if let Some(target) = crate::ctxanchor::anchor_at_block(doc, &crate::edit::TextPath::top(block_ix)) {
-        ids.push(target.id);
-    }
-    walk_block(&entry.block, block_ix, |_, block, _| {
-        for_each_block_target(block, &mut |target| {
-            for name in target.names() {
-                if !ids.iter().any(|id| id == name) {
-                    ids.push(name.to_string());
-                }
-            }
-        });
-        None::<()>
-    });
-    ids
 }
 
 #[cfg(test)]

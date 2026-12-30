@@ -687,7 +687,6 @@ pub(crate) struct MultiExportDialog {
 }
 
 impl MultiExportDialog {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         source: MultiExportSource,
         open_drafts: HashMap<String, String>,

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf, is_separator};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
@@ -16,6 +17,14 @@ use crate::shell_style::{space, ui_font};
 use crate::theme;
 use super::*;
 use super::title::Submission;
+
+pub(crate) fn current_scan(ed: &Editor) -> Arc<IndexScan> {
+    let text = ed.written_text();
+    if let Some(ix) = &ed.index_view && ix.scan.source == text {
+        return ix.scan.clone();
+    }
+    Arc::new(index_list::scan_index(&text))
+}
 
 pub(super) fn apply_index_edit(this_ed: &mut Editor,
     edit: index_list::IndexEdit,
@@ -61,7 +70,7 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
         this_ed.undo.sync_span(&this_ed.doc, 0, before_len, new_len, this_ed.doc_rev());
-        this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev());
+        this_ed.undo.init_shadow(&this_ed.doc, this_ed.doc_rev());
         this_ed.note_outline_touch(0, before_len, new_len);
     }
     this_ed.refresh_dirty(&next_text);
@@ -412,7 +421,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
             .index_view
             .as_ref()
             .and_then(|ix| ix.folder.as_ref())
-            .and_then(|inf| inf.resolved_targets.get(&s_key))
+            .and_then(|inf| inf.resolved(&s_key))
             .cloned()
     });
     if let Some((idx_name, target_opt)) =
@@ -683,7 +692,6 @@ pub(super) fn create_missing_entry(this_ed: &mut Editor,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_missing_entry(
     this_ed: &mut Editor,
     made: MissingCreated,
@@ -733,8 +741,12 @@ fn finish_missing_entry(
                 });
             }
             let s_key = status_check_key(&info.folder_path, entry_href);
-            info.statuses.insert(s_key.clone(), true);
-            info.resolved_targets.insert(s_key.clone(), created.clone());
+            info.statuses.insert(s_key.clone(), load::StatusCheckOutcome {
+                key: s_key.clone(),
+                probe: TargetProbe::Found { path: created.clone(), is_dir: created == dest_path && is_folder },
+                via_link: false,
+                linked: None,
+            });
             info.checking.insert(s_key);
             info.version += 1;
             ix.focus_line_after = Some(entry_line);
@@ -915,8 +927,7 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
         cx.notify();
         return false;
     };
-    let text = this_ed.written_text();
-    let scan = index_list::scan_index(&text);
+    let scan = current_scan(this_ed);
     let Some(idx) = scan
         .entries
         .iter()
@@ -925,7 +936,7 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
         cx.notify();
         return false;
     };
-    let Some(edit) = index_list::relink_entry(&text, idx, &choice.href) else {
+    let Some(edit) = scan.relink(idx, &choice.href) else {
         cx.notify();
         return false;
     };
@@ -990,8 +1001,7 @@ pub(super) fn remove_clicked_entry(this_ed: &mut Editor,
     {
         return false;
     }
-    let text = this_ed.written_text();
-    let scan = index_list::scan_index(&text);
+    let scan = current_scan(this_ed);
     let Some(idx) = scan
         .entries
         .get(target.entry_index)
@@ -1001,7 +1011,7 @@ pub(super) fn remove_clicked_entry(this_ed: &mut Editor,
         cx.notify();
         return false;
     };
-    let Some(edit) = index_list::remove_entry(&text, idx) else {
+    let Some(edit) = scan.remove_at(idx) else {
         return false;
     };
     let fallback = edit.line.or(Some(target.line));
@@ -1127,12 +1137,12 @@ pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Con
     let Some(ei) = row.entry_index else {
         return;
     };
-    let text = this_ed.written_text();
+    let scan = current_scan(this_ed);
     let edit = match op {
-        IndexOp::Indent => index_list::indent_entry(&text, ei),
-        IndexOp::Outdent => index_list::outdent_entry(&text, ei),
-        IndexOp::Shift(step) => index_list::shift_entry(&text, ei, step),
-        IndexOp::Remove => index_list::remove_entry(&text, ei),
+        IndexOp::Indent => scan.indent(ei),
+        IndexOp::Outdent => scan.outdent(ei),
+        IndexOp::Shift(step) => scan.shift(ei, step),
+        IndexOp::Remove => scan.remove_at(ei),
     };
     if let Some(edit) = edit {
         let focus_line = edit.line.or(row.line);
@@ -1264,7 +1274,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     window.focus(&fh, cx);
     let id = input.entity_id();
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, move |e, w, cx| {
-        if e.modal_dialog.is_none() && e.title_edit().is_some_and(|f| f.input().entity_id() == id) {
+        if !e.has_l3_modal() && e.title_edit().is_some_and(|f| f.input().entity_id() == id) {
             actions::hand_in_index_title(e, false, Some(w), cx);
         }
     });
@@ -1285,14 +1295,14 @@ pub(super) fn lead_title_edit(
     cx: &mut Context<Editor>,
 ) {
     if this_ed.title_edit().is_some() {
-        let now = Rc::new(index_list::scan_index(&this_ed.written_text()));
+        let now = current_scan(this_ed);
         this_ed.relocate_title(Some(&now), Some((before, change)), cx);
     }
 }
 
 pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if this_ed.title_edit().is_some() {
-        let scan = this_ed.is_index_view().then(|| Rc::new(index_list::scan_index(&this_ed.written_text())));
+        let scan = this_ed.is_index_view().then(|| current_scan(this_ed));
         this_ed.relocate_title(scan.as_ref(), None, cx);
     }
 }
@@ -1448,9 +1458,7 @@ pub(super) fn add_unlisted_to_index(this_ed: &mut Editor,
         return;
     }
     let href = index_list::href_for(child_name, is_dir);
-    let text = this_ed.written_text();
-    if let Some(edit) =
-        index_list::insert_entry(&text, display, &href, None, IndexPlace::After)
+    if let Some(edit) = current_scan(this_ed).insert_at(display, &href, None, IndexPlace::After, None)
     {
         let focus_line = edit.line;
         actions::apply_index_edit(this_ed, edit, focus_line, None, cx);
@@ -1555,20 +1563,14 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         (drag.source, drop)
     };
     if let Some(drop) = drop {
-        let text = this_ed.written_text();
+        let scan = current_scan(this_ed);
         let edit = match source {
             IxDragSource::Entry { entry_index, .. } => {
-                index_list::move_entry(&text, entry_index, drop.entry_index, drop.place)
+                scan.move_to(entry_index, drop.entry_index, drop.place)
             }
             IxDragSource::Unlisted { child, display, .. } => {
                 let href = index_list::href_for(&child.name, child.directory);
-                index_list::insert_entry(
-                    &text,
-                    &display,
-                    &href,
-                    Some(drop.entry_index),
-                    drop.place,
-                )
+                scan.insert_at(&display, &href, Some(drop.entry_index), drop.place, None)
             }
         };
         if let Some(edit) = edit {
@@ -2229,16 +2231,16 @@ pub(super) fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bo
             }
             let key = status_check_key(&row.owner_folder, &row.href);
             if let Some(info) = ix.folder.as_ref()
-                && let Some((_, _, index_file, _, via_link)) = info.status_targets.get(&key)
+                && let Some((_, _, index_file, _)) = info.status_targets.get(&key)
             {
-                if *via_link || info.statuses.get(&key) != Some(&true) {
+                if info.statuses.get(&key)?.via_link || info.present(&key) != Some(true) {
                     return None;
                 }
-                let path = info.resolved_targets.get(&key)?;
+                let path = info.resolved(&key)?;
                 if *index_file {
                     return Some((path.parent()?.to_owned(), true));
                 }
-                (path, info.linked_folders.contains_key(&key))
+                (path, info.linked(&key).is_some())
             } else if let Some(child) = &row.child_path
                 && explicit_folder_index_name(&row.href).is_none()
             {

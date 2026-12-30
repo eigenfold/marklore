@@ -1205,13 +1205,13 @@ mod suite {
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_find(w, cx)));
         draw_title_frame(vcx);
 
-        // 3. Toolbar form open: `has_l3_modal` is true and Save As must not steal focus.
+        // 3. Toolbar form open: not L3 modal, yet Save As must not steal focus.
         vcx.update(|w, cx| {
             let field = ed.read(cx).title_edit().unwrap().input().read(cx).focus_handle(cx);
             w.focus(&field, cx);
             shell.update(cx, |s, cx| s.save_as_dialog(0, None, w, cx));
             ed.update(cx, |e, cx| e.open_table_form(w, cx));
-            assert!(shell.read(cx).has_l3_modal(cx));
+            assert!(!shell.read(cx).has_l3_modal(cx));
             w.blur(cx);
         });
         vcx.simulate_new_path_selection(|_| Some(copy.clone()));
@@ -2500,6 +2500,70 @@ mod suite {
     }
 
     #[test]
+    fn edited_index_outlines_in_the_window() {
+        use marklore_core::index_list::{self, Place};
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-edits.tsv");
+        for row in table.lines().skip(1) {
+            let [before, name, action, after, parents] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            for eol in ["\n", "\r\n"] {
+                for last in ["", eol] {
+                    let page = |s: &str| s.replace('␊', eol).replace('␉', "\t") + last;
+                    let text = page(before);
+                    let scan = index_list::scan_index(&text);
+                    let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                    let i = at(name);
+                    let edit = match action {
+                        "title" => index_list::retitle_entry(&text, i, "New"),
+                        "address" => index_list::relink_entry(&text, i, "new.md"),
+                        "remove" => index_list::remove_entry(&text, i),
+                        "insert" => index_list::insert_entry(&text, "New", "new.md", Some(i), Place::Into),
+                        "in" => index_list::indent_entry(&text, i),
+                        "out" => index_list::outdent_entry(&text, i),
+                        "after-a" => index_list::move_entry(&text, i, at("a.md"), Place::After),
+                        _ => panic!("{row}"),
+                    }.unwrap();
+                    let mut cx = TestAppContext::single();
+                    let folder = PathBuf::from("TableFolder");
+                    let (ed, vcx) = open_index(&mut cx, folder.join("SUMMARY.md"), text, view_of(&folder, Vec::new()), Mode::Edit);
+                    vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                        assert!(super::super::actions::apply_index_edit(e, edit, None, None, cx));
+                        super::super::load::sync_index_view(e, cx);
+                    }));
+                    vcx.run_until_parked();
+                    vcx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        assert_eq!(e.written_text(), page(after), "{row}");
+                        let mut levels = vec!["-"];
+                        let mut got = Vec::new();
+                        for r in entries(e) {
+                            levels.truncate(r.level);
+                            got.push(format!("{}:{}", r.title, levels[r.level - 1]));
+                            levels.push(&r.title);
+                        }
+                        assert_eq!(got.join(" "), parents, "{row}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_rows_stand_between_the_entries_that_own_them() {
+        let mut cx = TestAppContext::single();
+        let folder = PathBuf::from("BodyFolder");
+        let text = "- [A](a.md) tail\n  note\n  ![img](pic.png)\n  ~~~\n  cmd\n  ~~~\n  - [B](b.md)\n- [C](c.md)";
+        let (ed, vcx) = open_index(&mut cx, folder.join("SUMMARY.md"), text.into(), view_of(&folder, Vec::new()), Mode::Read);
+        let shown = vcx.update(|_, cx| {
+            ed.read(cx).index_view.as_ref().unwrap().slots.iter().filter_map(|s| match s {
+                IndexSlot::Entry(r) => Some(r.title.clone()),
+                IndexSlot::Body { text, .. } => Some(text.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, ["A", " tail", "  note", "  ![img](pic.png)", "  ~~~", "  cmd", "  ~~~", "B", "C"]);
+    }
+
+    #[test]
     fn index_entries_table_round_trips_and_builds_expected_rows() {
         let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-entries.tsv");
         for row in table.lines().skip(1) {
@@ -2663,5 +2727,112 @@ mod suite {
                 }
             }
         });
+    }
+
+    #[test]
+    fn ambiguous_entry_shows_hint_and_does_not_open() {
+        let folder = PathBuf::from("AmbigFolder");
+        let children: Vec<FolderChild> = ["Dup.md", "dup.md"]
+            .into_iter()
+            .map(|name| FolderChild {
+                name: name.into(),
+                path: folder.join(name),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            })
+            .collect();
+        let view = view_of(&folder, children);
+        let deep_key = super::super::load::status_check_key(&folder, "Sub/DUP.md");
+        let text = "- [Ambig](DUP.md)\n- [Deep](Sub/DUP.md)\n- [Exact](Dup.md)\n".to_string();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<crate::editor::OpenTarget>::new()));
+        let opened_sub = opened.clone();
+        let mut cx = TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = test_editor(folder.join("_目录.md"), &text, cx);
+            ed.update(cx, |e, cx| {
+                e.modes.mode = Mode::Read;
+                e.index_view = Some(view);
+                super::super::load::sync_index_view(e, cx);
+            });
+            cx.subscribe(&ed, move |_, _, ev, _| {
+                if let crate::editor::EditorEvent::Open { target, .. } = ev {
+                    opened_sub.borrow_mut().push(target.clone());
+                }
+            })
+            .detach();
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        // The page has asked the disk, which has no such folder. Now the disk answers with two files.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().unwrap();
+                let info = ix.folder.as_mut().unwrap();
+                info.version += 1;
+                super::super::load::apply_status_check_outcomes(
+                    info,
+                    vec![super::super::load::StatusCheckOutcome {
+                        key: deep_key,
+                        probe: super::super::TargetProbe::Ambiguous,
+                        via_link: false,
+                        linked: None,
+                    }],
+                    None,
+                );
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+
+        let (ambig_id, deep_id, exact_id) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ambig = entry(e, "Ambig");
+            assert!(ambig.ambiguous && !ambig.missing);
+            assert!(ambig.child_path.is_none());
+            assert_eq!(
+                super::super::render::entry_display_title(ambig),
+                crate::indexrow::ambiguous_row_title("Ambig")
+            );
+            let deep = entry(e, "Deep");
+            assert!(deep.ambiguous && !deep.missing);
+            assert!(deep.child_path.is_none());
+            assert_eq!(
+                super::super::render::entry_display_title(deep),
+                crate::indexrow::ambiguous_row_title("Deep")
+            );
+            let exact = entry(e, "Exact");
+            assert!(!exact.ambiguous && !exact.missing);
+            assert_eq!(exact.child_path.as_ref(), Some(&PathBuf::from("AmbigFolder").join("Dup.md")));
+            (ambig.ix_id.clone(), deep.ix_id.clone(), exact.ix_id.clone())
+        });
+
+        for (id, want_opens) in [(ambig_id, 0), (deep_id, 0), (exact_id, 1)] {
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    let ix = e.index_view.as_mut().unwrap();
+                    ix.focused_ix_id = Some(id.clone());
+                    ix.focused_action = None;
+                    super::super::slots::handle_index_activate(
+                        e,
+                        false,
+                        crate::editor::OpenDisposition::Default,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            vcx.run_until_parked();
+            assert_eq!(opened.borrow().len(), want_opens, "row {id}");
+        }
     }
 }

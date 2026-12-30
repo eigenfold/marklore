@@ -168,6 +168,8 @@ fn now_impl() -> LocalTime {
     };
     let mut utc_st = zero;
     let mut local_st = zero;
+    // SAFETY: `utc_st` and `local_st` are valid stack `#[repr(C)]` structs matching Win32 `SYSTEMTIME`;
+    // the null time-zone pointer selects the current local time zone.
     let converted = unsafe {
         GetSystemTime(&mut utc_st);
         SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc_st, &mut local_st) != 0
@@ -206,6 +208,9 @@ fn now_impl() -> LocalTime {
     }
     let (secs, ms) = current_utc_epoch();
     let mut tm = TmBuf { fields: [0; 32] };
+    // SAFETY: `&secs` and `&mut tm` are valid for the call. Assumes 64-bit `time_t` (`i64`) and
+    // that 128-byte 8-byte-aligned `TmBuf` is at least as large and aligned as POSIX `struct tm`
+    // and begins with the six `c_int` fields `tm_sec..=tm_year` on 64-bit Linux and macOS.
     let ok = unsafe { !localtime_r(&secs, &mut tm).is_null() };
     let local = ok.then_some(WallParts {
         year: tm.fields[5] + 1900,

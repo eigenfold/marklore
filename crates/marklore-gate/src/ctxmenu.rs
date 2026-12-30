@@ -524,12 +524,11 @@ pub fn with_details_entries(
     in_table: bool,
     details_open: Option<bool>,
     editable: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
     if in_table {
         return items;
     }
-    let disabled = !editable || composing;
+    let disabled = !editable;
     let added = match details_open {
         Some(is_open) => vec![
             MenuEntry::Item {
@@ -572,7 +571,6 @@ pub fn with_details_entries(
 /// `修复链接…` (when on a broken link in a saved note), `复制` (when text is
 /// selected), `复制指向这里的链接`, `标记给 AI…` (when selected + available), and
 /// `添加属性` / `添加默认属性` (enabled in Read mode). No Edit-only items appear.
-#[allow(clippy::too_many_arguments)]
 pub fn build_read_entries(
     broken_link: bool,
     has_file: bool,
@@ -583,7 +581,6 @@ pub fn build_read_entries(
     can_add_defaults: bool,
     is_diff: bool,
     is_generated_index: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
     let mut items = Vec::new();
     if broken_link && has_file && !is_diff {
@@ -592,7 +589,7 @@ pub fn build_read_entries(
             label: t("修复链接…"),
             shortcut: "",
             action: CtxAction::RepairLink,
-            disabled: composing,
+            disabled: false,
         });
         items.push(MenuEntry::Separator);
     }
@@ -620,7 +617,7 @@ pub fn build_read_entries(
             label: t("标记给 AI…"),
             shortcut: "Ctrl+Alt+M",
             action: CtxAction::MarkForAi,
-            disabled: is_diff || composing,
+            disabled: is_diff,
         });
     }
     if !is_diff && !is_generated_index {
@@ -629,7 +626,6 @@ pub fn build_read_entries(
             has_front,
             can_add_defaults,
             true,
-            composing,
         );
     }
     while matches!(items.last(), Some(MenuEntry::Separator)) {
@@ -644,9 +640,8 @@ pub fn build_entries(
     editable: bool,
     has_selection: bool,
     has_text: bool,
-    composing: bool,
 ) -> Vec<MenuEntry> {
-    build_entries_with_link(editable, has_selection, has_text, composing, None, false)
+    build_entries_with_link(editable, has_selection, has_text, None, false)
 }
 
 /// Builds the note context menu entries, prepending link actions (matching
@@ -656,7 +651,6 @@ pub fn build_entries_with_link(
     editable: bool,
     has_selection: bool,
     has_text: bool,
-    composing: bool,
     link: Option<&crate::linkbox::LinkTarget>,
     can_add_link: bool,
 ) -> Vec<MenuEntry> {
@@ -667,7 +661,7 @@ pub fn build_entries_with_link(
             label: t("编辑链接"),
             shortcut: "",
             action: CtxAction::EditLink,
-            disabled: !editable || composing,
+            disabled: !editable,
         });
         if !target.href.is_empty() {
             entries.push(MenuEntry::Item {
@@ -683,7 +677,7 @@ pub fn build_entries_with_link(
             label: t("移除链接"),
             shortcut: "",
             action: CtxAction::RemoveLink,
-            disabled: !editable || composing,
+            disabled: !editable,
         });
         entries.push(MenuEntry::Separator);
     } else if can_add_link {
@@ -692,7 +686,7 @@ pub fn build_entries_with_link(
             label: t("添加链接…"),
             shortcut: "Ctrl+K",
             action: CtxAction::EditLink,
-            disabled: !editable || composing,
+            disabled: !editable,
         });
         entries.push(MenuEntry::Separator);
     }
@@ -702,7 +696,7 @@ pub fn build_entries_with_link(
             label: t("剪切"),
             shortcut: "Ctrl+X",
             action: CtxAction::Cut,
-            disabled: !editable || !has_selection || composing,
+            disabled: !editable || !has_selection,
         },
         MenuEntry::Item {
             id: "ctx-copy",
@@ -716,7 +710,7 @@ pub fn build_entries_with_link(
             label: t("粘贴"),
             shortcut: "Ctrl+V",
             action: CtxAction::Paste,
-            disabled: !editable || composing,
+            disabled: !editable,
         },
         MenuEntry::Separator,
         MenuEntry::Item {
@@ -724,7 +718,7 @@ pub fn build_entries_with_link(
             label: t("全选"),
             shortcut: "Ctrl+A",
             action: CtxAction::SelectAll,
-            disabled: !has_text || composing,
+            disabled: !has_text,
         },
     ]);
     entries
@@ -1140,7 +1134,6 @@ pub struct ContextMenuState {
 }
 
 impl Editor {
-    #[allow(clippy::too_many_arguments)]
     fn make_ctx_menu(
         &self,
         pos: Point<Pixels>,
@@ -1366,11 +1359,11 @@ impl Editor {
             return;
         };
         self.prepare_for_ctx_menu(window, cx);
-        let (editable, has_sel, has_text, composing) = {
+        let (editable, has_sel, has_text) = {
             let s = src.read(cx);
-            (!s.is_read_only(), s.buf.has_sel(), s.has_text(), s.marked.is_some())
+            (!s.is_read_only(), s.buf.has_sel(), s.has_text())
         };
-        let items = build_entries_with_link(editable, has_sel, has_text, composing, None, false);
+        let items = build_entries_with_link(editable, has_sel, has_text, None, false);
         self.ctx_menu = Some(self.make_ctx_menu(
             pos,
             items,
@@ -1594,7 +1587,6 @@ impl Editor {
         self.finish_open_ctx_menu(pos, None, None, table_cell, resolved_target, true, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_open_ctx_menu(
         &mut self,
         pos: Point<Pixels>,
@@ -1643,7 +1635,6 @@ impl Editor {
                 self.can_add_default_properties(),
                 self.is_diff(),
                 self.is_generated_index(),
-                self.marked.is_some(),
             );
             if items.is_empty() {
                 return;
@@ -1654,7 +1645,6 @@ impl Editor {
                 self.editable,
                 has_sel,
                 !self.doc.blocks.is_empty(),
-                self.marked.is_some(),
                 link_target.as_ref(),
                 can_add_link,
             );
@@ -1667,7 +1657,7 @@ impl Editor {
                             label: t("修复链接…"),
                             shortcut: "",
                             action: CtxAction::RepairLink,
-                            disabled: !self.editable || self.marked.is_some(),
+                            disabled: !self.editable,
                         },
                         MenuEntry::Separator,
                     ],
@@ -1691,7 +1681,7 @@ impl Editor {
                     label: t("标记给 AI…"),
                     shortcut: "Ctrl+Alt+M",
                     action: CtxAction::MarkForAi,
-                    disabled: self.is_diff() || self.marked.is_some(),
+                    disabled: self.is_diff(),
                 });
             }
             let (items, table_spot) = self.with_table_entries(items, table_cell, pointer_hit.as_ref());
@@ -1699,14 +1689,12 @@ impl Editor {
                 items,
                 in_table,
                 self.editable,
-                self.marked.is_some(),
             );
             let items = with_details_entries(
                 items,
                 in_table,
                 details_open,
                 self.editable,
-                self.marked.is_some(),
             );
             let items = if self.is_diff() {
                 items
@@ -1716,7 +1704,6 @@ impl Editor {
                     self.doc.has_frontmatter(),
                     self.can_add_default_properties(),
                     self.editable,
-                    self.marked.is_some(),
                 )
             };
             (items, table_spot, details_target)
@@ -2447,17 +2434,16 @@ mod tests {
 
     #[test]
     fn menu_model_enables_and_disables_entries_by_state() {
-        assert_eq!(disabled_flags(&build_entries(true, true, true, false)), vec![false, false, false, false]);
-        assert_eq!(disabled_flags(&build_entries(true, false, true, false)), vec![true, true, false, false]);
-        assert_eq!(disabled_flags(&build_entries(false, true, true, false)), vec![true, false, true, false]);
-        assert_eq!(disabled_flags(&build_entries(false, false, true, false)), vec![true, true, true, false]);
-        assert_eq!(disabled_flags(&build_entries(true, false, false, false)), vec![true, true, false, true]);
-        assert_eq!(disabled_flags(&build_entries(true, true, true, true)), vec![true, false, true, true]);
+        assert_eq!(disabled_flags(&build_entries(true, true, true)), vec![false, false, false, false]);
+        assert_eq!(disabled_flags(&build_entries(true, false, true)), vec![true, true, false, false]);
+        assert_eq!(disabled_flags(&build_entries(false, true, true)), vec![true, false, true, false]);
+        assert_eq!(disabled_flags(&build_entries(false, false, true)), vec![true, true, true, false]);
+        assert_eq!(disabled_flags(&build_entries(true, false, false)), vec![true, true, false, true]);
     }
 
     #[test]
     fn keyboard_navigation_skips_disabled_items_and_separators() {
-        let entries = build_entries(true, false, true, false);
+        let entries = build_entries(true, false, true);
         assert_eq!(step_selection(&entries, None, true), Some(2));
         assert_eq!(step_selection(&entries, Some(2), true), Some(4));
         assert_eq!(step_selection(&entries, Some(4), true), Some(2));
@@ -2466,7 +2452,7 @@ mod tests {
         assert_eq!(edge_selection(&entries, false), Some(2));
         assert_eq!(edge_selection(&entries, true), Some(4));
 
-        let none = build_entries(false, false, false, false);
+        let none = build_entries(false, false, false);
         assert_eq!(step_selection(&none, None, true), None);
         assert_eq!(edge_selection(&none, false), None);
     }
@@ -2474,7 +2460,7 @@ mod tests {
     #[test]
     fn placement_flips_and_clamps_to_viewport_margin() {
         let vp = size(px(1000.0), px(780.0));
-        let sz = menu_size(&build_entries(true, true, true, false));
+        let sz = menu_size(&build_entries(true, true, true));
         let mh = f32::from(sz.height);
 
         // Interior: stays at pointer.
@@ -2552,7 +2538,7 @@ mod tests {
             href: "https://example.com".into(),
             title: String::new(),
         };
-        let entries = build_entries_with_link(true, false, true, false, Some(&target), false);
+        let entries = build_entries_with_link(true, false, true, Some(&target), false);
         let labels: Vec<&str> = entries
             .iter()
             .map(|e| match e {
@@ -2566,7 +2552,7 @@ mod tests {
         );
 
         let empty_href = crate::linkbox::LinkTarget { href: String::new(), ..target };
-        let entries_no_open = build_entries_with_link(true, false, true, false, Some(&empty_href), false);
+        let entries_no_open = build_entries_with_link(true, false, true, Some(&empty_href), false);
         let labels_no_open: Vec<&str> = entries_no_open
             .iter()
             .map(|e| match e {
@@ -2579,7 +2565,7 @@ mod tests {
             vec!["编辑链接", "移除链接", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
 
-        let entries_add = build_entries_with_link(true, true, true, false, None, true);
+        let entries_add = build_entries_with_link(true, true, true, None, true);
         let labels_add: Vec<&str> = entries_add
             .iter()
             .map(|e| match e {
@@ -2607,12 +2593,11 @@ mod tests {
     #[test]
     fn details_entries_appear_in_block_group_only_outside_tables() {
         let base = crate::tablemenu::with_table_entries(
-            build_entries(true, false, true, false),
+            build_entries(true, false, true),
             false,
             true,
-            false,
         );
-        let outside = with_details_entries(base.clone(), false, None, true, false);
+        let outside = with_details_entries(base.clone(), false, None, true);
         let labels = |entries: &[MenuEntry]| -> Vec<&str> {
             entries
                 .iter()
@@ -2627,7 +2612,7 @@ mod tests {
             vec!["折叠块", "插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
 
-        let inside_open = with_details_entries(base.clone(), false, Some(true), true, false);
+        let inside_open = with_details_entries(base.clone(), false, Some(true), true);
         assert_eq!(
             labels(&inside_open),
             vec!["默认展开", "取消折叠块", "插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
@@ -2637,7 +2622,7 @@ mod tests {
             MenuEntry::Item { action: CtxAction::ToggleDetailsOpen(true), .. }
         ));
 
-        let in_table = with_details_entries(base, true, Some(false), true, false);
+        let in_table = with_details_entries(base, true, Some(false), true);
         assert_eq!(labels(&in_table), vec!["插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]);
     }
 
@@ -2662,7 +2647,7 @@ mod tests {
         };
 
         // Plain paragraph in Read mode, no front matter
-        let plain = build_read_entries(false, true, false, Some(&anchor), false, false, true, false, false, false);
+        let plain = build_read_entries(false, true, false, Some(&anchor), false, false, true, false, false);
         assert_eq!(
             rows(&plain),
             vec![
@@ -2674,7 +2659,7 @@ mod tests {
         );
 
         // Broken link + selection + AI mark + partial front matter
-        let broken = build_read_entries(true, true, true, Some(&anchor), true, true, true, false, false, false);
+        let broken = build_read_entries(true, true, true, Some(&anchor), true, true, true, false, false);
         assert_eq!(
             rows(&broken),
             vec![
@@ -2690,7 +2675,7 @@ mod tests {
 
         // Full front matter + unsaved file: anchor disabled, no broken-link repair, no trailing separator
         let unsaved_anchor = AnchorCtx { has_file: false, ..anchor };
-        let full = build_read_entries(true, false, false, Some(&unsaved_anchor), false, true, false, false, false, false);
+        let full = build_read_entries(true, false, false, Some(&unsaved_anchor), false, true, false, false, false);
         assert_eq!(rows(&full), vec![("复制指向这里的链接", true)]);
     }
 

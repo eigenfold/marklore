@@ -742,7 +742,7 @@ pub fn set_column_shares(doc: &Document, block: usize, left: usize, shares: [f32
             let mut next = e.block.clone();
             let Block::Raw { source: dst, inner, kind, .. } = &mut next else { return None };
             for (range, text) in columns::share_edits(source, left, shares)? {
-                crate::edit::replace_source(dst, Some(range), &text, Some((*kind, inner)));
+                crate::edit::replace_source(dst, Some(range), &text, Some((*kind, &mut *inner)));
             }
             if source.as_str() == dst.as_str() {
                 return None;

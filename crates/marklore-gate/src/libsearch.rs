@@ -989,7 +989,6 @@ impl Shell {
         }));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn show_library_results(
         &mut self,
         epoch: u64,
@@ -1397,7 +1396,7 @@ impl Shell {
 
     /// Ctrl+Shift+F: the search box, with a short selection as the query.
     pub(crate) fn focus_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_none() {
+        if self.blocks_shell_keys(cx) || self.search.is_none() {
             return;
         }
         self.show_sidebar(window, cx);

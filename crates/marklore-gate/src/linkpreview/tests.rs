@@ -173,7 +173,10 @@ mod suite {
         let target_doc = Document::open("See[^a] without definition.\n");
         let target_idx = FootnoteIndex::build(&target_doc);
         assert!(target_idx.is_empty());
-        assert_eq!(target_idx.number_for_raw(None, "[^a]", 0), None);
+        assert_eq!(
+            target_idx.ref_at(&marklore_core::footnotes::RefPlace::Body(TextPath::top(0)), "[^a]", 0),
+            None
+        );
     }
 
     #[test]
@@ -2508,6 +2511,7 @@ mod suite {
         for amb in ambigs {
             assert_eq!(crate::links::find_anchor_path(&doc, &amb), None, "ambiguous {amb}");
         }
+        assert_eq!(crate::links::find_anchor_path(&doc, "x-y"), None, "bare `<` must not eat text before HTML tag");
         let picker = crate::linkpicker::live_self_target(Path::new("n.md"), &src);
         let picker_ids: Vec<&str> = picker
             .anchors
@@ -3461,35 +3465,126 @@ mod suite {
         }
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn gate_matches_footnote_order_rule_table() {
+        use gpui::{Pixels, TestAppContext};
+        use std::collections::HashMap;
+
+        fn unfold_all(doc: &mut Document) {
+            let mut folds = Vec::new();
+            marklore_core::slug::walk_blocks(doc, |path, block, _| {
+                if matches!(block, Block::Details { .. }) {
+                    folds.push(path.clone());
+                }
+                None::<()>
+            });
+            for p in folds {
+                doc.set_folded(&p, false);
+            }
+        }
+
         let table = include_str!("../../../marklore-core/tests/fixtures/rules/footnote-order.tsv");
         for line in table.lines().skip(1) {
             let cols: Vec<&str> = line.split('\t').collect();
             let what = cols[0];
             let md = cols[1].replace("␊", "\n");
             let order: Vec<&str> = cols[2].split(',').collect();
+            let want_body_nums: Vec<String> = cols[3]
+                .split(',')
+                .map(|n| format!("#fn{n}"))
+                .collect();
             let backrefs: Vec<usize> = cols[4].split(',').map(|s| s.parse().unwrap()).collect();
             let expected_ids: Vec<Vec<&str>> = cols[5]
                 .split(';')
                 .map(|g| g.split(',').collect())
                 .collect();
 
-            let doc = Document::open(&md);
-            let idx = FootnoteIndex::build(&doc);
-            assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
-            for (k, ((&marker, &bcount), want_ids)) in order
-                .iter()
-                .zip(backrefs.iter())
-                .zip(expected_ids.iter())
-                .enumerate()
-            {
-                let n = k + 1;
-                let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
-                assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
-                assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
-                assert_eq!(idx.backref_ids(n), *want_ids, "{what}: fn{n} backref_ids");
+            let mut cx = TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let md_owned = md.clone();
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                let mut e = crate::editor::Editor::from_text(
+                    std::path::PathBuf::from("Note.md"),
+                    md_owned,
+                    None,
+                    crate::editor::state_tests::test_style(),
+                    "test",
+                    18,
+                    std::path::PathBuf::new(),
+                    cx,
+                );
+                unfold_all(&mut e.doc);
+                e
+            });
+            vcx.simulate_resize(gpui::size(px(1000.0), px(2000.0)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+            for _ in 0..20 {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    break;
+                }
             }
+
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let idx = &e.footnotes;
+                assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
+                for (k, ((&marker, &bcount), want_ids)) in order
+                    .iter()
+                    .zip(backrefs.iter())
+                    .zip(expected_ids.iter())
+                    .enumerate()
+                {
+                    let n = k + 1;
+                    let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
+                    assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
+                    assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
+                    assert_eq!(idx.backref_ids(n), *want_ids, "{what}: fn{n} backref_ids");
+                    assert!(
+                        e.footnote_bounds.borrow().contains_key(&n),
+                        "{what}: fn{n} was not painted in the window"
+                    );
+                }
+
+                let mut by_path: HashMap<marklore_core::edit::TextPath, (Bounds<Pixels>, Vec<String>)> =
+                    HashMap::new();
+                for (path, (bounds, lay)) in &e.painted {
+                    let links: Vec<String> = lay
+                        .links
+                        .iter()
+                        .filter(|(_, m)| m.dest.starts_with("#fn") && !m.dest.starts_with("#fnref"))
+                        .map(|(_, m)| m.dest.clone())
+                        .collect();
+                    if !links.is_empty() {
+                        by_path.insert(path.clone(), (*bounds, links));
+                    }
+                }
+                for (path, drawn) in e.drawn_texts_sink().borrow().iter() {
+                    if by_path.contains_key(path) {
+                        continue;
+                    }
+                    if let Some(lay) = drawn.layout() {
+                        let links: Vec<String> = lay
+                            .links
+                            .iter()
+                            .filter(|(_, m)| m.dest.starts_with("#fn") && !m.dest.starts_with("#fnref"))
+                            .map(|(_, m)| m.dest.clone())
+                            .collect();
+                        if !links.is_empty() {
+                            by_path.insert(path.clone(), (drawn.bounds, links));
+                        }
+                    }
+                }
+                let mut rows: Vec<(Bounds<Pixels>, Vec<String>)> = by_path.into_values().collect();
+                rows.sort_by(|(a, _), (b, _)| {
+                    f32::from(a.origin.y)
+                        .total_cmp(&f32::from(b.origin.y))
+                        .then_with(|| f32::from(a.origin.x).total_cmp(&f32::from(b.origin.x)))
+                });
+                let got_body_nums: Vec<String> = rows.into_iter().flat_map(|(_, l)| l).collect();
+                assert_eq!(got_body_nums, want_body_nums, "{what}: painted body footnote links");
+            });
         }
     }
 }

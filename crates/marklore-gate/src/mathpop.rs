@@ -322,7 +322,6 @@ impl Editor {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_math_pop(
         &mut self,
         target: PopTarget,

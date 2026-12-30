@@ -808,7 +808,6 @@ impl OwnerFolds {
         self.last_heights.insert(key, height);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         doc_rev: u64,
@@ -1020,7 +1019,6 @@ pub(crate) fn fold_set_anchor(owner: EntityId, block_ix: usize) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_start(
     owner: EntityId,
     doc_rev: u64,
@@ -1791,7 +1789,6 @@ impl RenderOnce for IconButtonTint {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn icon_button_tint(
     element: Stateful<Div>,
     id: &'static str,

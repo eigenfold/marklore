@@ -695,7 +695,7 @@ impl Editor {
         let whole = self.node_selection() == Some(None);
         if !self.can_format()
             || self.marked.is_some()
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
             || !self.takes_format(FormatMark::Code)

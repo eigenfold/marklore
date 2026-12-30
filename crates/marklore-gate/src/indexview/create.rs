@@ -562,7 +562,6 @@ pub(super) fn apply_created_page_effect(
 
 /// Applies a queued undo/redo recycle: `None` when the re-create it
 /// followed did not make anything (that failure was already shown).
-#[allow(clippy::too_many_arguments)]
 fn finish_recycle(
     ed: &mut Editor,
     r: Option<Result<(), treeops::RecycleCheckedError>>,
@@ -702,11 +701,11 @@ pub(super) fn insert_new_entry(
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) {
-    let text = this_ed.written_text();
+    let scan = actions::current_scan(this_ed);
     let edit = if parent_entry_index.is_some() {
-        index_list::insert_entry(&text, title, href, parent_entry_index, IndexPlace::Into)
+        scan.insert_at(title, href, parent_entry_index, IndexPlace::Into, None)
     } else {
-        index_list::insert_entry_in_run(&text, title, href, run_idx)
+        scan.insert_at(title, href, None, IndexPlace::After, Some(run_idx))
     };
     if let Some(edit) = edit {
         let focus_line = edit.line;

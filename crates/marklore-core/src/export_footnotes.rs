@@ -1,19 +1,21 @@
-//! Footnote cursor tracking and direct model rendering for HTML export.
+//! Footnote source-line location table and direct model rendering for HTML export.
 //! Every reference is looked up in `FootnoteIndex` by its `RefPlace` (full
-//! `TextPath` in the body, or `(owner, path)` inside a footnote body); inline
-//! footnote bodies are drawn directly from `FootnoteEntry::blocks` without
-//! re-parsing their source text.
+//! `TextPath` in the body, or `(owner, path)` inside a footnote body); the
+//! block's `TextPath` is found by `(line, BlockRefKind)` from the source, as
+//! heading anchors are. Inline footnote bodies are drawn directly from
+//! `FootnoteEntry::blocks` without re-parsing their source text.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::doc::Document;
 use crate::edit::{Step, TextPath};
 use crate::footnotes::{
     FootnoteIndex, FootnoteRef, RefPlace, parse_footnote_ref, parse_inline_footnote,
-    split_def_header,
 };
 use crate::model::{Block, Inline, Marks, RawKind};
 use crate::rawview::{self, Align, InlineAtom, RawView};
+use crate::read::{BlockRefKind, LocNode};
 
 use super::export_html::{
     HtmlBlockState, format_list, format_list_item, is_safe_href,
@@ -21,89 +23,9 @@ use super::export_html::{
 };
 use super::{ExportContext, ExportError, escape_html};
 
-#[derive(Clone, Copy)]
-enum CursorStep {
-    Top,
-    Quote,
-    DetailsBody,
-    Column(usize),
-    ListItem(usize),
-}
-
-struct BlockCursor {
-    base: TextPath,
-    blocks: Vec<Block>,
-    pos: usize,
-    step_kind: CursorStep,
-}
-
-impl BlockCursor {
-    fn path_for(&self, idx: usize) -> TextPath {
-        let mut p = self.base.clone();
-        match self.step_kind {
-            CursorStep::Top => p.block = idx,
-            CursorStep::Quote => p.steps.push(Step::Quote(idx)),
-            CursorStep::DetailsBody => p.steps.push(Step::Details(idx + 1)),
-            CursorStep::Column(c) => p.steps.push(Step::Column(c, idx)),
-            CursorStep::ListItem(item_ix) => p.steps.push(Step::List(item_ix, idx)),
-        }
-        p
-    }
-
-    fn is_details_body(&self) -> bool {
-        matches!(self.step_kind, CursorStep::DetailsBody)
-    }
-
-    fn take_block(&mut self, pred: impl Fn(&Block) -> bool) -> Option<(TextPath, Block)> {
-        while self.pos < self.blocks.len() && is_invisible(&self.blocks[self.pos]) {
-            self.pos += 1;
-        }
-        if self.pos < self.blocks.len() && pred(&self.blocks[self.pos]) {
-            let idx = self.pos;
-            self.pos += 1;
-            return Some((self.path_for(idx), self.blocks[idx].clone()));
-        }
-        for idx in self.pos..self.blocks.len() {
-            if pred(&self.blocks[idx]) {
-                self.pos = idx + 1;
-                return Some((self.path_for(idx), self.blocks[idx].clone()));
-            }
-        }
-        None
-    }
-
-    fn peek_next_visible(&mut self) -> Option<&Block> {
-        while self.pos < self.blocks.len() && is_invisible(&self.blocks[self.pos]) {
-            self.pos += 1;
-        }
-        self.blocks.get(self.pos)
-    }
-}
-
-fn is_invisible(b: &Block) -> bool {
-    matches!(
-        b,
-        Block::Raw {
-            kind: RawKind::Other | RawKind::FrontMatter | RawKind::IndexRun,
-            ..
-        }
-    )
-}
-
-pub(super) enum HtmlCursorResult {
-    None,
-    DetailsOpen(TextPath),
-    DetailsClose,
-    RawHtml(TextPath),
-}
-
-impl HtmlCursorResult {
-    pub(super) fn details_summary_path(&self) -> Option<TextPath> {
-        match self {
-            Self::DetailsOpen(p) => Some(p.clone()),
-            _ => None,
-        }
-    }
+pub(super) enum HtmlBlockLoc {
+    ByLine(Option<u32>),
+    Direct(TextPath),
 }
 
 pub(crate) struct ActiveRefPlace {
@@ -119,63 +41,131 @@ pub(crate) struct FootnoteState {
     pub(crate) column_depth: usize,
     pub(crate) quote_depth: usize,
     pub(crate) quote_reparse_depth: usize,
-    cursors: Vec<BlockCursor>,
+    places: HashMap<(u32, BlockRefKind), TextPath>,
     active_place: Option<ActiveRefPlace>,
     active_owner: Option<usize>,
 }
 
+fn line_starts_of(src: &str) -> Vec<usize> {
+    crate::properties::line_ranges(src).map(|(r, _)| r.start).collect()
+}
+
+fn line_at(line_starts: &[usize], byte: usize) -> u32 {
+    line_starts.partition_point(|&s| s <= byte).max(1) as u32
+}
+
+fn build_body_places(
+    index: &FootnoteIndex,
+    doc: &Document,
+    full_src: &str,
+) -> HashMap<(u32, BlockRefKind), TextPath> {
+    let mut out = HashMap::new();
+    let ranges = crate::slug::opened_ranges(doc, full_src);
+    let line_starts = line_starts_of(full_src);
+    let line_of = |byte: usize| line_at(&line_starts, byte);
+    let n = doc.blocks.len().min(ranges.len());
+    crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+        let mut first = 0usize;
+        while first < n {
+            let start = ranges[first].start;
+            let mut after = first + 1;
+            while after < n && ranges[after].start <= start {
+                after += 1;
+            }
+            if (first..after).any(|ix| index.block_has_refs(ix)) {
+                let from = start.min(full_src.len());
+                let to = ranges[after - 1].end.min(full_src.len()).max(from);
+                if after == first + 1 {
+                    match &doc.blocks[first].block {
+                        Block::Paragraph(_) => {
+                            out.entry((line_of(from), BlockRefKind::Paragraph))
+                                .or_insert_with(|| TextPath::top(first));
+                        }
+                        Block::Heading { .. } => {
+                            out.entry((line_of(from), BlockRefKind::Heading))
+                                .or_insert_with(|| TextPath::top(first));
+                        }
+                        Block::Raw { kind: RawKind::Table, .. } => {
+                            out.entry((line_of(from), BlockRefKind::Table))
+                                .or_insert_with(|| TextPath::top(first));
+                        }
+                        Block::Raw { kind: RawKind::Html, source, .. }
+                            if crate::columns::parse(source).is_none() =>
+                        {
+                            out.entry((line_of(from), BlockRefKind::RawHtml))
+                                .or_insert_with(|| TextPath::top(first));
+                        }
+                        Block::Raw { kind: RawKind::Quote, source, .. } => {
+                            let quote = crate::read::raw_loc(RawKind::Quote, source, |off| from + off);
+                            LocNode::collect_into(vec![quote], first, line_of, &mut out);
+                        }
+                        _ => {
+                            if let Some(slice) = full_src.get(from..to) {
+                                let (_, mut locs) = crate::read::parse_blocks_with_locs(slice);
+                                LocNode::map_offsets(&mut locs, |off| from + off);
+                                LocNode::collect_into(locs, first, line_of, &mut out);
+                            }
+                        }
+                    }
+                } else if let Some(slice) = full_src.get(from..to) {
+                    let (_, mut locs) = crate::read::parse_blocks_with_locs(slice);
+                    LocNode::map_offsets(&mut locs, |off| from + off);
+                    LocNode::collect_into(locs, first, line_of, &mut out);
+                }
+            }
+            first = after;
+        }
+    });
+    out
+}
+
 impl FootnoteState {
-    pub(super) fn init(&mut self, index: FootnoteIndex, top_blocks: Vec<Block>) {
-        self.cursors.clear();
+    pub(super) fn init(&mut self, index: FootnoteIndex, doc: &Document, full_src: &str) {
+        self.places.clear();
         self.active_place = None;
         self.active_owner = None;
         if !index.is_empty() {
-            self.cursors.push(BlockCursor {
-                base: TextPath::top(0),
-                blocks: top_blocks,
-                pos: 0,
-                step_kind: CursorStep::Top,
-            });
+            self.places = build_body_places(&index, doc, full_src);
         }
         self.index = index;
     }
 
-    pub(super) fn pop_top_cursor(&mut self) {
-        self.cursors.clear();
+    pub(super) fn clear_places(&mut self) {
+        self.places.clear();
         self.active_place = None;
     }
 
-    pub(super) fn cursor_depth(&self) -> usize {
-        self.cursors.len()
-    }
-
-    pub(super) fn truncate_cursors(&mut self, depth: usize) {
-        self.cursors.truncate(depth);
-    }
-
-    pub(super) fn enter_footnote_body(&mut self, owner: usize, blocks: Vec<Block>) {
+    pub(super) fn enter_footnote_body(&mut self, owner: usize, def_src: &str) {
         self.active_owner = Some(owner);
         self.active_place = None;
-        self.cursors.clear();
-        self.cursors.push(BlockCursor {
-            base: TextPath::top(0),
-            blocks,
-            pos: 0,
-            step_kind: CursorStep::Top,
-        });
+        self.places.clear();
+        if self.index.owner_has_refs(owner) {
+            let line_starts = line_starts_of(def_src);
+            let line_of = |byte: usize| line_at(&line_starts, byte);
+            let (_, locs) = crate::read::with_ref_defs_arc(&self.ref_defs, || {
+                crate::read::parse_blocks_with_locs(def_src)
+            });
+            LocNode::collect_into(locs, 0, line_of, &mut self.places);
+        }
     }
 
     pub(super) fn leave_footnote_body(&mut self) {
-        self.cursors.clear();
+        self.places.clear();
         self.active_place = None;
         self.active_owner = None;
     }
 
+    pub(super) fn path_at(&self, line: Option<u32>, kind: BlockRefKind) -> Option<TextPath> {
+        let ln = line?;
+        self.places.get(&(ln, kind)).cloned()
+    }
+
+    pub(super) fn place_at(&self, line: Option<u32>, kind: BlockRefKind) -> Option<RefPlace> {
+        self.path_at(line, kind).map(|p| self.make_place(p))
+    }
+
     pub(super) fn make_place(&self, path: TextPath) -> RefPlace {
-        match self.active_owner {
-            Some(owner) => RefPlace::InFootnote { owner, path },
-            None => RefPlace::Body(path),
-        }
+        RefPlace::at(self.active_owner, path)
     }
 
     pub(super) fn swap_place(&mut self, place: Option<RefPlace>) -> Option<ActiveRefPlace> {
@@ -203,221 +193,6 @@ impl FootnoteState {
 
     pub(super) fn active_owner_is_some(&self) -> bool {
         self.active_owner.is_some()
-    }
-
-    pub(super) fn skip_footnote_def(&mut self) {
-        let Some(top) = self.cursors.last_mut() else {
-            return;
-        };
-        if let Some(Block::Raw {
-            kind: RawKind::Other,
-            source,
-            ..
-        }) = top.blocks.get(top.pos)
-            && split_def_header(source).is_some()
-        {
-            top.pos += 1;
-        }
-    }
-
-    pub(super) fn take_paragraph_path(&mut self) -> Option<TextPath> {
-        self.cursors
-            .last_mut()?
-            .take_block(|b| matches!(b, Block::Paragraph(_)))
-            .map(|(p, _)| p)
-    }
-
-    pub(super) fn take_heading_path(&mut self) -> Option<TextPath> {
-        self.cursors
-            .last_mut()?
-            .take_block(|b| matches!(b, Block::Heading { .. }))
-            .map(|(p, _)| p)
-    }
-
-    pub(super) fn take_table_path(&mut self) -> Option<TextPath> {
-        self.cursors
-            .last_mut()?
-            .take_block(|b| {
-                matches!(b, Block::Raw { kind: RawKind::Table, .. })
-            })
-            .map(|(p, _)| p)
-    }
-
-    pub(super) fn advance_math_display(&mut self) {
-        if let Some(top) = self.cursors.last_mut() {
-            top.take_block(|b| matches!(b, Block::MathDisplay { .. }));
-        }
-    }
-
-    pub(super) fn advance_code_or_rule(&mut self, is_code: bool) {
-        if let Some(top) = self.cursors.last_mut() {
-            let want = if is_code { RawKind::Code } else { RawKind::Rule };
-            top.take_block(|b| matches!(b, Block::Raw { kind, .. } if *kind == want));
-        }
-    }
-
-    pub(super) fn take_columns(&mut self) -> Option<(TextPath, Vec<Vec<Block>>)> {
-        let (p, b) = self.cursors.last_mut()?.take_block(|b| {
-            matches!(b, Block::Columns(_))
-                || matches!(b, Block::Raw { kind: RawKind::Html, source, .. } if crate::columns::is_columns(source))
-        })?;
-        match b {
-            Block::Columns(cols) => Some((p, cols.into_iter().map(|c| c.blocks).collect())),
-            Block::Raw {
-                kind: RawKind::Html,
-                source,
-                ..
-            } => match rawview::parse(RawKind::Html, &source) {
-                RawView::Columns(cols) => {
-                    Some((p, cols.into_iter().map(|(_, blocks)| blocks).collect()))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(super) fn take_quote(&mut self, peel_layers: usize) -> Option<(TextPath, Vec<Block>)> {
-        let (mut p, b) = self.cursors.last_mut()?.take_block(|b| {
-            matches!(b, Block::Quote(_))
-                || matches!(b, Block::Raw { kind: RawKind::Quote, .. })
-        })?;
-        let mut children = match b {
-            Block::Quote(children) => children,
-            Block::Raw {
-                kind: RawKind::Quote,
-                source,
-                ..
-            } => match rawview::parse(RawKind::Quote, &source) {
-                RawView::Quote(blocks) => blocks,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        for _ in 1..peel_layers {
-            if children.len() == 1 {
-                let first = children.remove(0);
-                match first {
-                    Block::Quote(inner) => {
-                        p.steps.push(Step::Quote(0));
-                        children = inner;
-                    }
-                    Block::Raw {
-                        kind: RawKind::Quote,
-                        source,
-                        ..
-                    } => {
-                        if let RawView::Quote(inner) = rawview::parse(RawKind::Quote, &source) {
-                            p.steps.push(Step::Quote(0));
-                            children = inner;
-                        } else {
-                            children.push(Block::raw(source, RawKind::Quote));
-                            break;
-                        }
-                    }
-                    other => {
-                        children.push(other);
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        Some((p, children))
-    }
-
-    pub(super) fn push_quote(&mut self, peel_layers: usize) -> bool {
-        if let Some((p, blocks)) = self.take_quote(peel_layers) {
-            self.cursors.push(BlockCursor {
-                base: p,
-                blocks,
-                pos: 0,
-                step_kind: CursorStep::Quote,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn take_list(&mut self) -> Option<(TextPath, Vec<Vec<Block>>)> {
-        let (p, b) = self
-            .cursors
-            .last_mut()?
-            .take_block(|b| matches!(b, Block::List { .. }))?;
-        match b {
-            Block::List { items, .. } => Some((p, items.into_iter().map(|it| it.blocks).collect())),
-            _ => None,
-        }
-    }
-
-    pub(super) fn push_list_item(&mut self, list_path: &TextPath, item_ix: usize, blocks: Vec<Block>) {
-        self.cursors.push(BlockCursor {
-            base: list_path.clone(),
-            blocks,
-            pos: 0,
-            step_kind: CursorStep::ListItem(item_ix),
-        });
-    }
-
-    pub(super) fn push_column(&mut self, col_base: &TextPath, col_ix: usize, blocks: Vec<Block>) {
-        self.cursors.push(BlockCursor {
-            base: col_base.clone(),
-            blocks,
-            pos: 0,
-            step_kind: CursorStep::Column(col_ix),
-        });
-    }
-
-    pub(super) fn pop_cursor(&mut self) {
-        self.cursors.pop();
-    }
-
-    pub(super) fn take_html_or_details(
-        &mut self,
-        raw: &str,
-        markdown_label: bool,
-        joined_count: usize,
-    ) -> HtmlCursorResult {
-        let Some(top) = self.cursors.last_mut() else {
-            return HtmlCursorResult::None;
-        };
-        if top.is_details_body() && crate::details::is_close(raw) {
-            self.cursors.pop();
-            return HtmlCursorResult::DetailsClose;
-        }
-        let next_is_details = top
-            .peek_next_visible()
-            .is_some_and(|b| matches!(b, Block::Details { .. }));
-        if (markdown_label || next_is_details) && crate::details::match_open(raw).is_some()
-            && let Some((p, Block::Details { children, .. })) =
-                top.take_block(|b| matches!(b, Block::Details { .. }))
-        {
-            let mut summary_path = p.clone();
-            summary_path.steps.push(Step::Details(0));
-            let body = if children.len() > 1 {
-                children[1..].to_vec()
-            } else {
-                Vec::new()
-            };
-            self.cursors.push(BlockCursor {
-                base: p,
-                blocks: body,
-                pos: 0,
-                step_kind: CursorStep::DetailsBody,
-            });
-            return HtmlCursorResult::DetailsOpen(summary_path);
-        }
-        let res = top
-            .take_block(|b| matches!(b, Block::Raw { kind: RawKind::Html, .. }))
-            .map_or(HtmlCursorResult::None, |(p, _)| HtmlCursorResult::RawHtml(p));
-        if joined_count > 1 {
-            for _ in 1..joined_count {
-                top.take_block(|b| matches!(b, Block::Raw { kind: RawKind::Html, .. }));
-            }
-        }
-        res
     }
 }
 
@@ -831,18 +606,43 @@ fn render_model_block(
                 }
             }
             RawKind::Html => {
-                let mut html_state = HtmlBlockState::default();
-                let mut rendered = render_html_block(
-                    source,
-                    0,
-                    None,
-                    false,
-                    &mut html_state,
-                    HtmlCursorResult::RawHtml(path.clone()),
-                    ctx,
-                )?;
-                html_state.close_all(&mut rendered);
-                out.push_str(&rendered);
+                if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
+                    && let RawView::Columns(cols) = rawview::parse(RawKind::Html, source)
+                {
+                    out.push_str("<div class=\"columns\">\n");
+                    ctx.footnotes.column_depth += 1;
+                    let res = (|| -> Result<(), ExportError> {
+                        for (c, (w, blocks)) in cols.into_iter().enumerate() {
+                            if let Some(w) = w {
+                                out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
+                            } else {
+                                out.push_str("<div class=\"column\">\n");
+                            }
+                            for (i, child) in blocks.iter().enumerate() {
+                                let mut cp = path.clone();
+                                cp.steps.push(Step::Column(c, i));
+                                render_model_block(child, &cp, owner, out, ctx)?;
+                            }
+                            out.push_str("</div>\n");
+                        }
+                        Ok(())
+                    })();
+                    ctx.footnotes.column_depth -= 1;
+                    res?;
+                    out.push_str("</div>\n");
+                } else {
+                    let mut html_state = HtmlBlockState::default();
+                    let mut rendered = render_html_block(
+                        source,
+                        0,
+                        false,
+                        &mut html_state,
+                        HtmlBlockLoc::Direct(path.clone()),
+                        ctx,
+                    )?;
+                    html_state.close_all(&mut rendered);
+                    out.push_str(&rendered);
+                }
             }
             RawKind::Other | RawKind::FrontMatter | RawKind::IndexRun => {}
         },

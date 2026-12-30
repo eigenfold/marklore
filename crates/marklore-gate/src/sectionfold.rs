@@ -530,11 +530,8 @@ impl Editor {
             }
         }
         let mut map = build_sections(&self.doc);
-        if self.footnotes_rev != self.doc_rev() {
-            // Asked for between an edit and the next frame, which then has no index to build.
-            self.footnotes = Arc::new(FootnoteIndex::build(&self.doc));
-            self.footnotes_rev = self.doc_rev();
-        }
+        // Asked for between an edit and the next frame, which then has no index to build.
+        self.sync_footnotes();
         map.join_breaks(&self.doc, &self.footnotes, false);
         let map = Rc::new(map);
         self.modes.folds.map = Some((self.doc_rev(), map.clone()));
@@ -1451,7 +1448,6 @@ struct DrawnRail {
     rail_hitbox: Option<Hitbox>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_rail_geoms(
     viewport: Bounds<Pixels>,
     vis: std::ops::Range<usize>,
@@ -2066,7 +2062,6 @@ impl gpui::Render for SectionRailView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_section_rail_line(
     joined: bool,
     bare: bool,
@@ -2117,7 +2112,6 @@ fn build_section_rail_line(
     join
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_section_rail(
     s: usize,
     ix: usize,
@@ -2169,7 +2163,6 @@ fn build_section_rail(
 
 /// Section rails, fold markers, and folded block summaries for the link preview card,
 /// sharing the reader's rail layout and click-to-fold behavior.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview_section_decor(
     sections: &Sections,
     places: &[crate::sections::Place],
@@ -2252,7 +2245,6 @@ pub(crate) fn render_preview_section_decor(
 /// Guide lines, closing `<hr>` bends, and static disclosure markers for
 /// sections strictly inside a moving parent clip, sharing the preview's
 /// per-block rail geometry.
-#[allow(clippy::too_many_arguments)]
 fn render_clip_section_decor(
     sections: &Sections,
     places: &[crate::sections::Place],

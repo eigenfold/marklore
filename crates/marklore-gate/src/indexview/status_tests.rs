@@ -30,7 +30,7 @@ mod suite {
         let mut info = FolderInfo::new(book.clone());
         info.status = LoadStatus::Ready;
         seed(&mut info, &scan);
-        assert_eq!(info.statuses.get(&key), Some(&false));
+        assert_eq!(info.present(&key), Some(false));
         ix.folder = Some(info);
 
         // Another program creates the note. The page's own folder did not
@@ -48,9 +48,9 @@ mod suite {
         assert!(ix.recheck_link_targets(std::slice::from_ref(&n)));
         let info = ix.folder.as_mut().unwrap();
         assert!(info.version > version && !info.checking.contains(&key));
-        assert_eq!(info.statuses.get(&key), Some(&false));
+        assert_eq!(info.present(&key), Some(false));
         seed(ix.folder.as_mut().unwrap(), &scan);
-        assert_eq!(ix.folder.as_ref().unwrap().statuses.get(&key), Some(&true));
+        assert_eq!(ix.folder.as_ref().unwrap().present(&key), Some(true));
 
         // A change elsewhere, or beside the target, leaves the marks alone.
         assert!(!ix.recheck_link_targets(&[other.join("z.md"), dir.join("other2")]));
@@ -59,7 +59,7 @@ mod suite {
         fs::rename(&other, &moved).unwrap();
         assert!(ix.recheck_link_targets(&[other.clone(), moved]));
         seed(ix.folder.as_mut().unwrap(), &scan);
-        assert_eq!(ix.folder.as_ref().unwrap().statuses.get(&key), Some(&false));
+        assert_eq!(ix.folder.as_ref().unwrap().present(&key), Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -117,7 +117,7 @@ mod suite {
         // and stays until that check lands; m.md keeps its check.
         ix.revalidate_prepared_statuses(&mut prepared);
         assert!(!prepared.checking.contains(&n_key) && prepared.checking.contains(&m_key));
-        assert_eq!(prepared.statuses.get(&n_key), Some(&false));
+        assert_eq!(prepared.present(&n_key), Some(false));
         assert_eq!(ix.prep_changes, Some(Vec::new()));
         // The next snapshot, prepared after the change, keeps its checks.
         let mut next = FolderInfo::new(book.clone());
@@ -132,6 +132,26 @@ mod suite {
         ix.revalidate_prepared_statuses(&mut next);
         assert!(!next.checking.contains(&n_key) && !next.checking.contains(&m_key));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queueing_preserves_the_whole_observation_until_publish() {
+        use super::super::load::{StatusCheckOutcome, apply_status_check_outcomes, register_target};
+        let mut info = FolderInfo::new(PathBuf::from("book"));
+        let path = PathBuf::from("book/Sub/x.md");
+        let key = status_check_key(&info.folder_path, "Sub/x.md");
+        let result = |via_link| StatusCheckOutcome {
+            key: key.clone(), probe: TargetProbe::Ambiguous, via_link, linked: None,
+        };
+        register_target(&mut info, &key, &path, false);
+        let seen = crate::watch::next_obs_gen();
+        assert!(apply_status_check_outcomes(&mut info, vec![result(true)], Some(seen)).0);
+        register_target(&mut info, &key, &path, false);
+        assert_eq!(info.status_targets[&key].3, seen);
+        assert_eq!(info.statuses[&key], result(true));
+        assert!(!apply_status_check_outcomes(&mut info, vec![result(true)], None).0);
+        assert!(apply_status_check_outcomes(&mut info, vec![result(false)], None).0);
+        assert_eq!(info.statuses[&key], result(false));
     }
 
     #[test]
@@ -151,7 +171,6 @@ mod suite {
                 dir.join("Sub/d.md"),
                 false,
                 0,
-                false,
             ),
         );
         let (changed, retarget) = super::super::load::apply_status_check_outcomes(
@@ -166,8 +185,8 @@ mod suite {
         );
         assert!(changed);
         assert!(retarget);
-        assert_eq!(info.statuses.get(&key), Some(&true));
-        assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+        assert_eq!(info.present(&key), Some(true));
+        assert_eq!(info.resolved(&key), Some(&disk_note));
 
         // Repeating the identical outcome does not trigger another redraw.
         let (again, _) = super::super::load::apply_status_check_outcomes(
@@ -195,7 +214,7 @@ mod suite {
             None,
         );
         assert!(renamed_changed);
-        assert_eq!(info.resolved_targets.get(&key), Some(&renamed));
+        assert_eq!(info.resolved(&key), Some(&renamed));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -238,8 +257,8 @@ mod suite {
                 let ix = ed.index_view.as_ref().unwrap();
                 let key = status_check_key(&dir, "Sub/d.md");
                 let info = ix.folder.as_ref().unwrap();
-                assert_eq!(info.statuses.get(&key), Some(&true));
-                assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+                assert_eq!(info.present(&key), Some(true));
+                assert_eq!(info.resolved(&key), Some(&disk_note));
                 let row = ix
                     .slots
                     .iter()
@@ -251,6 +270,90 @@ mod suite {
                 assert!(!row.missing);
                 assert_eq!(row.child_path.as_ref(), Some(&disk_note));
             });
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn status_checks_preserve_prior_state_and_publish_via_queue() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-ixstatus-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("x.md");
+        fs::write(&target, "# X\n").unwrap();
+        let index_text = "- [x](Sub/x.md)\n";
+        fs::write(dir.join("_目录.md"), index_text).unwrap();
+        let key = status_check_key(&dir, "Sub/x.md");
+
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window(
+            dir.join("_目录.md"),
+            index_text,
+            &mut cx,
+            |ed, _| {
+                let mut info = FolderInfo::new(dir.clone());
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                info.unlisted_meta_loaded = true;
+                let mut ix = IndexViewState::new();
+                ix.folder = Some(info);
+                ed.library_root = Some(dir.clone());
+                ed.index_view = Some(ix);
+            },
+        );
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+            });
+        });
+        cx.run_until_parked();
+        let obs_gen1 = cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(true));
+            info.status_targets[&key].3
+        });
+
+        // Remove the file and re-queue; prior result and observation generation stay intact while queued.
+        fs::remove_file(&target).unwrap();
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+                let info = ed.index_view.as_ref().unwrap().folder.as_ref().unwrap();
+                assert_eq!(info.present(&key), Some(true));
+                assert_eq!(info.status_targets[&key].3, obs_gen1);
+            });
+        });
+        cx.run_until_parked();
+        let obs_gen2 = cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(false));
+            assert!(info.status_targets[&key].3 > obs_gen1);
+            info.status_targets[&key].3
+        });
+
+        // Invalidate the in-flight check by clearing and re-queueing before the first task finishes.
+        fs::write(&target, "# X\n").unwrap();
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+                fs::remove_file(&target).unwrap();
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(false));
+            assert!(info.status_targets[&key].3 > obs_gen2);
         });
         let _ = fs::remove_dir_all(&dir);
     }

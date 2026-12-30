@@ -32,3 +32,4 @@ new_wins_old	## Plan ![sketch](sketch.png)	74	plan	plan-sketchsketchpng	shadow:p
 new_wins_target	## Plan sketch	76	plan-sketch	-	-	-	-	fallback	yes
 conflict_1	## ΚΟΣΜΟΣ	78	κοσμος	-	-	-	κοσμοσ	fallback	yes
 conflict_2	## ΚΟΣΜΟ**Σ**	80	κοσμος-1	-	-	-	κοσμοσ	fallback	no
+bare_lt_html	## x < 1 and <em>y</em>	82	x-1-and-y	-	-	-	-	fallback	yes

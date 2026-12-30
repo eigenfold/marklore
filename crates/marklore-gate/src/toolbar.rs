@@ -1088,7 +1088,7 @@ impl Editor {
         let whole = self.node_selection() == Some(None);
         if !self.can_format()
             || self.marked.is_some()
-            || self.modal_dialog.is_some()
+            || self.has_l3_modal()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
             || !self.takes_format(kind)
@@ -1851,6 +1851,50 @@ mod tests {
         for (action, made) in [(Action::Rule, "one\n\n---\n"), (Action::Math, "one\n\n$$\nx\n$$\n")] {
             for leave in ["tab", "dialog", "read", "read and tab", "source"] {
                 let mut cx = gpui::TestAppContext::single();
+                if leave == "dialog" {
+                    let dir = std::env::temp_dir().join(format!(
+                        "marklore-toolbar-dialog-{}",
+                        std::process::id()
+                    ));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let note = dir.join("a.md");
+                    std::fs::write(&note, "one\n").unwrap();
+                    let settings = dir.join("settings.cfg");
+                    cx.update(|cx| {
+                        crate::editor::bind_keys(cx);
+                        crate::find::bind_keys(cx);
+                        crate::shell::bind_keys(cx);
+                    });
+                    let style = crate::editor::state_tests::test_style();
+                    let (shell, vcx) = cx.add_window_view(move |w, cx| {
+                        crate::shell::Shell::new(Some(note), Default::default(), style, "test", 18, settings, w, cx)
+                    });
+                    vcx.update(|w, cx| {
+                        let ed = shell.read(cx).editor().cloned().unwrap();
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(Mode::Edit, w, cx);
+                            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                            action.run(e, w, cx);
+                            if let Some(pop) = &e.math_pop {
+                                pop.input.clone().update(cx, |input, _| input.buf.text = "x".into());
+                            }
+                        });
+                        shell.update(cx, |s, cx| {
+                            s.open_settings(None, w, cx);
+                            s.close_settings(w, cx);
+                        });
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(Mode::Edit, w, cx);
+                            assert_eq!(e.note_text(), made, "{leave}");
+                            e.replace_text_in_range(None, "two", w, cx);
+                            let saved = e.doc.save();
+                            assert!(saved.starts_with(made) && saved.trim_end().ends_with("\ntwo"), "{leave}: {saved:?}");
+                        });
+                    });
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
                 let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
                 let window = cx.windows().last().copied().unwrap();
                 window
@@ -1864,10 +1908,6 @@ mod tests {
                             }
                             match leave {
                                 "tab" => e.leave_tab(w, cx),
-                                "dialog" => {
-                                    e.begin_shell_modal(w, cx);
-                                    e.set_shell_modal_open(false, cx);
-                                }
                                 "source" => e.set_mode(Mode::Source, w, cx),
                                 _ => e.set_mode(Mode::Read, w, cx),
                             }

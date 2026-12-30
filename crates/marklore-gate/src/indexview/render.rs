@@ -98,6 +98,14 @@ pub(super) fn run_header_line_h() -> f32 {
 
 pub(super) use indexrow::RowLook;
 
+pub(super) fn entry_display_title(row: &EntryRowData) -> String {
+    if row.ambiguous {
+        indexrow::ambiguous_row_title(&row.title)
+    } else {
+        row.title.clone()
+    }
+}
+
 pub(super) fn entry_row_kind(row: &EntryRowData) -> indexrow::RowKind {
     if row.missing {
         indexrow::RowKind::Missing
@@ -159,6 +167,19 @@ fn render_slot_inner(
                 .line_height(px(md.line_height))
                 .text_color(p.muted)
                 .child(marklore_core::i18n::t(*msg))
+                .into_any_element()
+        }
+        IndexSlot::Body { level, text, .. } => {
+            let metrics = indexrow::excerpt_metrics(f32::from(col_w), *level, ui);
+            div()
+                .w_full()
+                .max_w(col_w)
+                .pl(px(indexrow::indent_px(*level)))
+                .font(ui_font(cx))
+                .text_size(px(metrics.font_px))
+                .line_height(px(metrics.line_height))
+                .text_color(theme::palette().muted)
+                .child(text.clone())
                 .into_any_element()
         }
         IndexSlot::Prose { block_ix, .. } => {
@@ -446,7 +467,6 @@ pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyEle
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_new_page_input_row(
     ix: &IndexViewState,
     slot_ix: usize,
@@ -489,7 +509,6 @@ pub(super) fn render_new_page_input_row(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_run_header(
     this_ed: &Editor,
     this: &Entity<Editor>,
@@ -669,7 +688,6 @@ pub(super) fn render_run_footer(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_index_entry_row(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -750,8 +768,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let is_editing_title = this_ed
         .title_edit()
         .is_some_and(|t| t.is_in_row(&row.ix_id));
-    let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !is_editing_title);
-    let tip_text = if row.written.is_empty() {
+    let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !row.ambiguous && !is_editing_title);
+    let tip_text = if row.ambiguous {
+        indexrow::ambiguous_link_hint().to_owned()
+    } else if row.written.is_empty() {
         row.title.clone()
     } else if row.own_folder && !row.missing && ix.mode_is_edit {
         marklore_core::i18n::tf!("{}（Ctrl+单击打开，双击改标题）\n{}", row.title, row.written)
@@ -765,7 +785,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     {
         name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input().clone()).into_any_element()
     } else {
-        let allow_link_hover = !row.missing && !ix.mode_is_edit;
+        let allow_link_hover = !row.missing && !row.ambiguous && !ix.mode_is_edit;
+        let display_title = entry_display_title(row);
         let find_hits = row
             .block_ix
             .zip(row.run_entry_ord)
@@ -778,7 +799,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         if let Some(hits) = find_hits {
             render_entry_title_highlighted(
                 SharedString::from(format!("ix-title:{}", row.ix_id)),
-                &row.title,
+                &display_title,
                 hits,
                 &look,
                 allow_link_hover,
@@ -789,7 +810,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         } else {
             indexrow::render_title(
                 SharedString::from(format!("ix-title:{}", row.ix_id)),
-                row.title.clone(),
+                display_title,
                 &look,
                 allow_link_hover,
                 (!peek_open).then_some(tip_text),
@@ -820,7 +841,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 
     // 6. Hover/focus right-side actions: open-folder + Edit-mode `.ix-tools` (incl. unify)
     let mut tool_btns: Vec<AnyElement> = Vec::new();
-    if row.is_folder && !row.missing && row.child_path.is_some() && !is_editing_title {
+    if row.is_folder && !row.missing && !row.ambiguous && row.child_path.is_some() && !is_editing_title {
         let cp = row.child_path.clone();
         let owner_f = row.owner_folder.clone();
         let href = row.href.clone();
@@ -1229,6 +1250,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let row_href_down = row.href.clone();
     let row_folder = row.is_folder;
     let row_missing = row.missing;
+    let row_ambiguous = row.ambiguous;
     let row_title = row.title.clone();
     let row_ix_id = row.ix_id.clone();
     let row_ix_id_down = row.ix_id.clone();
@@ -1273,7 +1295,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         is_below_mode && !is_editing_title,
         border_col,
         bg_col,
-        !row.missing,
+        !row.missing && !row.ambiguous,
         ui,
         p,
     )
@@ -1353,7 +1375,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 let edit_now =
                     e.modes.mode == crate::modes::Mode::Edit && !e.is_diff() && row_own;
                 if edit_now {
-                    if !row_missing && OpenDisposition::of_click(ev) == OpenDisposition::NewTab {
+                    if !row_missing && !row_ambiguous && OpenDisposition::of_click(ev) == OpenDisposition::NewTab {
                         actions::open_index_target(e, 
                             row_path.clone(),
                             Some(row_owner_folder.clone()),
@@ -1379,7 +1401,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     } else {
                         cx.notify();
                     }
-                } else if !row_missing {
+                } else if !row_missing && !row_ambiguous {
                     actions::open_index_target(e, 
                         row_path.clone(),
                         Some(row_owner_folder.clone()),
@@ -1489,7 +1511,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     id: String,
     icon: Icon,
@@ -1544,7 +1565,6 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     el.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ix_text_button(this_ed: &Editor,
     id: String,
     label: &'static str,
@@ -1597,7 +1617,6 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     btn
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_header(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -1702,7 +1721,6 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_item(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -2032,7 +2050,6 @@ pub(super) fn toggle_index_fold_by_key(this_ed: &mut Editor, fold_key: &str, cx:
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_entry_title_highlighted(
     id: SharedString,
     title: &str,

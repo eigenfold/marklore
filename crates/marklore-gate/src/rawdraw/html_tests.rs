@@ -1154,6 +1154,84 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
 }
 
 #[test]
+fn footnote_table_inline_footnote_gets_own_number_in_window() {
+    crate::blockdraw::painted::take();
+    crate::rawdraw::table::clear_cache();
+    let note = concat!(
+        "Body^[same] and ref[^a].\n\n",
+        "[^a]: Footnote intro.\n\n",
+        "    | Col |\n",
+        "    | --- |\n",
+        "    | Cell^[same] |\n",
+    );
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, note);
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.footnotes.entries.len(), 3);
+        let body_links: Vec<&str> = e
+            .painted
+            .get(&TextPath::top(0))
+            .expect("body paragraph painted")
+            .1
+            .links
+            .iter()
+            .map(|(_, m)| m.dest.as_str())
+            .collect();
+        assert_eq!(body_links, vec!["#fn1", "#fn2"]);
+        let table_nums = crate::rawdraw::table::cached_footnote_numbers(Some(2));
+        assert!(
+            table_nums.iter().any(|(row, nums)| *row == 1 && nums == &[Some(3)]),
+            "expected footnote 2 table row 1 to show fn 3: {table_nums:?}"
+        );
+        let painted = crate::blockdraw::painted::take();
+        let cell = painted.values().find(|t| t.lay.flat.text.starts_with("Cell")).expect("the cell is painted");
+        let cell_links: Vec<&str> = cell.lay.links.iter().map(|(_, m)| m.dest.as_str()).collect();
+        assert_eq!(cell_links, vec!["#fn3"]);
+    });
+}
+
+#[test]
+fn plain_typing_spares_footnote_arc_and_pre_render_jump_syncs_footnotes() {
+    use std::sync::Arc;
+
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "Plain paragraph.\n\nWith ref^[one].\n");
+    let held = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.footnotes.entries.len(), 1);
+        Arc::clone(&e.footnotes)
+    });
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.caret = Caret { path: TextPath::top(0), at: 5 };
+            gpui::EntityInputHandler::replace_text_in_range(e, None, "X", w, cx);
+        });
+    });
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(
+            Arc::ptr_eq(&held, &e.footnotes),
+            "plain paragraph typing must not clone or rebuild FootnoteIndex"
+        );
+    });
+
+    // Mutate without rendering, then jump immediately to the newly added footnote.
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.apply_document_text("Plain paragraph.\n\nWith ref^[one] and^[two].\n".into(), false, cx);
+            let status = e.status.clone();
+            e.scroll_to_heading("fn2", w, cx);
+            assert_eq!(e.footnotes_rev, e.doc_rev());
+            assert_eq!(e.footnotes.entries.len(), 2);
+            assert_eq!(e.status, status, "a jump that finds nothing says so in the status line");
+        });
+    });
+}
+
+#[test]
 fn long_html_block_does_not_look_up_by_source_after_first_frame() {
     use marklore_core::edit::raw_source_lookups;
 

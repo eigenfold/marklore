@@ -424,7 +424,6 @@ fn scan_rust_source(
     (unwrapped, errors)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_literal(
     rel_path: &str,
     line_no: usize,

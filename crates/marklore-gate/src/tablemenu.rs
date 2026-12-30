@@ -85,7 +85,7 @@ pub enum TableSpot {
 
 /// Table context-menu entries grouped into compact submenus so the top-level
 /// menu has at most 3 dividers, plus `插入表格` outside tables.
-pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<MenuEntry> {
+pub fn table_entries(in_table: bool, editable: bool) -> Vec<MenuEntry> {
     use TableAction::*;
     let item = |a: TableAction| {
         let (id, label, _) = a.names();
@@ -94,13 +94,13 @@ pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<Men
             label,
             shortcut: "",
             action: CtxAction::Table(a),
-            disabled: !editable || composing,
+            disabled: !editable,
         }
     };
     if !in_table {
         return vec![item(InsertTable)];
     }
-    let disabled = !editable || composing;
+    let disabled = !editable;
     vec![
         MenuEntry::Submenu {
             id: "ctx-table-rows-cols",
@@ -128,19 +128,18 @@ pub fn table_entries(in_table: bool, editable: bool, composing: bool) -> Vec<Men
 
 /// The menu with the table entries put after the link entries (Electron's
 /// place) and before cut, copy, paste and select all, after a line.
-pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: bool, composing: bool) -> Vec<MenuEntry> {
+pub fn with_table_entries(mut items: Vec<MenuEntry>, in_table: bool, editable: bool) -> Vec<MenuEntry> {
     let at = items
         .iter()
         .position(|e| matches!(e, MenuEntry::Item { action: CtxAction::Cut, .. }))
         .unwrap_or(items.len());
-    let mut block = table_entries(in_table, editable, composing);
+    let mut block = table_entries(in_table, editable);
     block.push(MenuEntry::Separator);
     items.splice(at..at, block);
     items
 }
 
 /// Remaps cell selection, caret, and anchor after a `TableEdit` on `table`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn remap_after_table_edit(
     table: &TextPath,
     edit: TableEdit,
@@ -337,7 +336,7 @@ impl Editor {
         cell: Option<(TextPath, usize, usize)>,
         hit: Option<&TextPath>,
     ) -> (Vec<MenuEntry>, Option<TableSpot>) {
-        let items = with_table_entries(items, cell.is_some(), self.editable, self.marked.is_some());
+        let items = with_table_entries(items, cell.is_some(), self.editable);
         let spot = match cell {
             Some((path, row, col)) => TableSpot::Cell { path, row, col },
             None => TableSpot::After(hit.cloned().unwrap_or_else(|| {
@@ -521,8 +520,8 @@ mod tests {
 
     #[test]
     fn table_entries_in_electrons_order_before_the_edit_entries() {
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let in_table_menu = with_table_entries(base.clone(), true, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let in_table_menu = with_table_entries(base.clone(), true, true);
         assert_eq!(
             labels(&in_table_menu),
             ["行与列", "列对齐", "删除表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
@@ -534,17 +533,17 @@ mod tests {
         assert!(divider_count <= 3, "expected <= 3 top-level dividers, got {divider_count}");
 
         assert_eq!(
-            labels(&with_table_entries(base, false, true, false)),
+            labels(&with_table_entries(base, false, true)),
             ["插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
         // After the link entries.
-        let with_link = build_entries_with_link(true, true, true, false, None, true);
+        let with_link = build_entries_with_link(true, true, true, None, true);
         assert_eq!(
-            labels(&with_table_entries(with_link, false, true, false)),
+            labels(&with_table_entries(with_link, false, true)),
             ["添加链接…", "---", "插入表格", "---", "剪切", "复制", "粘贴", "---", "全选"]
         );
         // A note opened read-only: shown, not usable.
-        let off = table_entries(true, false, false);
+        let off = table_entries(true, false);
         assert!(off.iter().all(|e| matches!(
             e,
             MenuEntry::Separator | MenuEntry::Item { disabled: true, .. } | MenuEntry::Submenu { disabled: true, .. }
@@ -554,8 +553,8 @@ mod tests {
     #[test]
     fn every_table_action_is_reachable_via_submenu_or_top_level() {
         use TableAction::*;
-        let base = build_entries_with_link(true, false, true, false, None, false);
-        let menu = with_table_entries(base, true, true, false);
+        let base = build_entries_with_link(true, false, true, None, false);
+        let menu = with_table_entries(base, true, true);
         for action in [RowAbove, RowBelow, ColumnLeft, ColumnRight, AlignLeft, AlignCenter, AlignRight, DeleteRow, DeleteColumn, DeleteTable] {
             assert!(
                 find_entry_path(&menu, action.alias()).is_some(),

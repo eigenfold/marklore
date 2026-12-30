@@ -323,7 +323,7 @@ impl Editor {
 
     pub(crate) fn image_editing(&self) -> bool {
         self.editable && self.modes.mode == crate::modes::Mode::Edit
-            && self.modal_dialog.is_none() && !self.shell_modal_open
+            && !self.has_l3_modal()
     }
 
     /// Before the note is drawn again: the images drawn in the last frame
@@ -1931,7 +1931,6 @@ fn image_bar_click(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,
@@ -3629,7 +3628,7 @@ mod tests {
     fn leaving_the_note_or_its_images_writes_what_is_typed_in_the_box() {
         use crate::modes::Mode;
         type Leave = fn(&mut Editor, &mut Window, &mut Context<Editor>);
-        let ways: [(&str, Leave); 6] = [
+        let ways: [(&str, Leave); 5] = [
             ("a save", |ed, _, cx| {
                 ed.leave_image_box(cx);
                 ed.commit_edits_quiet(cx);
@@ -3641,7 +3640,6 @@ mod tests {
             ("reading", |ed, window, cx| ed.set_mode(Mode::Read, window, cx)),
             ("source", |ed, window, cx| ed.set_mode(Mode::Source, window, cx)),
             ("another tab", |ed, window, cx| ed.leave_tab(window, cx)),
-            ("a dialog of the window", |ed, window, cx| ed.begin_shell_modal(window, cx)),
         ];
         let typed = "![Typed ni](a.png)\n\nText\n";
         for ((way, leave), split) in ways.into_iter().flat_map(|way| [(way, false), (way, true)]) {
@@ -3680,6 +3678,41 @@ mod tests {
             let text = cx.update(|cx| editor.read(cx).note_text());
             assert_eq!(text, typed, "{way}, split: {split}, after the box heard of it");
         }
+        let dir = std::env::temp_dir().join(format!("marklore-box-dialog-{}", std::process::id()));
+        for split in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cx = gpui::TestAppContext::single();
+            let (win, editor, alt) = shell_with_typed_box(&dir, &mut cx);
+            win.update(&mut cx, |shell, window, cx| {
+                editor.update(cx, |ed, cx| {
+                    if split {
+                        ed.modes.rich_blocked = true;
+                        ed.apply_edit_split_settings(window, cx);
+                        ed.editable = true;
+                        ed.modes.set_last_pane(crate::editsplit::ActivePane::Source);
+                        assert!(ed.is_split_shown());
+                    }
+                    window.focus(&alt.read(cx).focus_handle(cx), cx);
+                    alt.update(cx, |input, _| {
+                        input.text = "Typed ni".into();
+                        input.marked = Some(6..8);
+                    });
+                });
+                shell.open_settings(None, window, cx);
+                let ed = editor.read(cx);
+                assert_eq!(ed.note_text(), typed, "a dialog of the window, split: {split}");
+                assert!(ed.has_changes(), "a dialog of the window, split: {split}");
+                assert!(alt.read(cx).marked.is_none(), "a dialog of the window, split: {split}");
+                if let Some(src) = &ed.modes.source {
+                    assert!(src.read(cx).text() == typed, "a dialog of the window, split: {split}");
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let text = cx.update(|cx| editor.read(cx).note_text());
+            assert_eq!(text, typed, "a dialog of the window, split: {split}, after the box heard of it");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The composition may stand where the same text stood before.

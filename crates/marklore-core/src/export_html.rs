@@ -11,12 +11,12 @@ use super::{
 };
 use crate::export_css::EXPORT_CSS;
 use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
-use crate::htmltarget::{ExportedTargets, HtmlTarget};
+use crate::htmltarget::{HtmlTarget, HtmlTargets, Spot};
 use crate::i18n::{t, t_plural, tf};
 use crate::images::{ImageSpec, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, RawKind};
 use crate::properties::{PropIcon, PropKind, card_layout, format_date, kind_icon, known_property};
-use crate::rawview::decode_entities;
+use crate::rawview::{decode_entities, visit_attrs};
 
 #[path = "export_html_tokens.rs"]
 mod html_tokens;
@@ -67,62 +67,23 @@ pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bo
     if tag.is_empty() {
         return None;
     }
-    let self_close = !closing && trimmed.ends_with("/>");
-    let rest = after_slash[tag_end..].trim_end_matches('/').trim();
+    let rest = after_slash[tag_end..].trim();
+    // A slash at the end of an unquoted value belongs to the value.
+    let self_close = !closing && rest.ends_with('/') && visit_attrs(rest, |_, _| false) == Some(true);
     Some((closing, tag, rest, self_close))
 }
 
 fn sanitize_checkbox_input(rest: &str) -> Option<String> {
     let mut is_checkbox = false;
     let mut is_checked = false;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = rest[n_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<String> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(decode_entities(&rest[vs..i]));
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(decode_entities(&rest[vs..i]));
-            }
-        }
-        if name == "type" && val.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
-            is_checkbox = true;
-        } else if name == "checked" {
+    let _ = visit_attrs(rest, |name, value| {
+        if name.eq_ignore_ascii_case("type") {
+            is_checkbox |= value.is_some_and(|v| decode_entities(v).eq_ignore_ascii_case("checkbox"));
+        } else if name.eq_ignore_ascii_case("checked") {
             is_checked = true;
         }
-    }
+        false
+    });
     if !is_checkbox {
         return None;
     }
@@ -167,7 +128,9 @@ fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -
     );
     if tag == "a" && has_link_resolver && unwrap_link {
         ctx.out_of_set_links += 1;
-        return String::new();
+        if attrs.is_empty() {
+            return String::new();
+        }
     }
     let is_void = is_void_html_tag(&tag);
     if is_void {
@@ -189,54 +152,19 @@ fn sanitize_tag_attrs_with<'r>(
     let mut out = String::new();
     let mut details_seen_open = false;
     let mut target = HtmlTarget::of_tag(tag, attr_str);
-    let mut i = 0;
-    let bytes = attr_str.as_bytes();
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = attr_str[n_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<String> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(decode_entities(&attr_str[vs..i]));
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(decode_entities(&attr_str[vs..i]));
-            }
-        }
+    // The address leads out of the exported set: only it is left out of an
+    // element that is jumped to; any other link is no element at all.
+    let mut unwrapped = false;
+    let is_target = target.is_some();
+    let _ = visit_attrs(attr_str, |name, value| {
+        let name = name.to_ascii_lowercase();
+        let mut val = value.map(decode_entities);
         if name == "id" || name == "name" {
             if let Some(id) = target.take().map(HtmlTarget::into_id) {
                 let id = id_prefix.map_or_else(|| id.clone(), |prefix| format!("{prefix}-{id}"));
                 out.push_str(&format!(r#" id="{}""#, escape_html(&id)));
             }
-            continue;
+            return false;
         }
         if name.is_empty()
             || name.starts_with("on")
@@ -246,7 +174,7 @@ fn sanitize_tag_attrs_with<'r>(
                 "srcset" | "autofocus" | "contenteditable" | "formaction" | "form"
             )
         {
-            continue;
+            return false;
         }
         let allowed = matches!(
             name.as_str(),
@@ -281,7 +209,7 @@ fn sanitize_tag_attrs_with<'r>(
                 | "aria-sort"
         ) || (tag == "a" && matches!(name.as_str(), "href" | "rel"));
         if !allowed {
-            continue;
+            return false;
         }
         if name == "href" {
             if let Some(ref mut v) = val {
@@ -289,12 +217,13 @@ fn sanitize_tag_attrs_with<'r>(
                     match resolver(v) {
                         LinkAction::Keep(new_href) => *v = new_href,
                         LinkAction::Unwrap => {
-                            return (String::new(), true);
+                            unwrapped = true;
+                            return false;
                         }
                     }
                 }
                 if !is_safe_href(v) {
-                    continue;
+                    return false;
                 }
             }
         }
@@ -304,22 +233,26 @@ fn sanitize_tag_attrs_with<'r>(
                 if !norm.is_empty() {
                     out.push_str(&format!(r#" style="{}""#, escape_html(&norm)));
                 }
-                continue;
+                return false;
             }
         }
         if tag == "details" && name == "open" {
             details_seen_open = true;
-            continue;
+            return false;
         }
         match val {
             Some(v) => out.push_str(&format!(r#" {name}="{}""#, escape_html(&v))),
             None => out.push_str(&format!(r#" {name}="""#)),
         }
+        false
+    });
+    if unwrapped && !is_target {
+        return (String::new(), true);
     }
     if tag == "details" && (force_open || details_seen_open) {
         out.push_str(r#" open="""#);
     }
-    (out, false)
+    (out, unwrapped)
 }
 
 pub(super) fn is_safe_href(href: &str) -> bool {
@@ -343,55 +276,15 @@ pub(super) fn is_pdf_kept_href(href: &str) -> bool {
 }
 
 fn extract_attr_ci(tag: &str, target: &str) -> Option<String> {
-    let inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim_end_matches('/');
-    let after_name = inner.split_once(char::is_whitespace)?.1;
-    let bytes = after_name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &after_name[n_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<&str> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(&after_name[vs..i]);
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(&after_name[vs..i]);
-            }
-        }
+    let (_, _, rest, _) = tag_name_and_rest(tag)?;
+    let mut found = None;
+    let _ = visit_attrs(rest, |name, value| {
         if name.eq_ignore_ascii_case(target) {
-            return Some(decode_entities(val.unwrap_or("")));
+            found = Some(decode_entities(value.unwrap_or("")));
         }
-    }
-    None
+        found.is_some()
+    });
+    found
 }
 
 fn extract_href_attr(tag: &str) -> Option<String> {
@@ -491,6 +384,22 @@ pub(super) fn linkify_bare_urls(text: &str) -> String {
     out
 }
 
+/// The open tag of a link with neither `href` nor `rel`.
+fn without_address(tag: &str) -> String {
+    let mut out = String::from("<a");
+    if let Some((_, _, rest, _)) = tag_name_and_rest(tag) {
+        let _ = visit_attrs(rest, |name, value| {
+            if !name.eq_ignore_ascii_case("href") && !name.eq_ignore_ascii_case("rel") {
+                let value = decode_entities(value.unwrap_or(""));
+                out.push_str(&format!(r#" {name}="{}""#, escape_html(&value)));
+            }
+            false
+        });
+    }
+    out.push('>');
+    out
+}
+
 /// Strips `<a href="...">...</a>` wrappers for non-web/non-anchor links in
 /// raw HTML blocks and front-matter links when exporting to PDF.
 pub(crate) fn strip_pdf_local_links(html: &str) -> String {
@@ -501,8 +410,12 @@ pub(crate) fn strip_pdf_local_links(html: &str) -> String {
             let lower = part.to_ascii_lowercase();
             if lower == "<a>" || lower.starts_with("<a ") {
                 let drop = extract_href_attr(part).is_some_and(|href| !is_pdf_kept_href(&href));
-                kept_stack.push(!drop);
-                if !drop {
+                // An element that is jumped to stays, without its address.
+                let target = drop && extract_attr_ci(part, "id").is_some();
+                kept_stack.push(!drop || target);
+                if target {
+                    out.push_str(&without_address(part));
+                } else if !drop {
                     out.push_str(part);
                 }
                 continue;
@@ -856,10 +769,9 @@ fn holds_whole_folds(raw: &str, details_depth: &mut usize, label: Option<Range<u
 pub(super) fn render_html_block(
     raw: &str,
     block: usize,
-    block_line_base: Option<usize>,
     markdown_label: bool,
     state: &mut HtmlBlockState,
-    html_cursor: super::export_footnotes::HtmlCursorResult,
+    loc: super::export_footnotes::HtmlBlockLoc,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let trimmed = raw.trim();
@@ -880,6 +792,10 @@ pub(super) fn render_html_block(
         let base = if is_row { "image-row" } else { "image-line" };
         return crate::export::render_image_group_html(&imgs, is_row, Some(base), None, ctx);
     }
+    let block_line = match &loc {
+        super::export_footnotes::HtmlBlockLoc::ByLine(ln) => *ln,
+        super::export_footnotes::HtmlBlockLoc::Direct(_) => None,
+    };
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
@@ -889,33 +805,29 @@ pub(super) fn render_html_block(
             .into_iter()
             .enumerate()
             .map(|(k, col)| {
-                let base = block_line_base.and_then(|base| {
+                let base = block_line.and_then(|ln| {
                     let above = trimmed[..offsets.get(k)?.start].matches('\n').count();
-                    Some(base + leading_breaks + above)
+                    Some((ln - 1) as usize + leading_breaks + above)
                 });
                 (col, base)
             })
             .collect();
-        let col_blocks = match html_cursor {
-            super::export_footnotes::HtmlCursorResult::RawHtml(p) => {
-                match crate::rawview::parse(RawKind::Html, trimmed) {
-                    crate::rawview::RawView::Columns(parsed) => {
-                        Some((p, parsed.into_iter().map(|(_, blocks)| blocks).collect()))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        return render_columns(&cols, col_blocks, ctx);
+        return render_columns(&cols, ctx);
     }
-    let summary_paths = match &html_cursor {
-        super::export_footnotes::HtmlCursorResult::RawHtml(html_path)
+    let html_path = match loc {
+        super::export_footnotes::HtmlBlockLoc::Direct(p) => Some(p),
+        super::export_footnotes::HtmlBlockLoc::ByLine(ln) if !markdown_label => {
+            ctx.footnotes.path_at(ln, crate::read::BlockRefKind::RawHtml)
+        }
+        super::export_footnotes::HtmlBlockLoc::ByLine(_) => None,
+    };
+    let summary_paths = match &html_path {
+        Some(path)
             if !markdown_label
                 && (ctx.footnotes.active_owner_is_some()
-                    || ctx.footnotes.index.block_has_refs(html_path.block)) =>
+                    || ctx.footnotes.index.block_has_refs(path.block)) =>
         {
-            crate::rawview::html_summary_paths(trimmed, html_path)
+            crate::rawview::html_summary_paths(trimmed, path)
         }
         _ => HashMap::new(),
     };
@@ -971,7 +883,7 @@ pub(super) fn render_html_block(
                 out.push_str(&sanitize_html_tag(&trimmed[heading.start..heading.end], ctx, false));
             }
             let summary_place = if markdown_label {
-                html_cursor.details_summary_path().map(|p| ctx.footnotes.make_place(p))
+                ctx.footnotes.place_at(block_line, crate::read::BlockRefKind::DetailsSummary)
             } else {
                 summary_paths.get(&token.start).map(|p| ctx.footnotes.make_place(p.clone()))
             };
@@ -1633,7 +1545,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         out: String,
         html_state: HtmlBlockState,
         is_quote: bool,
-        pop_cursor: bool,
     },
     List {
         start: Option<u64>,
@@ -1642,8 +1553,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         items_html: Vec<String>,
         has_task: bool,
         is_tight: bool,
-        list_cursor: Option<(crate::edit::TextPath, Vec<Vec<Block>>)>,
-        item_ix: usize,
     },
     ListItem {
         body: &'b [(Event<'e>, Range<usize>)],
@@ -1653,7 +1562,6 @@ pub(super) enum SeqFrame<'b, 'e> {
         empty_para_task: bool,
         item_buf: String,
         loose_run: Vec<(Event<'e>, Range<usize>)>,
-        pop_cursor: bool,
         html_state: HtmlBlockState,
     },
 }
@@ -1732,13 +1640,10 @@ pub(super) fn try_reparsed_quote(
         marker: prep.marker, math_tokens: Some(&prep.math_tokens),
         columns: &columns, markdown_labels: &labels,
         line_starts: &inner_line_starts,
-        line_base: buf.whole_note_line(start_off).map(|l| (l - 1) as usize),
+        line_base: buf.block_line(start_off).map(|l| (l - 1) as usize),
+        in_footnote: buf.in_footnote,
     };
-    let pushed = ctx.footnotes.push_quote(layers);
     let rendered = render_block_sequence(&inner_buf, &inner_events, ctx);
-    if pushed {
-        ctx.footnotes.pop_cursor();
-    }
     ctx.footnotes.quote_depth = prev_qdepth;
     ctx.footnotes.quote_reparse_depth = prev_rdepth;
     let inner_html = rendered?;
@@ -1760,7 +1665,6 @@ pub(super) fn render_block_sequence(
         events, i: 0, out: String::new(),
         html_state: super::html_block_state(buf, events, split_cols, &ctx.footnotes.ref_defs),
         is_quote: false,
-        pop_cursor: false,
     }, ctx)
 }
 
@@ -1768,14 +1672,13 @@ pub(super) fn run_seq_frames<'b, 'e>(
     buf: &super::ParseBuf<'_>, initial: SeqFrame<'b, 'e>, ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let saved_qdepth = ctx.footnotes.quote_depth;
-    let saved_cursor_depth = ctx.footnotes.cursor_depth();
     let res = (|| -> Result<String, ExportError> {
         let mut frames = vec![initial];
         loop {
             let (mut push, mut finish) = (None::<SeqFrame<'b, 'e>>, None::<String>);
             let split_cols = ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH;
             match frames.last_mut().unwrap() {
-                SeqFrame::Blocks { events, i, out, html_state, is_quote, pop_cursor } => {
+                SeqFrame::Blocks { events, i, out, html_state, is_quote } => {
                     let events = *events;
                     while *i < events.len() {
                         let old_i = *i;
@@ -1788,11 +1691,10 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             if let Some(html) = try_reparsed_quote(buf, events, old_i, end, ctx)? {
                                 out.push_str(&html);
                             } else {
-                                let pushed = ctx.footnotes.push_quote(1);
                                 let sub = &events[old_i + 1..end - 1];
                                 ctx.footnotes.quote_depth += 1;
                                 push = Some(SeqFrame::Blocks {
-                                    events: sub, i: 0, out: String::new(), is_quote: true, pop_cursor: pushed,
+                                    events: sub, i: 0, out: String::new(), is_quote: true,
                                     html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
                                 });
                                 break;
@@ -1800,11 +1702,9 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         } else if let Event::Start(Tag::List(start)) = events[old_i].0 {
                             let end = super::skip_event(events, old_i);
                             *i = end;
-                            let list_cursor = ctx.footnotes.take_list();
                             push = Some(SeqFrame::List {
                                 start, events: &events[old_i + 1..end - 1],
                                 i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
-                                list_cursor, item_ix: 0,
                             });
                             break;
                         } else {
@@ -1814,9 +1714,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         }
                     }
                     if push.is_none() {
-                        if *pop_cursor {
-                            ctx.footnotes.pop_cursor();
-                        }
                         let mut html = std::mem::take(out);
                         std::mem::take(html_state).close_all(&mut html);
                         if *is_quote {
@@ -1826,18 +1723,13 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         finish = Some(html);
                     }
                 }
-                SeqFrame::List { start, events, i, items_html, has_task, is_tight, list_cursor, item_ix } => {
+                SeqFrame::List { start, events, i, items_html, has_task, is_tight } => {
                     let events = *events;
                     while *i < events.len() {
                         if let Event::Start(Tag::Item) = events[*i].0 {
                             let end = super::skip_event(events, *i);
                             let inner = &events[*i + 1..end - 1];
                             *i = end;
-                            let cur_ix = *item_ix;
-                            *item_ix += 1;
-                            let item_blocks = list_cursor
-                                .as_ref()
-                                .and_then(|(_, items)| items.get(cur_ix).cloned());
                             let (mut task, mut empty_para_task, mut k) = (None, false, 0);
                             if let Some((Event::TaskListMarker(checked), _)) = inner.first() {
                                 task = Some(*checked); *has_task = true; k = 1;
@@ -1852,24 +1744,14 @@ pub(super) fn run_seq_frames<'b, 'e>(
                                 *is_tight = false;
                             }
                             let body = &inner[k..];
-                            let pushed = if let (Some((lp, _)), Some(blocks)) = (list_cursor.as_ref(), item_blocks) {
-                                ctx.footnotes.push_list_item(lp, cur_ix, blocks);
-                                true
-                            } else {
-                                false
-                            };
                             if *is_tight && !body.iter().any(|(e, _)| super::is_block_start(e)) {
                                 let (mut item_inner, mut dummy) = (String::new(), HtmlBlockState::default());
-                                let res = flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx);
-                                if pushed {
-                                    ctx.footnotes.pop_cursor();
-                                }
-                                res?;
+                                flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx)?;
                                 items_html.push(format_list_item(item_inner, task, empty_para_task));
                             } else {
                                 push = Some(SeqFrame::ListItem {
                                     body, m: 0, is_tight: *is_tight, task, empty_para_task,
-                                    item_buf: String::new(), loose_run: Vec::new(), pop_cursor: pushed,
+                                    item_buf: String::new(), loose_run: Vec::new(),
                                     html_state: super::html_block_state(buf, body, split_cols, &ctx.footnotes.ref_defs),
                                 });
                                 break;
@@ -1882,7 +1764,7 @@ pub(super) fn run_seq_frames<'b, 'e>(
                         finish = Some(format_list(*start, std::mem::take(items_html), *has_task));
                     }
                 }
-                SeqFrame::ListItem { body, m, is_tight, task, empty_para_task, item_buf, loose_run, pop_cursor, html_state } => {
+                SeqFrame::ListItem { body, m, is_tight, task, empty_para_task, item_buf, loose_run, html_state } => {
                     let body = *body;
                     while *m < body.len() {
                         let old_m = *m;
@@ -1904,11 +1786,10 @@ pub(super) fn run_seq_frames<'b, 'e>(
                                 if let Some(html) = try_reparsed_quote(buf, body, old_m, bend, ctx)? {
                                     item_buf.push_str(&html);
                                 } else {
-                                    let pushed = ctx.footnotes.push_quote(1);
                                     let sub = &body[old_m + 1..bend - 1];
                                     ctx.footnotes.quote_depth += 1;
                                     push = Some(SeqFrame::Blocks {
-                                        events: sub, i: 0, out: String::new(), is_quote: true, pop_cursor: pushed,
+                                        events: sub, i: 0, out: String::new(), is_quote: true,
                                         html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
                                     });
                                     break;
@@ -1916,11 +1797,9 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             } else if let Event::Start(Tag::List(sub_start)) = body[old_m].0 {
                                 let bend = super::skip_event(body, old_m);
                                 *m = bend;
-                                let list_cursor = ctx.footnotes.take_list();
                                 push = Some(SeqFrame::List {
                                     start: sub_start, events: &body[old_m + 1..bend - 1],
                                     i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
-                                    list_cursor, item_ix: 0,
                                 });
                                 break;
                             } else {
@@ -1939,9 +1818,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
                             flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
                             loose_run.clear();
                         }
-                        if *pop_cursor {
-                            ctx.footnotes.pop_cursor();
-                        }
                         let mut html = std::mem::take(item_buf);
                         std::mem::take(html_state).close_all(&mut html);
                         finish = Some(format_list_item(html, *task, *empty_para_task));
@@ -1958,7 +1834,6 @@ pub(super) fn run_seq_frames<'b, 'e>(
             }
         }
     })();
-    ctx.footnotes.truncate_cursors(saved_cursor_depth);
     ctx.footnotes.quote_depth = saved_qdepth;
     res
 }
@@ -2293,7 +2168,6 @@ impl HtmlBlockState {
         self.open.iter().any(|(name, _, live)| *live && name == target)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_tag(
         &mut self,
         closing: bool,
@@ -2406,7 +2280,6 @@ impl HtmlBlockState {
 
     /// Updates state and appends the sanitized form of a raw HTML tag (or
     /// escaped text when `raw` is not a tag) to `out`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_tag(
         &mut self,
         raw: &str,
@@ -2775,39 +2648,25 @@ pub(crate) enum FragmentResolution {
     Unresolved,
 }
 
-pub(crate) fn is_footnote_anchor_in_counts(ref_counts: &[usize], anchor: &str) -> bool {
-    if let Some(rest) = anchor.strip_prefix("fnref") {
-        let (n_s, occ) = match rest.split_once(':') {
-            Some((n, k)) => match k.parse::<usize>() {
-                Ok(k) => (n, k),
-                Err(_) => return false,
-            },
-            None => (rest, 0),
-        };
-        let Ok(n) = n_s.parse::<usize>() else { return false };
-        return n >= 1 && ref_counts.get(n - 1).is_some_and(|&cnt| occ < cnt);
-    }
-    if let Some(rest) = anchor.strip_prefix("fn") {
-        let Ok(n) = rest.parse::<usize>() else { return false };
-        return n >= 1 && n <= ref_counts.len();
-    }
-    false
-}
-
 pub(crate) fn resolve_exported_fragment(
-    html_targets: &ExportedTargets,
+    html_targets: &HtmlTargets,
     is_footnote: impl Fn(&str) -> bool,
     table: &crate::slug::HeadingTable,
     anchor: &str,
 ) -> FragmentResolution {
-    if let Some(id) = html_targets.id(anchor) {
-        return FragmentResolution::Exact(id.to_string());
+    match html_targets.spot(table, anchor) {
+        Some(Spot::Heading(h)) => return FragmentResolution::Exact(h.id.clone()),
+        Some(Spot::Element(place)) => return FragmentResolution::Exact(place.id.clone()),
+        None => {}
     }
     if is_footnote(anchor) {
         return FragmentResolution::Exact(anchor.to_string());
     }
     if let Some(h) = table.resolve(anchor) {
         return FragmentResolution::Exact(h.id.clone());
+    }
+    if let Some(place) = html_targets.by_old_name(anchor) {
+        return FragmentResolution::Exact(place.id.clone());
     }
     if table.is_ambiguous_legacy(anchor) {
         return FragmentResolution::Ambiguous;
@@ -2817,24 +2676,15 @@ pub(crate) fn resolve_exported_fragment(
 
 pub(super) fn render_columns(
     cols: &[(crate::columns::Column, Option<usize>)],
-    col_blocks: Option<(crate::edit::TextPath, Vec<Vec<crate::model::Block>>)>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut out = String::from("<div class=\"columns\">\n");
-    for (c, (col, col_line_base)) in cols.iter().enumerate() {
+    for (col, col_line_base) in cols {
         if let Some(w) = col.width {
             out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
         } else {
             out.push_str("<div class=\"column\">\n");
         }
-        let pushed = if let Some((base, vecs)) = col_blocks.as_ref()
-            && let Some(blocks) = vecs.get(c)
-        {
-            ctx.footnotes.push_column(base, c, blocks.clone());
-            true
-        } else {
-            false
-        };
         let prev_quote = ctx.footnotes.quote_depth;
         if prev_quote <= crate::quote::MAX_QUOTE_DEPTH {
             ctx.footnotes.quote_depth = 0;
@@ -2843,9 +2693,6 @@ pub(super) fn render_columns(
         let body = render_nested_markdown(&col.body, *col_line_base, ctx);
         ctx.footnotes.column_depth -= 1;
         ctx.footnotes.quote_depth = prev_quote;
-        if pushed {
-            ctx.footnotes.pop_cursor();
-        }
         out.push_str(&body?);
         out.push_str("</div>\n");
     }

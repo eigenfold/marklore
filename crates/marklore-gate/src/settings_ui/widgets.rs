@@ -73,7 +73,6 @@ pub(super) fn switch_widget(
 
 /// A switch whose click runs `on_toggle` (one per library folder on the AI
 /// page; `switch_widget` for a setting's own switch).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn switch_control(
     id: ElementId,
     transition_id: ElementId,
@@ -344,7 +343,6 @@ impl From<f32> for ButtonWidth {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn action_button(
     id: impl Into<ElementId>,
     focus_id: impl Into<String>,

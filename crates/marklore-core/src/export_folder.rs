@@ -13,10 +13,10 @@ use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportDestination,
     ExportError, FmTitleMode, FootnoteState, FormulaRenderer, FragmentResolution, HeadingEntry,
     LinkAction, MAX_EXPORT_BYTES, build_export_css, build_toc_with_title, collect_used_text,
-    escape_html, is_footnote_anchor_in_counts, render_markdown_body, render_properties_card,
+    escape_html, render_markdown_body, render_properties_card,
     render_properties_card_with_title_mode, resolve_exported_fragment, validate_css,
 };
-use crate::htmltarget::ExportedTargets;
+use crate::htmltarget::HtmlTargets;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
 use crate::linktarget::{LinkTarget, Place};
@@ -940,7 +940,6 @@ impl<'a> MediaSinkState<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_html_folder_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -971,6 +970,8 @@ pub(crate) fn stage_html_folder_with_assets(
     }
 
     let mut notes_meta: Vec<NoteMeta> = Vec::with_capacity(plan.note_count);
+    let mut note_footnotes: Vec<Option<crate::footnotes::FootnoteIndex>> =
+        Vec::with_capacity(plan.note_count);
     let mut in_set_notes: HashMap<String, usize> = HashMap::new();
     let mut note_seq = 0usize;
 
@@ -985,6 +986,7 @@ pub(crate) fn stage_html_folder_with_assets(
             pre.markdown = String::new();
             pre.prefix = String::new();
             pre.doc = None;
+            note_footnotes.push(pre.footnote_index.take());
             let idx = notes_meta.len();
             if let Some(ref p) = n.path {
                 in_set_notes.insert(path_key(p), idx);
@@ -1098,8 +1100,10 @@ pub(crate) fn stage_html_folder_with_assets(
             assets,
             heading_table: Some(Arc::clone(&meta.stub.heading_table)),
             body_line_base: crate::properties::front_lines(&markdown),
+            note_src: Some(&markdown),
             note_doc: Some(doc),
-            own_html_targets: ExportedTargets::default(),
+            footnote_index: note_footnotes[note_idx].take(),
+            own_html_targets: HtmlTargets::default(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
             left_out_images,
@@ -1221,12 +1225,13 @@ pub(crate) fn stage_html_folder_with_assets(
             let (front, rest_src) = (split_front(&idx_md), behind_front(&idx_md));
             let idx_doc = crate::Document::open(&idx_md);
             let idx_table = Arc::new(crate::slug::HeadingTable::from_doc_and_source(&idx_doc, &idx_md));
-            let idx_fn_counts: Vec<usize> = crate::footnotes::FootnoteIndex::build(&idx_doc)
+            let idx_fn_index = crate::footnotes::FootnoteIndex::build(&idx_doc);
+            let idx_fn_counts: Vec<u32> = idx_fn_index
                 .entries
                 .iter()
-                .map(|e| e.refs.len())
+                .map(|e| e.refs.len() as u32)
                 .collect();
-            let idx_html_targets = ExportedTargets::of(&idx_doc);
+            let idx_html_targets = HtmlTargets::of(&idx_doc);
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let link = LinkTarget::read(raw_href);
@@ -1238,7 +1243,7 @@ pub(crate) fn stage_html_folder_with_assets(
                     if !trimmed.is_empty()
                         && let FragmentResolution::Exact(id) = resolve_exported_fragment(
                             &idx_html_targets,
-                            |a| is_footnote_anchor_in_counts(&idx_fn_counts, a),
+                            |a| crate::footnotes::is_footnote_anchor(&idx_fn_counts, a),
                             &idx_table,
                             trimmed,
                         )
@@ -1288,8 +1293,10 @@ pub(crate) fn stage_html_folder_with_assets(
                 assets,
                 heading_table: Some(Arc::clone(&idx_table)),
                 body_line_base: crate::properties::front_lines(&idx_md),
+                note_src: Some(&idx_md),
                 note_doc: Some(idx_doc),
-                own_html_targets: ExportedTargets::default(),
+                footnote_index: Some(idx_fn_index),
+                own_html_targets: HtmlTargets::default(),
                 headings: Vec::new(),
                 warnings: std::mem::take(&mut warnings),
                 left_out_images,
@@ -1480,7 +1487,6 @@ pub(crate) fn stage_html_folder_with_assets(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_html_folder_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -1569,7 +1575,6 @@ pub fn export_multi_html_folder_with_assets(
     Ok(res)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn export_multi_html_zip_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,

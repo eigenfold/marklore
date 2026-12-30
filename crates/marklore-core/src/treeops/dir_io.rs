@@ -134,7 +134,6 @@ pub fn remove_dir_all_matching_identity(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn remove_dir_all_matching_identity_with(
     path: &Path,
     expected_id: &FileIdentity,
@@ -221,9 +220,12 @@ pub fn mark_hidden(path: &Path) -> io::Result<()> {
 
         let handle = fs_io::open_win_path_handle(path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         let mut info = std::mem::MaybeUninit::<fs_io::WinByHandleFileInfo>::uninit();
+        // SAFETY: `handle.0` is an open Win32 handle owned by `handle` for this call;
+        // `info` is a stack `MaybeUninit<WinByHandleFileInfo>` matching `BY_HANDLE_FILE_INFORMATION`.
         if unsafe { GetFileInformationByHandle(handle.0, info.as_mut_ptr()) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `GetFileInformationByHandle` returned non-zero and initialized all fields of `info`.
         let info = unsafe { info.assume_init() };
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "reparse point"));
@@ -235,6 +237,8 @@ pub fn mark_hidden(path: &Path) -> io::Result<()> {
             ChangeTime: 0,
             FileAttributes: (info.dwFileAttributes & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_HIDDEN,
         };
+        // SAFETY: `handle.0` is open with `FILE_WRITE_ATTRIBUTES`; `basic` is `#[repr(C)] FileBasicInfo`
+        // matching `FILE_BASIC_INFO` and passed with its exact byte size `size_of::<FileBasicInfo>()`.
         if unsafe {
             SetFileInformationByHandle(
                 handle.0,

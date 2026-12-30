@@ -51,6 +51,7 @@ pub(crate) enum RowRole {
     Header { navigable: bool },
     Prose { block_ix: usize },
     InlineInput,
+    Body,
     Passive,
 }
 
@@ -389,7 +390,6 @@ impl HierarchyList {
     }
 
     /// `resized`: every row was given another size since the list was last synced.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_variable_list(
         &mut self,
         list: &mut ListState,
@@ -878,7 +878,6 @@ pub(crate) fn rail_axis_x_px(anc_depth: usize) -> f32 {
     indent_px(anc_depth) + sidebar::STEP
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_twisty(
     twisty_id: SharedString,
     arrow_id: SharedString,
@@ -981,6 +980,16 @@ pub(crate) fn render_title(
         .into_any_element()
 }
 
+/// Hint shown when a link matches several names differing only in letter case.
+pub(crate) fn ambiguous_link_hint() -> &'static str {
+    marklore_core::i18n::t("请按文件名的实际大小写修改链接")
+}
+
+/// Entry title with the ambiguity hint appended.
+pub(crate) fn ambiguous_row_title(title: &str) -> String {
+    format!("{title} · {}", ambiguous_link_hint())
+}
+
 pub(crate) fn render_missing_tag(ui: crate::shell_style::UiScale, p: &Palette, cx: &App) -> AnyElement {
     let xs = ui.xs;
     div()
@@ -1024,7 +1033,6 @@ pub(crate) fn render_count(
 
 /// The row's piece of the line of each folder it is in, at rest. `guide` gets
 /// their places, and `foldguide::render_row_guides` lights them.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ancestor_rails(
     ancestor_rails: &[(usize, String)],
     guide: Option<&SlotGuide>,
@@ -1063,7 +1071,6 @@ pub(crate) fn render_ancestor_rails(
 }
 
 /// `below`: the page shows excerpts under its rows (see `row_height`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn row_shell(
     row_id: SharedString,
     group_name: SharedString,

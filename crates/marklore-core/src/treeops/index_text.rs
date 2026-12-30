@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backlinks::{SplitPath, join_split, split_str_path};
 use crate::i18n::t;
-use crate::index_list::{self, entry_of, escape_label};
+use crate::index_list::{self, FolderNames, escape_label};
 use crate::library;
 use crate::linktarget::{LinkTarget, has_drive};
 use super::*;
@@ -138,22 +138,23 @@ pub enum IndexEdit {
 /// folder under a note's.
 pub(super) fn edit_index_text(
     text: &str,
+    names: &FolderNames,
     name: &str,
     edit: &IndexEdit,
     is_folder: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let scan = index_list::scan_index(text);
     let entries = &scan.entries;
-    let from = entry_of(entries, name);
+    let from = names.entry_of(entries, name);
     let (to, place) = match edit {
         IndexEdit::Drop { target, place } => {
-            let to = entry_of(entries, target)?;
+            let to = names.entry_of(entries, target)?;
             if *place == DropPlace::Into && (is_folder(name) || is_folder(target)) {
                 return None;
             }
             (to, *place)
         }
-        IndexEdit::Outdent => return index_list::outdent_entry(text, from?).map(|edit| edit.text),
+        IndexEdit::Outdent => return scan.outdent(from?).map(|edit| edit.text),
         IndexEdit::Indent => {
             let from = from?;
             let to = index_list::beside_across_headings(&scan, from, true)?;
@@ -168,10 +169,10 @@ pub(super) fn edit_index_text(
         }
     };
     let edited = match from {
-        Some(from) => index_list::move_entry(text, from, to, place),
+        Some(from) => scan.move_to(from, to, place),
         None => {
             let folder = is_folder(name);
-            index_list::insert_entry(text, title_for(name, folder), &href_for(name, folder), Some(to), place)
+            scan.insert_at(title_for(name, folder), &href_for(name, folder), Some(to), place, None)
         }
     };
     edited.map(|edit| edit.text)
@@ -186,21 +187,38 @@ pub fn insert_entry(
     title: Option<&str>,
     under: Option<&str>,
 ) -> Option<String> {
-    let entries = index_list::scan_index(text).entries;
-    if entry_of(&entries, name).is_some() {
+    insert_entry_in(text, &FolderNames::default(), name, folder, title, under)
+}
+
+pub(super) fn insert_entry_in(
+    text: &str,
+    names: &FolderNames,
+    name: &str,
+    folder: bool,
+    title: Option<&str>,
+    under: Option<&str>,
+) -> Option<String> {
+    let scan = index_list::scan_index(text);
+    let entries = &scan.entries;
+    if names.entry_of(entries, name).is_some() {
         return None;
     }
     let target = match under {
-        Some(under) => Some(entry_of(&entries, under)?),
+        Some(under) => Some(names.entry_of(entries, under)?),
         None => None,
     };
     let title = title.unwrap_or_else(|| title_for(name, folder));
-    index_list::insert_entry(text, title, &href_for(name, folder), target, DropPlace::Into).map(|edit| edit.text)
+    scan.insert_at(title, &href_for(name, folder), target, DropPlace::Into, None).map(|edit| edit.text)
 }
 
 pub fn remove_entry(text: &str, name: &str) -> Option<String> {
-    let i = entry_of(&index_list::scan_index(text).entries, name)?;
-    index_list::remove_entry(text, i).map(|edit| edit.text)
+    remove_entry_in(text, &FolderNames::default(), name)
+}
+
+pub(super) fn remove_entry_in(text: &str, names: &FolderNames, name: &str) -> Option<String> {
+    let scan = index_list::scan_index(text);
+    let i = names.entry_of(&scan.entries, name)?;
+    scan.remove_at(i).map(|edit| edit.text)
 }
 
 pub(super) fn parent_split(sp: &SplitPath) -> SplitPath {
@@ -243,20 +261,22 @@ pub fn remove_entries_to(text: &str, index_file: &str, target: &str) -> Option<S
     let want_name = want.parts.last()?;
     let want_parent = parent_split(&want);
     let mut folders = Listings::default();
-    let entries = index_list::scan_index(text).entries;
-    let mut out = text.to_string();
-    for entry in entries.iter().rev() {
-        let Some(to) = entry.address.target.split(&note) else {
+    let mut scan = index_list::scan_index(text);
+    let mut out: Option<String> = None;
+    for i in (0..scan.entries.len()).rev() {
+        let Some(to) = scan.entries[i].address.target.split(&note) else {
             continue;
         };
         if to.parts.last() == Some(want_name)
             && same_missing_parent(&mut folders, &parent_split(&to), &want_parent)
-            && let Some(edit) = index_list::remove_entry(&out, entry.index)
         {
-            out = edit.text;
+            if let Some(next) = out.take() {
+                scan = index_list::scan_index(&next);
+            }
+            out = Some(scan.remove_at(i)?.text);
         }
     }
-    (out != text).then_some(out)
+    out
 }
 
 /// `text` with the `(from, to, insert)` edits, sorted by `from`, applied;
@@ -415,22 +435,43 @@ pub struct SubtreeItem {
 /// What `name` stands for in the index with what is listed under it, each
 /// child once.
 pub fn subtree_of(text: &str, name: &str) -> Vec<SubtreeItem> {
-    let scan = index_list::scan_index(text);
-    let Some(i) = entry_of(&scan.entries, name) else {
+    subtree_in(&index_list::scan_index(text), &FolderNames::default(), None, name)
+}
+
+pub(super) fn subtree_in(
+    scan: &index_list::IndexScan,
+    names: &FolderNames,
+    disk_names: Option<&[String]>,
+    name: &str,
+) -> Vec<SubtreeItem> {
+    let Some(i) = names.entry_of(&scan.entries, name) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut name_of: HashMap<usize, String> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for entry in &scan.entries[i..=index_list::last_under(&scan, i)] {
-        let Some(name) = &entry.name else { continue };
-        if !seen.insert(name.to_lowercase()) {
-            continue;
-        }
+    let mut seen_disk: HashSet<usize> = HashSet::new();
+    let mut seen_name: HashSet<String> = HashSet::new();
+    for entry in &scan.entries[i..=index_list::last_under(scan, i)] {
+        let Some(entry_name) = &entry.name else { continue };
+        let resolved = match disk_names {
+            Some(disk) => {
+                let Some(idx) = names.find(entry_name) else { continue };
+                if !seen_disk.insert(idx) {
+                    continue;
+                }
+                disk[idx].clone()
+            }
+            None => {
+                if !seen_name.insert(entry_name.to_lowercase()) {
+                    continue;
+                }
+                entry_name.clone()
+            }
+        };
         let parent = std::iter::successors(entry.parent, |&up| scan.entries[up].parent)
             .find_map(|up| name_of.get(&up).cloned());
-        name_of.insert(entry.index, name.clone());
-        out.push(SubtreeItem { name: name.clone(), title: entry.title.clone(), parent });
+        name_of.insert(entry.index, resolved.clone());
+        out.push(SubtreeItem { name: resolved, title: entry.title.clone(), parent });
     }
     out
 }

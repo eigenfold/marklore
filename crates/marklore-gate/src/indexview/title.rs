@@ -20,7 +20,7 @@ enum Phase {
 }
 
 struct Place {
-    scan: Rc<IndexScan>,
+    scan: Arc<IndexScan>,
     index: usize,
 }
 
@@ -46,7 +46,7 @@ pub(super) enum Submission {
 impl TitleEditState {
     pub(super) fn open(
         input: Entity<FindInput>,
-        scan: Rc<IndexScan>,
+        scan: Arc<IndexScan>,
         index: usize,
         kind: RowKind,
         left: [Subscription; 2],
@@ -136,7 +136,7 @@ impl TitleEditState {
     /// False lets the editor drop an untouched field whose row went away.
     pub(crate) fn relocate(
         &mut self,
-        scan: Option<&Rc<IndexScan>>,
+        scan: Option<&Arc<IndexScan>>,
         edit: Option<(&str, Option<&index_list::TextChange>)>,
     ) -> bool {
         self.row = scan.and_then(|now| {
@@ -150,7 +150,7 @@ impl TitleEditState {
         self.listed() || self.has_change()
     }
 
-    pub(crate) fn follow_rename(&mut self, now: &Rc<IndexScan>, rename: &RenameFollow<'_>) {
+    pub(crate) fn follow_rename(&mut self, now: &Arc<IndexScan>, rename: &RenameFollow<'_>) {
         let index = self.place_in(now).or_else(|| {
             index_list::same_entry_after_rename(
                 &self.last.scan,
@@ -174,12 +174,7 @@ impl TitleEditState {
         let Some(ix) = ed.index_view.as_ref().filter(|_| ed.is_index_view() && self.listed()) else {
             return held();
         };
-        let text = ed.written_text();
-        let now = if self.last.scan.source == text {
-            self.last.scan.clone()
-        } else {
-            Rc::new(index_list::scan_index(&text))
-        };
+        let now = actions::current_scan(ed);
         let Some(at) = self.place_in(&now) else { return held() };
         let entry = &now.entries[at];
         let folder = ix.folder.as_ref();
@@ -196,7 +191,7 @@ impl TitleEditState {
                 Submission::Held(marklore_core::i18n::t("目录正在更新，请稍后再试。")),
             RenameAction::RenameNote { folder, old_name, shown } =>
                 Submission::Rename { folder, old_name, shown, next, line: entry.line },
-            RenameAction::EditLabel => match index_list::retitle_entry(&text, at, &next) {
+            RenameAction::EditLabel => match now.retitle(at, &next) {
                 Some(edit) => Submission::Label(edit, entry.line),
                 None => Submission::Nothing,
             },

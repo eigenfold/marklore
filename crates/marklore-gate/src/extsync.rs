@@ -594,7 +594,7 @@ pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> boo
 pub fn uncovered_targets<'a>(
     want: &BTreeSet<(PathBuf, bool)>,
     reports_hidden: bool,
-    targets: impl Iterator<Item = (&'a Path, TargetRule, bool, u64, bool)>,
+    targets: impl Iterator<Item = (&'a Path, TargetRule, Option<bool>, u64, bool)>,
 ) -> BTreeMap<(PathBuf, TargetRule), TargetExpect> {
     let watched: Vec<(String, bool)> = want.iter().map(|(w, recursive)| (watch_key(w), *recursive)).collect();
     let mut out: BTreeMap<(PathBuf, TargetRule), TargetExpect> = BTreeMap::new();
@@ -914,7 +914,7 @@ impl Shell {
             .collect();
         tabs.extend(self.nav_history.paths().into_iter().map(|p| (p, false, Vec::new())));
         let mut want = desired_disk_watches(&roots, &tabs);
-        let index_targets: Vec<(PathBuf, TargetRule, bool, u64, bool)> = self
+        let index_targets: Vec<(PathBuf, TargetRule, Option<bool>, u64, bool)> = self
             .tabs
             .iter()
             .filter_map(|t| t.editor())
@@ -933,7 +933,7 @@ impl Shell {
                     .map(|f| (f, false)),
             );
         }
-        let all_targets: Vec<(&Path, TargetRule, bool, u64, bool)> = index_targets
+        let all_targets: Vec<(&Path, TargetRule, Option<bool>, u64, bool)> = index_targets
             .iter()
             .map(|(p, rule, was, obs_gen, via)| (p.as_path(), rule.clone(), *was, *obs_gen, *via))
             .chain(
@@ -1661,7 +1661,7 @@ impl Shell {
     /// "另存我的副本": opens Save As prefilled with the note's folder and name,
     /// as Electron's `save(true, doc)` (`src/document-sync.js:187-189`).
     pub(crate) fn conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_l3_modal(cx) || self.tree_dialog.is_some() {
+        if self.blocks_shell_keys(cx) {
             return;
         }
         let Some(ix) = self.active else { return };
@@ -2424,7 +2424,7 @@ mod tests {
         for reports_hidden in [true, false] {
             let polled = uncovered_targets(
                 &want, reports_hidden,
-                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
+                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, Some(*was), 1, false)),
             );
             let expected: &[(&str, bool)] = if reports_hidden {
                 &[
@@ -2617,27 +2617,27 @@ mod tests {
         let polled = uncovered_targets(
             &want, true,
             [
-                (p.as_path(), TargetRule::Badge, false, 1, false),
-                (p.as_path(), TargetRule::Badge, true, 2, false),
+                (p.as_path(), TargetRule::Badge, Some(false), 1, false),
+                (p.as_path(), TargetRule::Badge, Some(true), 2, false),
             ]
             .into_iter(),
         );
         let mut known = HashMap::new();
         assert_eq!(
-            crate::watch::target_changes(&mut known, &polled, |_, _| (true, false)),
+            crate::watch::target_changes(&mut known, &polled, |_, _| (Some(true), false)),
             vec![crate::watch::Change { path: p.clone(), action: Action::Added }]
         );
         let polled_rev = uncovered_targets(
             &want, true,
             [
-                (p.as_path(), TargetRule::Badge, true, 1, false),
-                (p.as_path(), TargetRule::Badge, false, 2, false),
+                (p.as_path(), TargetRule::Badge, Some(true), 1, false),
+                (p.as_path(), TargetRule::Badge, Some(false), 2, false),
             ]
             .into_iter(),
         );
         let mut known_rev = HashMap::new();
         assert_eq!(
-            crate::watch::target_changes(&mut known_rev, &polled_rev, |_, _| (false, false)),
+            crate::watch::target_changes(&mut known_rev, &polled_rev, |_, _| (Some(false), false)),
             vec![crate::watch::Change { path: p, action: Action::Removed }]
         );
     }
@@ -3001,8 +3001,8 @@ mod tests {
         let polled = uncovered_targets(
             &want, true,
             [
-                (via.as_path(), rule.clone(), true, 1, true),
-                (normal.as_path(), rule.clone(), true, 1, false),
+                (via.as_path(), rule.clone(), Some(true), 1, true),
+                (normal.as_path(), rule.clone(), Some(true), 1, false),
             ]
             .into_iter(),
         );

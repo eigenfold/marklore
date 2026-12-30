@@ -223,8 +223,7 @@ pub struct Editor {
     pub(crate) prop_key_input: Entity<crate::find::FindInput>,
     pub(crate) prop_value_input: Entity<crate::find::FindInput>,
     pub(crate) modal_dialog: Option<crate::dialog::ModalDialog>,
-    /// Still `pub(crate)` because `export_ui.rs` and `tabbar_ext.rs` (other branches) write it directly.
-    pub(crate) shell_modal_open: bool,
+    shell_modal_open: bool,
     pub(crate) chrome_insets: Rc<std::cell::Cell<crate::shell_style::ChromeInsets>>,
     pub(crate) note_top_inset: Pixels,
     pub(crate) dialog_focus: crate::dialog::DialogFocus,
@@ -439,7 +438,7 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let undo = crate::undo::UndoLog::with_fresh_doc(&doc, diff_offsets.is_none(), 1);
+        let undo = crate::undo::UndoLog::with_doc(&doc, 1);
         let mut ed = Editor {
             doc,
             file,
@@ -621,7 +620,7 @@ impl Editor {
             self.anchor = None;
             self.editable = self.rich_active();
             self.bump_rev();
-            self.undo.init_shadow(&self.doc, true, self.doc_rev);
+            self.undo.init_shadow(&self.doc, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
             self.reconcile_title_edit_after_replace(cx);
@@ -704,7 +703,7 @@ impl Editor {
         if from_source {
             self.undo.follow_rev(prev_rev, self.doc_rev);
         }
-        self.undo.init_shadow(&self.doc, true, self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc_rev);
         if self.is_diff() || self.modes.verbatim.is_some() {
             self.refresh_dirty(text);
         } else {
@@ -818,23 +817,23 @@ impl Editor {
         cx.emit(event);
     }
 
-    pub(crate) fn set_shell_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.shell_modal_open = open;
-        cx.notify();
+    pub(crate) fn shell_modal_open(&self) -> bool { self.shell_modal_open }
+
+    pub(crate) fn sync_shell_modal(&mut self, open: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if open && !self.shell_modal_open && let Some(window) = window {
+            self.leave_tab(window, cx);
+        }
+        if self.shell_modal_open != open {
+            self.shell_modal_open = open;
+            cx.notify();
+        }
     }
 
-    pub(crate) fn begin_shell_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_tab(window, cx);
-        self.shell_modal_open = true;
-        cx.notify();
+    pub(crate) fn has_own_l3_modal(&self) -> bool {
+        self.modal_dialog.is_some() || self.backlinks.repair_dialog.is_some() || self.diagram_viewer.is_some()
     }
 
-    pub(crate) fn has_l3_modal(&self) -> bool {
-        self.shell_modal_open
-            || self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.toolbar.form.is_some()
-    }
+    pub(crate) fn has_l3_modal(&self) -> bool { self.shell_modal_open || self.has_own_l3_modal() }
 
     pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
@@ -1556,7 +1555,6 @@ fn clamp_scroll_offset(block: usize, offset_y: f32, item_count: usize) -> Option
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn can_undo_or_redo(can_format: bool, is_read: bool, rich_ok: bool, rich_blocked: bool, is_diff: bool, is_index_view: bool, is_generated_index: bool, raw_top: bool, marked: bool) -> bool {
     if marked || (is_diff && is_read) || is_generated_index { return false; }
     if is_read && (!rich_ok || rich_blocked) && !is_index_view && !raw_top { return false; }
@@ -1648,7 +1646,6 @@ impl Editor {
         self.click_at(caret, false, shift, window.modifiers().alt, count, formula, None, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn click_at(
         &mut self,
         caret: Caret,
@@ -2173,7 +2170,7 @@ impl Editor {
             field.retry(cx);
         }
         if let Some(f) = follow && self.is_index_view() {
-            let scan = std::rc::Rc::new(marklore_core::index_list::scan_index(&self.written_text()));
+            let scan = crate::indexview::current_scan(self);
             if let Some(field) = self.index_title.as_mut() {
                 field.follow_rename(&scan, &f);
             }
@@ -2183,7 +2180,7 @@ impl Editor {
 
     pub(crate) fn relocate_title(
         &mut self,
-        scan: Option<&std::rc::Rc<marklore_core::index_list::IndexScan>>,
+        scan: Option<&std::sync::Arc<marklore_core::index_list::IndexScan>>,
         edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
         cx: &mut Context<Self>,
     ) {
@@ -2347,7 +2344,7 @@ impl Editor {
         }
         self.set_dirty(dirty);
         self.bump_rev();
-        self.undo.init_shadow(&self.doc, self.diff_offsets.is_none(), self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc_rev);
         self.active = None;
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();

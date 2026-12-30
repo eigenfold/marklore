@@ -205,7 +205,13 @@ mod suite {
         use DropPlace::{After, Before, Into};
         let index = "# Section\n\n<!-- Order -->\n\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n    - [Deeper](深入.md)\n- [Topics](Topics/_目录.md)\n- [Last](Last.md)\n";
         let drop = |text, name, target: &str, place| {
-            edit_index_text(text, name, &IndexEdit::Drop { target: target.into(), place }, |n| n == "Topics")
+            edit_index_text(
+                text,
+                &crate::index_list::FolderNames::default(),
+                name,
+                &IndexEdit::Drop { target: target.into(), place },
+                |n| n == "Topics",
+            )
         };
         assert_eq!(drop(index, "Intro.md", "Last.md", After).unwrap(),
             "# Section\n\n<!-- Order -->\n\n- [Topics](Topics/_目录.md)\n- [Last](Last.md)\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n    - [Deeper](深入.md)\n");
@@ -228,7 +234,7 @@ mod suite {
     #[test]
     fn tree_keyboard_edits_match_electron() {
         let index = "- [a](a.md)\n  - [a1](a1.md)\n- [b](b.md)\n  - [b1](b1.md)\n- [c](c.md)\n";
-        let edit = |name, op| edit_index_text(index, name, &op, |_| false);
+        let edit = |name, op| edit_index_text(index, &crate::index_list::FolderNames::default(), name, &op, |_| false);
         assert_eq!(edit("b.md", IndexEdit::Indent).unwrap(),
             "- [a](a.md)\n  - [a1](a1.md)\n  - [b](b.md)\n    - [b1](b1.md)\n- [c](c.md)\n");
         assert_eq!(edit("a1.md", IndexEdit::Outdent).unwrap(),
@@ -241,7 +247,7 @@ mod suite {
         assert_eq!(edit("c.md", IndexEdit::Shift { up: false }), None);
         let folders = "- [Sub](Sub/)\n- [n](n.md)\n- [Box](Box)\n- [m](m.md)\n";
         for name in ["n.md", "Box", "m.md"] {
-            assert_eq!(edit_index_text(folders, name, &IndexEdit::Indent, |n| n == "Box"), None);
+            assert_eq!(edit_index_text(folders, &crate::index_list::FolderNames::default(), name, &IndexEdit::Indent, |n| n == "Box"), None);
         }
     }
 
@@ -658,7 +664,7 @@ mod suite {
         let missing = |text: &str| -> Vec<(String, PathBuf)> {
             let links = library::index_links(&dir, &index, text);
             let found = missing_index_entries(&dir, &index, text);
-            let gone: Vec<_> = links.into_iter().filter(|link| !link.present).map(|link| link.target).collect();
+            let gone: Vec<_> = links.into_iter().filter(|link| link.present == Some(false)).map(|link| link.target).collect();
             assert_eq!(gone, found.iter().map(|entry| entry.target.clone()).collect::<Vec<_>>());
             found.into_iter().map(|entry| (entry.title, entry.target)).collect()
         };
@@ -1566,6 +1572,64 @@ mod suite {
         let conflict = apply_draft_patch_preserving_edits(conflict_live, &patch);
         assert!(conflict.skipped_conflicts > 0);
         assert!(conflict.text.contains("Custom.md"));
+    }
+
+    #[test]
+    fn moving_an_item_transfers_its_body_and_only_the_chosen_children() {
+        let dir = temp_dir("move-whole-item").canonicalize().unwrap();
+        for (case, children, target, left, right) in [
+            ("duplicate", true, "- [A](A.md)",
+             "- [A](Sub/A.md) tail\n  note\n  ![map](map.png)\n  ~~~\n  \tcmd\n  ~~~\n  - [C](Sub/C.md)\n    child\n- [B](B.md)",
+             "- [A](A.md)"),
+            ("all", true, "- [D](D.md)", "- [B](B.md)",
+             "- [D](D.md)\n- [A](A.md) tail\n  note\n  ![map](../map.png)\n  ~~~\n  \tcmd\n  ~~~\n  - [C](C.md)\n    child"),
+            ("alone", false, "- [D](D.md)", "- [C](C.md)\n  child\n- [B](B.md)",
+             "- [D](D.md)\n- [A](A.md) tail\n  note\n  ![map](../map.png)\n  ~~~\n  \tcmd\n  ~~~"),
+            ("already", true, "- [C](C.md)", "- [C](Sub/C.md)\n  child\n- [B](B.md)",
+             "- [C](C.md)\n- [A](A.md) tail\n  note\n  ![map](../map.png)\n  ~~~\n  \tcmd\n  ~~~"),
+        ] {
+            let root = dir.join(case);
+            let before = "- [A](A.md) tail\n  note\n  ![map](map.png)\n  ~~~\n  \tcmd\n  ~~~\n  - [C](C.md)\n    child\n- [B](B.md)";
+            let before = before.replace('\n', "\r\n");
+            write_tree(&root, &[("A.md", "# A"), ("C.md", "# C"), ("SUMMARY.md", &before), ("Sub/SUMMARY.md", target)]);
+            let backups = dir.join("backups");
+            let drafts = HashMap::new();
+            let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let check = |a: &str, b: &str| {
+                assert_eq!(fs::read(root.join("SUMMARY.md")).unwrap(), a.as_bytes(), "{case}");
+                assert_eq!(fs::read(root.join("Sub/SUMMARY.md")).unwrap(), b.as_bytes(), "{case}");
+            };
+            let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+            let apply = || execute_library_move_with_undo(scope, &plan, children, false, &drafts, &backups, None).unwrap();
+            let moved = apply();
+            check(&left.replace('\n', "\r\n"), right);
+            let (_, skipped) = test_undo(&moved.undo.unwrap(), &drafts, &backups).unwrap();
+            assert!(skipped.is_empty());
+            check(&before, target);
+            let again = apply();
+            assert!(again.failed.is_empty());
+            check(&left.replace('\n', "\r\n"), right);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn moving_to_an_unindexed_folder_keeps_the_body_and_updates_the_listing() {
+        let dir = temp_dir("move-unindexed").canonicalize().unwrap();
+        let root = dir.join("lib");
+        let before = "- [A](A.md)\r\n  note\r\n  ![picture](img.png)";
+        write_tree(&root, &[("A.md", "# A"), ("SUMMARY.md", before), ("Sub/", "")]);
+        let backups = dir.join("backups");
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+        let moved = execute_library_move_with_undo(scope, &plan, false, false, &drafts, &backups, None).unwrap();
+        let index = root.join("SUMMARY.md");
+        assert_eq!(fs::read_to_string(&index).unwrap(), "- [A](Sub/A.md)\r\n  note\r\n  ![picture](img.png)");
+        let (_, skipped) = test_undo(&moved.undo.unwrap(), &drafts, &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(fs::read(&index).unwrap(), before.as_bytes());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4909,6 +4973,7 @@ mod suite {
         fs::write(&aside, "saved\n").unwrap();
         let mut drift = WriteDrift {
             file: "Note.md".to_string(),
+            reason: None,
             report: RollbackReport::default(),
             rolled_back_ids: Vec::new(),
             remaining_writes: Vec::new(),
@@ -5100,6 +5165,7 @@ mod suite {
         };
         let mut drift = WriteDrift {
             file: "Ref.md".to_string(),
+            reason: None,
             report: RollbackReport::default(),
             rolled_back_ids: Vec::new(),
             remaining_writes: vec![rec],
@@ -5466,6 +5532,7 @@ mod suite {
         let writable = File::create(undo_dir.join("probe")).is_ok() || fs::OpenOptions::new().write(true).open(&lmp).is_ok();
         let mut drift = WriteDrift {
             file: "Ref.md".to_string(),
+            reason: None,
             report: RollbackReport::default(),
             rolled_back_ids: Vec::new(),
             remaining_writes: Vec::new(),
@@ -6060,9 +6127,9 @@ mod suite {
             alt_missing.to_string_lossy().replace('\\', "/")
         );
         // `resolve_path_on_disk_in` resolves `dir/sub` to `dir/Sub` when only
-        // `Sub` exists, so `checked_targets` and `remove_entries_to` deduplicate
+        // `Sub` exists, so `checked_targets_in` and `remove_entries_to` deduplicate
         // `gone.md` while keeping `Gone.md` distinct on both Linux and Windows.
-        let targets = checked_targets(&sub, &index, &text);
+        let targets = checked_targets_in(&mut Listings::default(), &sub, &index, &scan_index(&text));
         assert_eq!(targets.len(), 2, "{targets:?}");
         assert_eq!(
             remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
@@ -6072,7 +6139,7 @@ mod suite {
         // keep their missing `gone.md` entries separate.
         match fs::create_dir(dir.join("sub")) {
             Ok(()) => {
-                let distinct = checked_targets(&sub, &index, &text);
+                let distinct = checked_targets_in(&mut Listings::default(), &sub, &index, &scan_index(&text));
                 assert_eq!(distinct.len(), 3, "{distinct:?}");
                 assert_eq!(
                     remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
@@ -6141,7 +6208,14 @@ mod suite {
                     assert_eq!(missing.len(), 1, "{missing:?}");
                     assert_eq!(missing[0].name, "missing.md");
                     let links = library::index_links(&dir, &index, text);
-                    assert_eq!(links.iter().filter(|l| !l.present).count(), 1, "{links:?}");
+                    assert_eq!(links.iter().filter(|l| l.present == Some(false)).count(), 1, "{links:?}");
+                    assert_eq!(links.len(), 2);
+                    assert_eq!(links[0].present, None);
+                    assert_eq!(links[0].target, dir.join("a.MD"));
+                    fs::remove_file(&upper).unwrap();
+                    assert_eq!(library::badge_presence_in(&mut Listings::default(), &links[0].target), Some(true));
+                    fs::remove_file(&lower).unwrap();
+                    assert_eq!(library::badge_presence_in(&mut Listings::default(), &links[0].target), Some(false));
                 }
             }
             Err(e) => panic!("write lower failed: {e}"),
@@ -6209,5 +6283,291 @@ mod suite {
             assert!(named.starts_with(front) && named.ends_with(&kept), "{note:?}: {named:?}");
             assert_eq!(leading_heading(&named).map(|h| h.title).as_deref(), Some("New"), "{named:?}");
         }
+    }
+
+    #[test]
+    fn moving_parent_alone_keeps_blank_lines_between_staying_children() {
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-move-blank-children-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        let drafts = HashMap::new();
+        for eol in ["\n", "\r\n"] {
+            for last in ["", eol] {
+                let tag = format!("{}-{}", if eol == "\n" { "lf" } else { "crlf" }, if last.is_empty() { "noeol" } else { "eol" });
+                // Case 1: blank line between two staying children stays with them.
+                let root = dir.join(format!("between-{tag}"));
+                let before = format!("- [A](A.md){eol}  - [B](B.md){eol}{eol}  - [C](C.md){last}");
+                // Two lines, so that the page itself says which line end it uses.
+                let target = format!("- [E](E.md){eol}- [D](D.md){last}");
+                write_tree(&root, &[("A.md", "# A"), ("B.md", "# B"), ("C.md", "# C"), ("SUMMARY.md", &before), ("Sub/SUMMARY.md", &target)]);
+                let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+                let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+                let moved = execute_library_move_with_undo(scope, &plan, false, false, &drafts, &backups, None).unwrap();
+                let want_left = format!("- [B](B.md){eol}{eol}- [C](C.md){last}");
+                let want_right = format!("- [E](E.md){eol}- [D](D.md){eol}- [A](A.md){last}");
+                assert_eq!(fs::read(root.join("SUMMARY.md")).unwrap(), want_left.as_bytes(), "between left {tag}");
+                assert_eq!(fs::read(root.join("Sub/SUMMARY.md")).unwrap(), want_right.as_bytes(), "between right {tag}");
+                let (_, skipped) = test_undo(&moved.undo.unwrap(), &drafts, &backups).unwrap();
+                assert!(skipped.is_empty(), "between undo {tag}");
+                assert_eq!(fs::read(root.join("SUMMARY.md")).unwrap(), before.as_bytes(), "between restored left {tag}");
+                assert_eq!(fs::read(root.join("Sub/SUMMARY.md")).unwrap(), target.as_bytes(), "between restored right {tag}");
+
+                // Case 2: blank line before the first staying child leaves no stray blank on either page.
+                let root2 = dir.join(format!("before-first-{tag}"));
+                let before2 = format!("- [A](A.md){eol}{eol}  - [B](B.md){last}");
+                write_tree(&root2, &[("A.md", "# A"), ("B.md", "# B"), ("SUMMARY.md", &before2), ("Sub/SUMMARY.md", &target)]);
+                let scope2 = LinkScope { roots: std::slice::from_ref(&root2), excluded: &[] };
+                let plan2 = plan_library_move(&root2, &root2.join("A.md"), &root2.join("Sub"), &drafts, scope2).unwrap();
+                let moved2 = execute_library_move_with_undo(scope2, &plan2, false, false, &drafts, &backups, None).unwrap();
+                let want_left2 = format!("- [B](B.md){last}");
+                assert_eq!(fs::read(root2.join("SUMMARY.md")).unwrap(), want_left2.as_bytes(), "first left {tag}");
+                assert_eq!(fs::read(root2.join("Sub/SUMMARY.md")).unwrap(), want_right.as_bytes(), "first right {tag}");
+                let (_, skipped2) = test_undo(&moved2.undo.unwrap(), &drafts, &backups).unwrap();
+                assert!(skipped2.is_empty(), "first undo {tag}");
+                assert_eq!(fs::read(root2.join("SUMMARY.md")).unwrap(), before2.as_bytes(), "first restored left {tag}");
+                assert_eq!(fs::read(root2.join("Sub/SUMMARY.md")).unwrap(), target.as_bytes(), "first restored right {tag}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transfer_entry_distinguishes_case_names_on_both_pages() {
+        use crate::index_list::{FolderNames, transfer_entry};
+        // Destination page has `a.md` on disk and in its index; moving `A.md` must still transfer.
+        let src_text = "- [upper](A.md)\n  - [child](B.md)\n";
+        let dest_text = "- [lower](a.md)\n";
+        let src = scan_index(src_text);
+        let dest = scan_index(dest_text);
+        let src_names = FolderNames::new(["A.md", "B.md"]);
+        let dest_names = FolderNames::new(["a.md", "A.md"]);
+        let moving = HashMap::from([(0usize, "A.md")]);
+        let (left, right) = transfer_entry(&src, &dest, 0, &src_names, &moving, &dest_names, &[], |_, _| None)
+            .expect("A.md must not be treated as duplicate of a.md");
+        assert_eq!(left, "- [child](B.md)\n");
+        assert_eq!(right, "- [lower](a.md)\n- [upper](A.md)\n");
+
+        // Source page with ambiguous spelling `a.MD` when both `A.md` and `a.md` exist must not match `A.md`.
+        let amb_names = FolderNames::new(["A.md", "a.md"]);
+        assert_eq!(amb_names.entry_of(&scan_index("- [ambig](a.MD)\n").entries, "A.md"), None);
+    }
+
+    #[test]
+    fn moving_with_case_distinct_names_uses_folder_names_on_both_pages() {
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-move-case-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probeA.md"), "1").unwrap();
+        let case_sensitive = File::create_new(dir.join("probea.md")).is_ok();
+        if !case_sensitive {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let backups = dir.join("backups");
+        let drafts = HashMap::new();
+
+        // Page reached: `Sub` has `a.md` listed; moving `A.md` transfers its entry instead of dropping it.
+        let r1 = dir.join("dest");
+        write_tree(&r1, &[
+            ("A.md", "# Upper"),
+            ("SUMMARY.md", "- [Upper](A.md)\n- [Keep](K.md)\n"),
+            ("K.md", "# K"),
+            ("Sub/a.md", "# Lower"),
+            ("Sub/SUMMARY.md", "- [Lower](a.md)\n"),
+        ]);
+        let scope1 = LinkScope { roots: std::slice::from_ref(&r1), excluded: &[] };
+        let plan1 = plan_library_move(&r1, &r1.join("A.md"), &r1.join("Sub"), &drafts, scope1).unwrap();
+        execute_library_move_with_undo(scope1, &plan1, false, false, &drafts, &backups, None).unwrap();
+        assert_eq!(fs::read_to_string(r1.join("SUMMARY.md")).unwrap(), "- [Keep](K.md)\n");
+        assert_eq!(fs::read_to_string(r1.join("Sub/SUMMARY.md")).unwrap(), "- [Lower](a.md)\n- [Upper](A.md)\n");
+
+        // Page left: `A.md` and `a.md` both exist and index writes ambiguous `a.MD`.
+        let r2 = dir.join("src");
+        write_tree(&r2, &[
+            ("A.md", "# Upper"),
+            ("a.md", "# Lower"),
+            ("B.md", "# B"),
+            ("SUMMARY.md", "- [Ambig](a.MD)\n  - [B](B.md)\n"),
+            ("Sub/SUMMARY.md", "- [D](D.md)\n"),
+        ]);
+        let scope2 = LinkScope { roots: std::slice::from_ref(&r2), excluded: &[] };
+        let plan2 = plan_library_move(&r2, &r2.join("A.md"), &r2.join("Sub"), &drafts, scope2).unwrap();
+        assert!(plan2.children.is_empty(), "ambiguous entry must not adopt B.md as child of A.md");
+        execute_library_move_with_undo(scope2, &plan2, true, false, &drafts, &backups, None).unwrap();
+        assert_eq!(fs::read_to_string(r2.join("SUMMARY.md")).unwrap(), "- [Ambig](a.MD)\n  - [B](B.md)\n");
+        assert_eq!(fs::read_to_string(r2.join("Sub/SUMMARY.md")).unwrap(), "- [D](D.md)\n- [A](A.md)\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_io_error_on_second_index_rolls_back_and_names_the_error() {
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-move-second-index-io-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let from_text = "- [A](A.md)\n- [B](B.md)\n";
+        let to_text = "- [D](D.md)\n";
+        write_tree(&root, &[
+            ("A.md", "# A\n"),
+            ("B.md", "# B\n"),
+            ("SUMMARY.md", from_text),
+            ("Sub/SUMMARY.md", to_text),
+        ]);
+        let lmp = dir.join("last-move.txt");
+        fs::write(&lmp, "previous-undo").unwrap();
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+        let mut second_path: Option<PathBuf> = None;
+        let err = execute_library_move_inner(
+            scope,
+            &plan,
+            false,
+            false,
+            &drafts,
+            &backups,
+            Some(&lmp),
+            |idx, path| {
+                if idx == 1 {
+                    second_path = Some(path.to_path_buf());
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o000));
+                    }
+                    #[cfg(windows)]
+                    {
+                        let mut perms = fs::metadata(path).unwrap().permissions();
+                        perms.set_readonly(true);
+                        let _ = fs::set_permissions(path, perms);
+                    }
+                }
+            },
+        );
+        if let Some(p) = &second_path {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+            }
+            #[cfg(windows)]
+            {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(p, perms);
+            }
+        }
+        let Ok(err) = err.map_or_else(Ok, |_| Err(())) else {
+            // Running with privileges that bypass the permission restriction (e.g. root).
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let msg = err.to_string();
+        assert!(matches!(err, BatchError::Failed(_)), "expected Failed, got: {msg}");
+        assert!(msg.contains("SUMMARY.md"), "expected index name in error, got: {msg}");
+        assert!(!msg.contains("刚被修改") && !msg.contains("文件在写入前变化"), "unexpected drift message: {msg}");
+        assert!(root.join("A.md").exists());
+        assert!(!root.join("Sub/A.md").exists());
+        assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), from_text);
+        assert_eq!(fs::read_to_string(root.join("Sub/SUMMARY.md")).unwrap(), to_text);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn together_io_error_reports_reason_for_complete_and_incomplete_rollback() {
+        let dir = crate::paths::canonical_temp_dir()
+            .join(format!("marklore-together-io-reason-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        let first = dir.join("first.md");
+        let second = dir.join("second.md");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&first, "before-1\n").unwrap();
+        fs::write(&second, "before-2\n").unwrap();
+
+        let (b1, id1, h1) = read_file_held(&first).unwrap();
+        let (b2, id2, h2) = read_file_held(&second).unwrap();
+        let writes = vec![
+            PreparedDiskWrite {
+                orig_path: first.clone(),
+                now_path: first.clone(),
+                expected_id: Some(id1),
+                held: Some(h1),
+                before_bytes: b1.clone(),
+                after_bytes: b"after-1\n".to_vec(),
+                counts_as_link_rewrite: false,
+            },
+            PreparedDiskWrite {
+                orig_path: second.clone(),
+                now_path: second.clone(),
+                expected_id: Some(id2),
+                held: Some(h2),
+                before_bytes: b2,
+                after_bytes: b"after-2\n".to_vec(),
+                counts_as_link_rewrite: false,
+            },
+        ];
+        let bk = backups::backup(&backups, &first, &b1).unwrap();
+        let rec = FileRewriteRecord {
+            path: first.clone(),
+            before: backups::sha256_hex(&b1),
+            after: backups::sha256_hex(b"after-1\n"),
+            backup: bk.clone(),
+            after_backup: None,
+            inverse_edits: Vec::new(),
+            after_id: None,
+        };
+        let drift = apply_prepared_disk_writes(
+            &writes,
+            vec![Ok((bk, rec)), Err("disk full".to_string())],
+            false,
+            2,
+            |_, _| {},
+        )
+        .err()
+        .expect("second coupled write must fail");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "before-1\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "before-2\n");
+        assert_eq!(drift.reason.as_deref(), Some("disk full"));
+
+        let mut incomplete = WriteDrift {
+            file: drift.file.clone(),
+            reason: drift.reason.clone(),
+            report: RollbackReport::default(),
+            rolled_back_ids: Vec::new(),
+            remaining_writes: Vec::new(),
+        };
+        incomplete.report.failed_files.push("first.md: busy".to_string());
+
+        let clean_err = drift_error(drift, (Vec::new(), Vec::new()), None, None, |_, _, _| {
+            unreachable!("clean rollback builds no partial undo")
+        });
+        assert!(matches!(clean_err, BatchError::Failed(_)));
+        let clean_msg = clean_err.to_string();
+        assert!(clean_msg.contains("disk full"), "expected I/O reason, got: {clean_msg}");
+        assert!(!clean_msg.contains("刚被修改") && !clean_msg.contains("文件在写入前变化"), "{clean_msg}");
+
+        let inc_err = drift_error(incomplete, (Vec::new(), Vec::new()), None, None, |moves, move_ids, writes| {
+            UndoBatch {
+                kind: UndoKind::Move { name: "A.md".into(), to: "Sub".into() },
+                moves,
+                move_ids,
+                writes,
+                draft_undos: Vec::new(),
+                links: false,
+                anchors: Vec::new(),
+            }
+        });
+        assert!(matches!(inc_err, BatchError::Incomplete { .. }));
+        let inc_msg = inc_err.to_string();
+        assert!(inc_msg.contains("disk full") && inc_msg.contains("回滚未完成"), "got: {inc_msg}");
+        assert!(!inc_msg.contains("文件在写入前变化"), "{inc_msg}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

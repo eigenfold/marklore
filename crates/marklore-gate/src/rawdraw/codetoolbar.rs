@@ -88,7 +88,6 @@ pub(crate) struct CodeLook {
 }
 
 /// One decision shared by drawing and height estimation for code card display state.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_code_look(
     editable: bool,
     params: &str,
@@ -1661,7 +1660,6 @@ fn fold_wrapped_body_anim(
     crate::motion::FoldClip::new_opaque(owner, key, frame, body).into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fold_unwrapped_body_anim(
     owner: gpui::EntityId,
     key: crate::motion::FoldKey,
@@ -1728,7 +1726,6 @@ fn fold_wrapped_body(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fold_unwrapped_body(
     state_id: ElementId,
     inner: AnyElement,
@@ -1933,7 +1930,6 @@ pub(crate) struct DiagramZoomControls {
     pub on_zoom_in: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_diagram_zoom_button(
     btn_id: impl Into<ElementId>,
     focus: FocusHandle,
@@ -2209,7 +2205,6 @@ impl RenderOnce for DiagramCodeCard {
 }
 
 /// Code card used for Mermaid diagrams in `diagram_view.rs`, including the `复制` control.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_code_card(
     id: ElementId,
     editor: Option<Entity<Editor>>,

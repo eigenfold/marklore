@@ -270,7 +270,6 @@ pub(super) fn tokenize_range_with_dests(
     tokens
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn push_refined_hunk_edits(
     old_text: &str,
     new_text: &str,
@@ -751,6 +750,8 @@ impl Drop for WinHandle {
             fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         }
         if !self.0.is_null() && self.0 != (-1isize as *mut std::ffi::c_void) {
+            // SAFETY: `self.0` is an owned non-null, non-`INVALID_HANDLE_VALUE` handle not moved out
+            // via `into_raw`, so it is closed exactly once on drop.
             unsafe {
                 CloseHandle(self.0);
             }
@@ -815,9 +816,12 @@ fn try_file_identity_from_raw_handle(
         ) -> i32;
     }
     let mut info = std::mem::MaybeUninit::<WinByHandleFileInfo>::uninit();
+    // SAFETY: Caller passes an open Win32 file or directory handle; `info` is a stack
+    // `MaybeUninit<WinByHandleFileInfo>` matching `BY_HANDLE_FILE_INFORMATION`.
     if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `GetFileInformationByHandle` returned non-zero and initialized all fields of `info`.
     let info = unsafe { info.assume_init() };
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Ok(None);
@@ -986,22 +990,27 @@ fn move_handle_no_replace_once(
     })?;
     let header_offset = std::mem::offset_of!(FileRenameInfoHeader, FileName);
     let total_bytes = header_offset + name_bytes + 2;
-    let mut buf = vec![0u8; total_bytes];
+    // Whole `u64`s, for the alignment the header asks for.
+    let mut buf = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
     let byte_len_u32 = u32::try_from(name_bytes).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, t("路径过长"))
     })?;
+    // SAFETY: `buf` is 8-byte aligned like `FileRenameInfoHeader` and holds at least
+    // `total_bytes` bytes: the header up to its name, `dst_wide`, and the NUL.
     unsafe {
         let hdr = buf.as_mut_ptr() as *mut FileRenameInfoHeader;
         (*hdr).ReplaceOrFlags = 0;
         (*hdr).RootDirectory = std::ptr::null_mut();
         (*hdr).FileNameLength = byte_len_u32;
-        let name_ptr = buf.as_mut_ptr().add(header_offset) as *mut u16;
+        let name_ptr = buf.as_mut_ptr().cast::<u8>().add(header_offset) as *mut u16;
         std::ptr::copy_nonoverlapping(dst_wide.as_ptr(), name_ptr, dst_wide.len());
         *name_ptr.add(dst_wide.len()) = 0;
     }
-    let buf_size = u32::try_from(buf.len()).map_err(|_| {
+    let buf_size = u32::try_from(total_bytes).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, t("路径过长"))
     })?;
+    // SAFETY: `handle.0` is open with `DELETE`; `buf` is an aligned `FILE_RENAME_INFO` with its name
+    // and NUL, `buf_size` bytes long.
     if unsafe {
         SetFileInformationByHandle(
             handle.0,
@@ -1199,6 +1208,8 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> std::io::Result<NoReplaceRe
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
             let dst = CString::new(to.as_os_str().as_bytes())
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+            // SAFETY: `src` and `dst` are NUL-terminated `CString`s outliving the call;
+            // argument types match Linux `renameat2` on the gated architectures.
             let rc = unsafe {
                 syscall(
                     SYS_RENAMEAT2,
@@ -1234,6 +1245,7 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> std::io::Result<NoReplaceRe
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
         let dst = CString::new(to.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+        // SAFETY: `src` and `dst` are NUL-terminated `CString`s outliving the call.
         let rc = unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_EXCL) };
         if rc == 0 {
             return Ok(NoReplaceRename::Done);
@@ -1646,6 +1658,8 @@ fn volume_ids_never_reused(file: &File) -> bool {
         ) -> i32;
     }
     let mut name = [0u16; 32];
+    // SAFETY: `file` stays open for the call; `name` is a 32-element `u16` buffer passed with
+    // its exact element count, and all optional output pointers are null.
     let ok = unsafe {
         GetVolumeInformationByHandleW(
             file.as_raw_handle(),
@@ -1696,6 +1710,8 @@ fn handle_still_linked(file: &File) -> bool {
         ) -> i32;
     }
     let mut info = std::mem::MaybeUninit::<FileStandardInfo>::zeroed();
+    // SAFETY: `file` stays open for the call; `info` is a zeroed `MaybeUninit<FileStandardInfo>`
+    // matching `FILE_STANDARD_INFO` and passed with its exact byte size.
     let ok = unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
@@ -1707,6 +1723,7 @@ fn handle_still_linked(file: &File) -> bool {
     if ok == 0 {
         return true;
     }
+    // SAFETY: `info` was zeroed and `GetFileInformationByHandleEx` returned non-zero, populating it.
     let info = unsafe { info.assume_init() };
     info.number_of_links > 0 && info.delete_pending == 0
 }
@@ -1747,6 +1764,8 @@ fn open_rewrite_target(file: &Path) -> std::io::Result<File> {
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
         // Do not follow a reparse point swapped in after the metadata check.
         let handle = open_win_path_handle(file, GENERIC_READ | FILE_READ_ATTRIBUTES)?;
+        // SAFETY: `open_win_path_handle` succeeded and `handle.into_raw()` transfers unique
+        // ownership of the open Win32 handle to `File`.
         Ok(unsafe { File::from_raw_handle(handle.into_raw()) })
     }
     #[cfg(not(windows))]
@@ -2032,7 +2051,6 @@ pub(super) fn replace_file_atomic_checked_detailed(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn replace_tree_file_checked_with(
     file: &Path,
     before: &[u8],
@@ -2104,7 +2122,6 @@ impl FileIdentity {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn replace_file_atomic_checked_detailed_with(
     file: &Path,
     after: &[u8],
@@ -2244,7 +2261,6 @@ pub(super) fn restore_written_with(
 /// `held`, kept open: a file at `file` or at the aside name counts as the
 /// one written only while the file held is still on disk. `publish` puts
 /// the staged old bytes in place (`publish_staged`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn restore_held_with(
     file: &Path,
     written_id: &FileIdentity,
@@ -2397,6 +2413,7 @@ fn publish_staged(temp: &Path, file: &Path, staged: File, staged_id: &FileIdenti
             let src = CString::new(proc_fd).map_err(|_| substituted())?;
             let dst = CString::new(file.as_os_str().as_bytes())
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL"))?;
+            // SAFETY: `src` and `dst` are NUL-terminated `CString`s outliving the call.
             if unsafe { linkat(AT_FDCWD, src.as_ptr(), AT_FDCWD, dst.as_ptr(), AT_SYMLINK_FOLLOW) } != 0 {
                 let err = std::io::Error::last_os_error();
                 return Err(match err.raw_os_error() {
@@ -2651,13 +2668,16 @@ pub fn edit_tree_index(
         tree_child(root, folder, target)?;
     }
     let index = saved_index(folder, drafts)?.ok_or_else(|| t("这个文件夹没有目录文件"))?;
-    let folders: HashSet<_> = fs::read_dir(folder).map_err(|e| e.to_string())?
+    let children: Vec<(String, bool)> = fs::read_dir(folder).map_err(|e| e.to_string())?
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .map(|entry| {
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            (entry.file_name().to_string_lossy().into_owned(), is_dir)
+        })
         .collect();
+    let names = crate::index_list::FolderNames::new(children.iter().map(|(n, _)| n.as_str()));
     rewrite_file_with(&index, backups, |text| {
-        edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
+        edit_index_text(text, &names, name, edit, |n| names.find(n).is_some_and(|i| children[i].1))
     })
     .map(|write| write.map(|(record, before, after)| {
         let text = library::decode_note_bytes(before).ok().zip(library::decode_note_bytes(after).ok());
@@ -2772,9 +2792,12 @@ fn single_link(file: &File) -> bool {
             ) -> i32;
         }
         let mut info = std::mem::MaybeUninit::<WinByHandleFileInfo>::uninit();
+        // SAFETY: `file` stays open for the call; `info` is a stack `MaybeUninit<WinByHandleFileInfo>`
+        // matching `BY_HANDLE_FILE_INFORMATION`.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
             return false;
         }
+        // SAFETY: `GetFileInformationByHandle` returned non-zero and initialized all fields of `info`.
         unsafe { info.assume_init() }.nNumberOfLinks == 1
     }
     #[cfg(not(any(unix, windows)))]
@@ -2813,7 +2836,6 @@ pub fn create_entry_with_template(
 }
 
 /// `create_entry_with_template` with the folder's index found by `find_index`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_entry_in(
     root: &Path,
     folder: &Path,
@@ -2875,17 +2897,19 @@ pub(super) fn create_entry_in(
 
     let mut change = ParentIndexChange::default();
     if let Some(index) = find_index(&folder_canon) {
+        let dir_names = Listings::default().names(&folder_canon);
+        let names = crate::index_list::FolderNames::new(dir_names.iter().map(String::as_str));
         let idx_key = path_key(&index.path.to_string_lossy());
         let apply = |idx_text: &str| -> Option<String> {
             let mut next = idx_text.to_string();
             if let Some(u) = under {
-                if let Some(added_parent) = insert_entry(&next, u, false, None, None) {
+                if let Some(added_parent) = insert_entry_in(&next, &names, u, false, None, None) {
                     next = added_parent;
                 }
-                if let Some(added) = insert_entry(&next, &full, is_folder, None, Some(u)) {
+                if let Some(added) = insert_entry_in(&next, &names, &full, is_folder, None, Some(u)) {
                     next = added;
                 }
-            } else if let Some(added) = insert_entry(&next, &full, is_folder, None, None) {
+            } else if let Some(added) = insert_entry_in(&next, &names, &full, is_folder, None, None) {
                 next = added;
             }
             (next != idx_text).then_some(next)

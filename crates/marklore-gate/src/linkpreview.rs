@@ -1141,6 +1141,7 @@ impl NotePeek {
                     pk.modal_dialog = None;
                     pk.dialog_focus.sync(false, &pk.card_focus, window, cx);
                     pk.apply_image_grant(&source, &displayed_path, choice, cx);
+                    cx.notify();
                     window.refresh();
                 });
             },
@@ -1995,7 +1996,7 @@ impl NotePeek {
         self.source_deleted = false;
         self.history.clear();
         self.grant_dialog_open = false;
-        self.modal_dialog = None;
+        let had_modal = self.modal_dialog.take().is_some();
         self.generation = self.generation.wrapping_add(1);
         let was_visible = self.visible;
         self.shown_seq = self.shown_seq.wrapping_add(u64::from(was_visible));
@@ -2022,6 +2023,8 @@ impl NotePeek {
             crate::motion::clear_preview_hover_overlay(cx.entity_id());
             crate::diagram_view::finish_peek_paint_frame(cx.entity_id(), None, cx);
             self.sync_preview_images(cx);
+            cx.notify();
+        } else if had_modal {
             cx.notify();
         }
         if let Some(w) = window

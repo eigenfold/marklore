@@ -29,10 +29,21 @@ pub fn is_under(p: &str, folder: &str) -> bool {
 /// about: its names by their lowercase. An operation makes one before it
 /// moves anything and hands it on, so that it asks about one state of the disk.
 #[derive(Default)]
-pub struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
+pub struct Listings {
+    folders: HashMap<PathBuf, Directory>,
+    pages: HashMap<PathBuf, Option<std::sync::Arc<crate::index_list::IndexScan>>>,
+    headings: HashMap<PathBuf, Option<String>>,
+}
+
+#[derive(Default)]
+struct Directory {
+    by_lower: HashMap<String, Vec<OsString>>,
+    error: Option<std::io::Error>,
+}
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
+    static READ_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How many folders `Listings` read on this thread.
     pub(super) static FOLDER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -43,30 +54,71 @@ pub fn take_folder_reads() -> usize {
     FOLDER_READS.with(|reads| reads.replace(0))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_folder_paths() -> Vec<PathBuf> {
+    READ_PATHS.with(|paths| paths.take())
+}
+
 impl Listings {
     /// What `folder` holds.
-    fn list(&mut self, folder: &Path) -> &HashMap<String, Vec<OsString>> {
-        if !self.0.contains_key(folder) {
+    fn list(&mut self, folder: &Path) -> &Directory {
+        self.folders.entry(folder.to_owned()).or_insert_with(|| {
             #[cfg(any(test, feature = "test-support"))]
-            FOLDER_READS.with(|reads| reads.set(reads.get() + 1));
-            let mut by_lower: HashMap<String, Vec<OsString>> = HashMap::new();
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                let listed = entry.file_name();
-                by_lower.entry(listed.to_string_lossy().to_lowercase()).or_default().push(listed);
+            {
+                FOLDER_READS.with(|reads| reads.set(reads.get() + 1));
+                READ_PATHS.with(|paths| paths.borrow_mut().push(folder.to_owned()));
             }
-            self.0.insert(folder.to_path_buf(), by_lower);
+            let mut dir = Directory::default();
+            dir.error = std::fs::read_dir(folder).and_then(|entries| {
+                for entry in entries {
+                    let name = entry?.file_name();
+                    dir.by_lower.entry(name.to_string_lossy().to_lowercase()).or_default().push(name);
+                }
+                Ok(())
+            }).err();
+            dir
+        })
+    }
+
+    /// First enumeration and later lookups share exact OS names. A listing
+    /// that needs the full folder also receives enumeration failures.
+    pub fn read_names(&mut self, folder: &Path) -> std::io::Result<Vec<OsString>> {
+        let dir = self.list(folder);
+        if let Some(e) = &dir.error {
+            return Err(std::io::Error::new(e.kind(), e.to_string()));
         }
-        &self.0[folder]
+        Ok(dir.by_lower.values().flatten().cloned().collect())
+    }
+
+    /// One page version per load. A supplied open document supersedes disk.
+    pub fn index_page(&mut self, path: &Path, live: Option<&str>) -> Option<std::sync::Arc<crate::index_list::IndexScan>> {
+        let page = self.pages.entry(path.to_owned()).or_insert_with(|| {
+            if live.is_some() { return None; }
+            crate::library::read_text_capped(path).ok()
+                .map(|s| std::sync::Arc::new(crate::index_list::scan_index(&s)))
+        });
+        if let Some(text) = live && page.as_ref().is_none_or(|p| p.source != text) {
+            *page = Some(std::sync::Arc::new(crate::index_list::scan_index(text)));
+        }
+        page.clone()
+    }
+
+    pub(crate) fn index_heading(&mut self, path: &Path) -> Option<String> {
+        if let Some(page) = self.pages.get(path) {
+            return page.as_ref().and_then(|p| crate::library::index_start_heading(&p.source));
+        }
+        self.headings.entry(path.to_owned())
+            .or_insert_with(|| crate::library::file_leading_heading(path)).clone()
     }
 
     /// The names in `folder`.
     pub(super) fn names(&mut self, folder: &Path) -> Vec<String> {
-        self.list(folder).values().flatten().filter_map(|name| name.to_str().map(str::to_string)).collect()
+        self.list(folder).by_lower.values().flatten().filter_map(|name| name.to_str().map(str::to_string)).collect()
     }
 
     /// The entries of `folder` named `name` up to letter case.
     fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
-        self.list(folder).get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
+        self.list(folder).by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
     }
 
     /// Which entry in `path`'s folder `path` means ([`FolderNames::resolve`]),
@@ -328,7 +380,6 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
 /// `moved_to` is the note's new folder when the note itself moved (callers
 /// compare the folders once per note). `new_anchor` gives the new name of an
 /// anchor from the note's path key and the old name.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn rewrite_destination<'a>(
     raw: &str,
     kind: DestKind,

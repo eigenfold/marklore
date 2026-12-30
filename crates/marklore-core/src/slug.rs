@@ -253,7 +253,7 @@ fn block_has_heading(block: &Block) -> bool {
     }
 }
 
-fn heading_display_text(inlines: &[Inline]) -> String {
+pub fn heading_display_text(inlines: &[Inline]) -> String {
     fn push(inlines: &[Inline], out: &mut String) {
         for i in inlines {
             match i {
@@ -265,9 +265,7 @@ fn heading_display_text(inlines: &[Inline]) -> String {
                 }
                 Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
                 Inline::Raw { source } => {
-                    if source.trim_start().starts_with("![")
-                        && let Some(spec) = crate::images::parse_inline_image(source)
-                    {
+                    if let Some(spec) = crate::images::parse_inline_image(source) {
                         out.push_str(&spec.alt);
                     } else if !source.trim_start().starts_with('<') {
                         out.push_str(source);
@@ -284,14 +282,19 @@ fn heading_display_text(inlines: &[Inline]) -> String {
 
 /// [`heading_text`] with each picture read as its description.
 pub(crate) fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
-    fn push(inlines: &[Inline], out: &mut String) {
+    heading_text_with_alt_of(inlines, |_| true)
+}
+
+/// [`heading_text`] with the pictures `takes` accepts read as descriptions.
+fn heading_text_with_alt_of(inlines: &[Inline], takes: fn(&str) -> bool) -> String {
+    fn push(inlines: &[Inline], takes: fn(&str) -> bool, out: &mut String) {
         for i in inlines {
             match i {
                 Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
                 Inline::Math { tex, .. } => out.push_str(tex),
-                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
+                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, takes, out),
                 Inline::Raw { source } => {
-                    if source.trim_start().starts_with("![")
+                    if takes(source)
                         && let Some(spec) = crate::images::parse_inline_image(source)
                     {
                         out.push_str(&spec.alt);
@@ -302,7 +305,7 @@ pub(crate) fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
         }
     }
     let mut out = String::new();
-    push(inlines, &mut out);
+    push(inlines, takes, &mut out);
     out
 }
 
@@ -336,7 +339,7 @@ fn build_canonical(
 }
 
 /// Each block's bytes in `src`, the text `doc` was opened from.
-fn opened_ranges(doc: &Document, src: &str) -> Vec<Range<usize>> {
+pub(crate) fn opened_ranges(doc: &Document, src: &str) -> Vec<Range<usize>> {
     let slots = doc.slots();
     let untouched = doc.editable()
         && slots.len() == doc.blocks.len()
@@ -437,7 +440,9 @@ fn build_legacy(
                 if old_rust != headings[k].id {
                     insert(&mut legacy, old_rust, k);
                 }
-                let old_export = export_slugger.next(&heading_text_with_image_alt(content));
+                // Earlier exports left the pictures written in HTML out of names.
+                let old_text = heading_text_with_alt_of(content, |source| source.trim_start().starts_with("!["));
+                let old_export = export_slugger.next(&old_text);
                 if old_export != headings[k].id {
                     insert(&mut legacy, old_export, k);
                 }
@@ -467,6 +472,46 @@ fn build_legacy_from_doc(
     let mut located = headings.to_vec();
     let reparsed_blocks = locate_headings(doc, &saved, &ranges, &mut located);
     (build_legacy(doc, &saved, &located, exact), LegacyBuildStats { reparsed_blocks })
+}
+
+/// Compact heading-anchor matcher extracted from [`HeadingTable`] for the
+/// cross-note index: keeps only canonical slugs and differing legacy names
+/// (with ambiguity markers), answering [`Self::contains`] by the same
+/// priority order as [`HeadingTable::resolve`].
+#[derive(Debug, Clone, Default)]
+pub struct HeadingAnchorSet {
+    exact: Box<[String]>,
+    /// Differing legacy names sorted by key: `true` = unambiguous, `false` = ambiguous.
+    legacy: Box<[(String, bool)]>,
+}
+
+impl HeadingAnchorSet {
+    fn has_exact(&self, anchor: &str) -> bool {
+        self.exact.binary_search_by(|k| k.as_str().cmp(anchor)).is_ok()
+    }
+
+    pub fn contains(&self, anchor: &str) -> bool {
+        if anchor.trim().is_empty() {
+            return false;
+        }
+        if self.has_exact(anchor) {
+            return true;
+        }
+        if self.has_exact(&anchor.to_lowercase()) {
+            return true;
+        }
+        if let Ok(i) = self.legacy.binary_search_by(|(k, _)| k.as_str().cmp(anchor)) {
+            return self.legacy[i].1;
+        }
+        self.has_exact(&heading_slug(anchor))
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.exact.len() * std::mem::size_of::<String>()
+            + self.exact.iter().map(String::capacity).sum::<usize>()
+            + self.legacy.len() * std::mem::size_of::<(String, bool)>()
+            + self.legacy.iter().map(|(k, _)| k.capacity()).sum::<usize>()
+    }
 }
 
 impl HeadingTable {
@@ -508,6 +553,35 @@ impl HeadingTable {
     /// Exact canonical anchor match.
     pub fn resolve_exact(&self, anchor: &str) -> Option<&HeadingInfo> {
         self.exact.get(anchor).map(|&idx| &self.headings[idx])
+    }
+
+    /// Consumes this table into a compact [`HeadingAnchorSet`] suitable for
+    /// cross-note anchor lookups in the search index.
+    pub fn into_anchor_set(self) -> HeadingAnchorSet {
+        let mut exact: Vec<String> = self
+            .exact
+            .into_keys()
+            .map(|mut s| {
+                s.shrink_to_fit();
+                s
+            })
+            .collect();
+        exact.sort();
+        let mut legacy: Vec<(String, bool)> = self
+            .legacy
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(mut k, v)| {
+                k.shrink_to_fit();
+                (k, v.is_some())
+            })
+            .collect();
+        legacy.sort_by(|a, b| a.0.cmp(&b.0));
+        HeadingAnchorSet {
+            exact: exact.into_boxed_slice(),
+            legacy: legacy.into_boxed_slice(),
+        }
     }
 
     /// Canonical anchor match ignoring case (an anchor is lower case itself).
@@ -751,27 +825,29 @@ fn legacy_strip_html_tags(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed(raw);
     };
     let bytes = raw.as_bytes();
-    let has_html = bytes[..last_gt].iter().enumerate().any(|(i, &b)| {
-        b == b'<'
+    let is_tag_open = |i: usize| {
+        bytes[i] == b'<'
             && bytes.get(i + 1).is_some_and(|&n| n.is_ascii_alphabetic() || n == b'/')
             && i + 2 <= last_gt
-    });
-    if !has_html {
+    };
+    if !(0..last_gt).any(is_tag_open) {
         return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('>') {
-            rest = &after[close + 1..];
+    let mut i = 0usize;
+    while let Some(rel) = raw[i..].find('<') {
+        let open = i + rel;
+        out.push_str(&raw[i..open]);
+        if is_tag_open(open)
+            && let Some(close_rel) = raw[open + 1..].find('>')
+        {
+            i = open + 1 + close_rel + 1;
         } else {
-            out.push_str(&rest[open..]);
-            rest = "";
+            out.push('<');
+            i = open + 1;
         }
     }
-    out.push_str(rest);
+    out.push_str(&raw[i..]);
     Cow::Owned(out)
 }
 
@@ -1156,5 +1232,29 @@ mod tests {
         let mut s = Slugger::default();
         assert_eq!(s.number(legacy_heading_slug("A B")), ("a-b".to_string(), false));
         assert_eq!(s.number(legacy_heading_slug("a b")), ("a-b-1".to_string(), true));
+    }
+
+    #[test]
+    fn legacy_strip_html_tags_keeps_bare_lt() {
+        assert_eq!(legacy_strip_html_tags("x < 1 and <em>y</em>"), "x < 1 and y");
+        let t = HeadingTable::from_markdown("## x < 1 and <em>y</em>\n");
+        assert_eq!(t.resolve("x-1-and-y").map(|h| h.id.as_str()), Some("x-1-and-y"));
+        assert_eq!(t.resolve("x-y"), None);
+        let t2 = HeadingTable::from_markdown("## x < 1 [Foo](bar.md) <em>y</em>\n");
+        assert_eq!(t2.resolve("x-1-foo-y").map(|h| h.id.as_str()), Some("x-1-foo-y"));
+        assert_eq!(t2.resolve("x-1-foobarmd-y").map(|h| h.id.as_str()), Some("x-1-foo-y"));
+        assert_eq!(t2.resolve("x-y"), None);
+    }
+
+    #[test]
+    fn heading_anchor_set_matches_heading_table_and_counts_bytes() {
+        let md = "## P ![Q](x.png)\n\n## ΚΟΣΜΟΣ\n\n## ΚΟΣΜΟ**Σ**\n\n## x < 1 and <em>y</em>\n";
+        let table = HeadingTable::from_markdown(md);
+        let probes = ["p", "P", "p-q", "p-qxpng", "κοσμος", "κοσμος-1", "κοσμοσ", "x-1-and-y", "x-y", " ", "missing"];
+        let want: Vec<bool> = probes.iter().map(|a| table.resolve(a).is_some()).collect();
+        let set = table.into_anchor_set();
+        let got: Vec<bool> = probes.iter().map(|a| set.contains(a)).collect();
+        assert_eq!(got, want);
+        assert!(set.heap_bytes() > 0);
     }
 }

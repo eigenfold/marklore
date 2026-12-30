@@ -1107,6 +1107,7 @@ impl HtmlParser<'_> {
         let mut summary: Option<(Vec<HtmlInline>, Option<Vec<Inline>>)> = None;
         let mut body_blocks = Vec::new();
         let mut flow = Vec::new();
+        let mut skipped_comment = false;
 
         while self.pos < self.tokens.len() {
             match self.tokens[self.pos].clone() {
@@ -1119,6 +1120,7 @@ impl HtmlParser<'_> {
                 Token::Close { .. } => return None,
                 Token::Comment => {
                     self.saw_comment = true;
+                    skipped_comment = true;
                     self.pos += 1;
                 }
                 Token::Text(t) => {
@@ -1132,7 +1134,7 @@ impl HtmlParser<'_> {
                             if summary.is_some() {
                                 return None;
                             }
-                            let is_first_child = body_blocks.is_empty() && flow.is_empty();
+                            let is_first_child = !skipped_comment && body_blocks.is_empty() && flow.is_empty();
                             let open_end = self.spans.get(self.pos - 1).map_or(0, |s| s.end);
                             let start_tok = self.pos;
                             let mut sflow = Vec::new();
@@ -3098,5 +3100,24 @@ mod tests {
         for attrs in ["id=spot /", "id='spot'/"] {
             assert_eq!(parse_attrs(attrs), Some((vec![("id".into(), "spot".into())], true)));
         }
+    }
+
+    #[test]
+    fn compact_details_with_leading_comment_keeps_summary_plain() {
+        let src = "<details><!-- note --><summary>S^[one]</summary>Body</details>\n\nAfter^[two]\n";
+        let view = parse(RawKind::Html, "<details><!-- note --><summary>S^[one]</summary>Body</details>");
+        match view {
+            RawView::Html(blocks) => match blocks.as_slice() {
+                [HtmlBlock::Details { summary_inlines, .. }] => {
+                    assert!(summary_inlines.is_none(), "expected plain summary after comment: {summary_inlines:?}");
+                }
+                other => panic!("unexpected html blocks: {other:?}"),
+            },
+            other => panic!("unexpected raw view: {other:?}"),
+        }
+        let doc = crate::Document::open(src);
+        let idx = crate::footnotes::FootnoteIndex::build(&doc);
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.inline_body(1), Some("two"));
     }
 }

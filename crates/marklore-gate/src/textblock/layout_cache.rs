@@ -154,7 +154,6 @@ thread_local! {
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn layout_cache_key(
     flat: &Flat,
     style: &TextStyle,

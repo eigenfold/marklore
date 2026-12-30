@@ -5,7 +5,7 @@
 //! the target without running full-document `pulldown_cmark` parsing on the first frame.
 
 use crate::backlinks::parse_line_col_anchor;
-use crate::htmltarget::html_has_target;
+use crate::htmltarget::visit_html_targets;
 use crate::slug::HeadingLineAnchor;
 
 /// Files smaller than 32 KiB parse quickly in full without slicing.
@@ -334,11 +334,21 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
         }
 
         // An HTML jump target.
-        if row.contains('<')
-            && (html_has_target(row, anchor) || block_id_target.is_some_and(|id| html_has_target(row, id)))
-        {
-            // A tag in inline code is none: leave such a line to the full parse.
-            return (!row.contains('`')).then_some(AnchorHit::Line(line_ix));
+        if row.contains('<') {
+            let mut hit = false;
+            let closed = visit_html_targets(row, |_, target| {
+                hit = target.names().any(|name| name == anchor || Some(name) == block_id_target);
+                hit
+            });
+            if hit {
+                // A tag in code is none: leave such a line to the full parse.
+                let in_code = row.contains('`') || row.starts_with("    ") || row.starts_with('\t');
+                return (!in_code).then_some(AnchorHit::Line(line_ix));
+            }
+            // So are the lines a tag or a comment goes on over.
+            if !closed {
+                return None;
+            }
         }
 
         // Headings inside columns, quotes or list items take their place in the

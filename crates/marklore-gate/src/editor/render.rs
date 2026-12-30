@@ -207,7 +207,7 @@ impl BlockHost for EditorHost<'_> {
                 popup: ed.ai_marks.popup.clone(),
                 rects: ed.ai_marks.raw_rects.clone(),
                 pressed: ed.ai_marks.pressed_raw.clone(),
-                has_dialog: ed.shell_modal_open || ed.modal_dialog.is_some(),
+                has_dialog: ed.has_l3_modal(),
             }),
             table_hits: Some(&ed.table_hits),
             doc_rev: Some(ed.doc_rev()),
@@ -299,6 +299,35 @@ impl BlockHost for EditorHost<'_> {
 }
 
 impl Editor {
+    pub(crate) fn sync_footnotes_with(&mut self, touch: Option<crate::sections::EditTouch>) {
+        if self.footnotes_rev == self.doc_rev {
+            return;
+        }
+        let step = self.footnotes_rev.wrapping_add(1) == self.doc_rev;
+        let spared = step
+            && touch.is_some_and(|t| {
+                t.rev == self.doc_rev
+                    && t.old_hi == t.new_hi
+                    && self.footnotes.edit_spares_index(&self.doc, t.lo, t.new_hi)
+            });
+        let shifted = spared
+            || (step
+                && touch.is_some_and(|t| {
+                    t.rev == self.doc_rev
+                        && std::sync::Arc::make_mut(&mut self.footnotes)
+                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
+                }));
+        if !shifted {
+            self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
+        }
+        self.footnotes_rev = self.doc_rev;
+    }
+
+    pub(crate) fn sync_footnotes(&mut self) {
+        let touch = self.outline_touch;
+        self.sync_footnotes_with(touch);
+    }
+
     pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
         if !self.modes.is_read() || self.footnotes.is_empty() {
             return None;
@@ -930,18 +959,7 @@ impl Render for Editor {
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
         let touch = self.outline_touch.take();
-        if self.footnotes_rev != self.doc_rev {
-            let shifted = self.footnotes_rev.wrapping_add(1) == self.doc_rev
-                && touch.is_some_and(|t| {
-                    t.rev == self.doc_rev
-                        && std::sync::Arc::make_mut(&mut self.footnotes)
-                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
-                });
-            if !shifted {
-                self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
-            }
-            self.footnotes_rev = self.doc_rev;
-        }
+        self.sync_footnotes_with(touch);
         self.sync_backlinks_if_needed(cx);
         self.sync_prop_card_leading_h1();
         let cur_anchor_mode = crate::settings::current().outline_anchors;
@@ -1070,7 +1088,7 @@ impl Render for Editor {
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
-        if self.shell_modal_open {
+        if self.has_l3_modal() {
             self.clear_pressed_mark();
         }
         self.queue_caret_reveal();
@@ -1302,7 +1320,7 @@ impl Render for Editor {
                                     e.list.viewport_bounds(),
                                     e.ctx_menu.is_some(),
                                     e.has_dismissible_float(cx),
-                                    e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.diagram_viewer.is_some(),
+                                    e.has_l3_modal(),
                                 )
                             };
                             if has_dialog {
@@ -1441,7 +1459,7 @@ impl Render for Editor {
                             }) {
                                 return;
                             }
-                            if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
+                            if zoomer.read(cx).has_l3_modal() {
                                 cx.stop_propagation();
                                 return;
                             }
