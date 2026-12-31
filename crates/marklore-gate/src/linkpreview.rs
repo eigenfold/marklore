@@ -166,7 +166,7 @@ pub struct PreviewLoaded {
     pub(super) estimated_inner_w: Cell<f32>,
     pub(super) estimated_viewport_h: Cell<f32>,
     pub(super) last_estimated_visible: Cell<Option<usize>>,
-    pub(super) height_dirty: RefCell<self::folds::PreviewHeightDirty>,
+    height_dirty: RefCell<self::folds::PreviewHeightDirty>,
     pub prop_unfolded: bool,
     pub prop_more_open: bool,
     pub target_block: Option<usize>,

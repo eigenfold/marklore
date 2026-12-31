@@ -332,7 +332,7 @@ impl NotePeek {
             let peek_flats = peek_weak.clone();
             let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
                 if let Some(ent) = peek_scroll.upgrade() {
-                    ent.update(cx, |pk, cx| {
+                    ent.update(cx, |pk, _| {
                         if let Some(loaded) = &pk.loaded {
                             loaded.user_scrolled.set(true);
                             loaded.align_pending.set(false);
