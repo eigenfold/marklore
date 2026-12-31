@@ -1935,6 +1935,87 @@ mod tests {
         }
 
         #[test]
+        fn returning_to_reading_in_dark_keeps_the_corner_in_its_padding() {
+            with_test_shell("dark-corner", |shell, vcx| {
+                vcx.simulate_resize(size(px(1000.0), px(728.0)));
+                let hover = |vcx: &mut VisualTestContext| {
+                    vcx.simulate_mouse_move(point(px(822.0), px(96.0)), None, Modifiers::none());
+                    vcx.run_until_parked();
+                };
+                let scroll_group = |ids: &[&'static str], dy: f32, vcx: &mut VisualTestContext| {
+                    for expanded in [true, false] {
+                        for &id in ids {
+                            vcx.update(|_, cx| {
+                                shell.update(cx, |s, cx| {
+                                    let panel = s.settings_panel.as_mut().unwrap();
+                                    panel.set_group_expanded(id, expanded);
+                                    panel.open_select = None;
+                                    panel.clear_anchors();
+                                    cx.notify();
+                                });
+                            });
+                        }
+                        if expanded {
+                            vcx.simulate_event(ScrollEvent {
+                                position: point(px(600.0), px(400.0)),
+                                delta: ScrollDelta::Lines(point(0.0, dy / 20.0)),
+                                ..Default::default()
+                            });
+                            vcx.run_until_parked();
+                            assert!(rows_offset(&shell, vcx) < px(0.0));
+                        }
+                    }
+                };
+
+                open(&shell, PageId::Appearance, vcx);
+                hover(vcx);
+                scroll_group(&["appearance-advanced"], -240.0, vcx);
+                select(&shell, PageId::Reading, vcx);
+                hover(vcx);
+                let first = texts(vcx);
+                let light = bounds("settings-preview-corner", vcx);
+                scroll_group(&["reading-fonts", "reading-advanced"], -480.0, vcx);
+                select(&shell, PageId::Editing, vcx);
+                hover(vcx);
+                change(&shell, vcx, |s| s.edit_split = true);
+                change(&shell, vcx, |s| s.rich_edit = false);
+                change(&shell, vcx, |s| s.rich_edit = true);
+                change(&shell, vcx, |s| s.edit_split = false);
+                for page in [PageId::Navigation, PageId::Ai, PageId::System, PageId::Shortcuts] {
+                    select(&shell, page, vcx);
+                    hover(vcx);
+                }
+                change(&shell, vcx, |s| s.theme = Theme::Dark);
+                select(&shell, PageId::Appearance, vcx);
+                hover(vcx);
+                scroll_group(&["appearance-advanced"], -240.0, vcx);
+
+                // Capture the page switch itself. select() and texts() both refresh the
+                // window, by which time the table can reuse its measured row heights.
+                painted::take();
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.select_settings_page(PageId::Reading, w, cx)));
+                let second = painted::take();
+                let dark = bounds("settings-preview-corner", vcx);
+                let table = bounds("settings-preview-image-table", vcx);
+                let sample = sample_for(lang());
+                let paragraph = top_text(&second, sample.prose_blocks.get(1).copied());
+                assert!(table.top() >= paragraph.bounds.bottom(), "{table:?} over {:?}", paragraph.bounds);
+                assert_eq!(table.left(), dark.left() + px(space::S4));
+                assert_eq!(second.len(), first.len());
+                // The dark dialog's border takes one pixel on either side, so
+                // columns inside the table can shift by the lost width.
+                let lost = light.size.width - dark.size.width;
+                for (path, text) in &first {
+                    let before = text.bounds.origin - light.origin;
+                    let after = second[path].bounds.origin - dark.origin;
+                    assert!(after.x >= px(space::S4) && after.y >= px(space::S3), "{path:?}: {after:?}");
+                    assert_eq!(after.y, before.y, "{path:?}");
+                    assert!((after.x - before.x).abs() <= lost, "{path:?}: {before:?} -> {after:?}");
+                }
+            });
+        }
+
+        #[test]
         fn reading_corner_draws_the_text_code_and_table_in_their_own_type() {
             with_test_shell("corner", |shell, vcx| {
                 open(&shell, PageId::Reading, vcx);
