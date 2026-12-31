@@ -4382,4 +4382,192 @@ pub(crate) mod suite {
             })
             .unwrap();
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn start_trash_warns_when_open_unsaved_note_inside_folder_is_spelled_differently() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-trash-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        let sibling = dir.join("Other");
+        let prefix_dir = dir.join("SubBoxes");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&prefix_dir).unwrap();
+        let real_note = sub.join("Übung.md");
+        std::fs::write(&real_note, "# Old\n").unwrap();
+
+        let alt_note = {
+            #[cfg(windows)]
+            {
+                let plain = marklore_core::paths::strip_verbatim_prefix(&sibling.to_string_lossy());
+                let mut chars = plain.chars();
+                let flipped_drive = match chars.next() {
+                    Some(c) if c.is_ascii_uppercase() => c.to_ascii_lowercase().to_string(),
+                    Some(c) => c.to_ascii_uppercase().to_string(),
+                    None => String::new(),
+                };
+                PathBuf::from(format!(
+                    "{}{}/../sub/übung.md",
+                    flipped_drive,
+                    chars.as_str().replace('\\', "/")
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                sibling.join("..").join("Sub").join("Übung.md")
+            }
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = reload_test_editor(alt_note.clone(), "# Old\n", cx);
+                ed.update(cx, |e, cx| e.apply_document_text("# Unsaved\n".into(), true, cx));
+                s.insert_tab(alt_note, ed, false, cx);
+
+                // Prefix-named sibling folder `SubBoxes` must not be blocked by `Sub/Übung.md`.
+                s.start_trash(&prefix_dir, "SubBoxes", true, window, cx);
+                assert!(
+                    matches!(s.tree_dialog, Some(TreeDialog::ConfirmTrash { .. })),
+                    "prefix sibling folder was wrongly blocked"
+                );
+                s.tree_dialog = None;
+
+                // Deleting `Sub` must warn about the unsaved note despite the different spelling.
+                s.start_trash(&sub, "Sub", true, window, cx);
+                assert!(
+                    s.tree_dialog.is_none(),
+                    "expected unsaved warning instead of ConfirmTrash dialog"
+                );
+                let toast = s.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
+                assert!(toast.contains("有未保存的修改"), "unexpected toast: {toast:?}");
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn clean_open_page_reloads_after_tree_rewrite_index_edit_and_backlink_repair_across_spellings() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-reload-spelling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        let sibling = dir.join("Other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let note_canon = sub.join("Note.md");
+        let before = "See [Target](old.md)\n";
+        let after = "See [Target](new.md)\n";
+        std::fs::write(&note_canon, after).unwrap();
+
+        let alt_spelling = |canon_sub_file: &str| -> PathBuf {
+            #[cfg(windows)]
+            {
+                let plain = marklore_core::paths::strip_verbatim_prefix(&sibling.to_string_lossy());
+                let mut chars = plain.chars();
+                let flipped_drive = match chars.next() {
+                    Some(c) if c.is_ascii_uppercase() => c.to_ascii_lowercase().to_string(),
+                    Some(c) => c.to_ascii_uppercase().to_string(),
+                    None => String::new(),
+                };
+                PathBuf::from(format!(
+                    "{}{}/../sub/{}",
+                    flipped_drive,
+                    chars.as_str().replace('\\', "/"),
+                    canon_sub_file.to_lowercase()
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                sibling.join("..").join("Sub").join(canon_sub_file)
+            }
+        };
+
+        let note_alt = alt_spelling("Note.md");
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+
+        // 1. Tree rename/move/undo outcome reload (`apply_outcome_with_reloads`).
+        let ed = shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = reload_test_editor(note_alt.clone(), before, cx);
+                s.insert_tab(note_alt.clone(), ed.clone(), false, cx);
+                let outcome = treeops::OpOutcome {
+                    rename: None,
+                    target_path: note_canon.clone(),
+                    moves: Vec::new(),
+                    rewritten_paths: vec![note_canon.clone()],
+                    rewritten_count: 1,
+                    draft_patches: Vec::new(),
+                    disk_rewrites: vec![(note_canon.clone(), before.to_string(), after.to_string())],
+                    undo: None,
+                    notices: Vec::new(),
+                    failed: Vec::new(),
+                    unchecked: Vec::new(),
+                    case_twins: treeops::CaseTwins::read([&note_canon]),
+                };
+                let applied = s.apply_outcome_with_reloads(outcome, Default::default(), window, cx);
+                assert_eq!(applied.skipped_conflicts, 0);
+                assert_eq!(ed.read(cx).note_text(), after);
+                assert_eq!(ed.read(cx).saved_text(), after);
+                ed
+            })
+            .unwrap();
+
+        // 2. Backlink repair rewrite (`apply_backlink_rewrite` -> `take_repaired_text`).
+        let repaired = "See [Target](fixed.md)\n";
+        let write = treeops::rewrite_note(&note_canon, &dir.join(".backups"), |_| Some(repaired.into())).unwrap().unwrap();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let id = ed.entity_id();
+                let batch = treeops::UndoBatch::repair(&note_canon, &sub.join("fixed.md"), write);
+                queue::apply_backlink_rewrite(
+                    s,
+                    id,
+                    &note_canon,
+                    batch,
+                    Some(repaired.to_string()),
+                    Some(after.to_string()),
+                    "ok".into(),
+                    cx,
+                );
+                assert_eq!(ed.read(cx).note_text(), repaired);
+                assert_eq!(ed.read(cx).saved_text(), repaired);
+            })
+            .unwrap();
+
+        // 3. Index page edit reload (`apply_tree_index_rewrite` + `reread_rewritten_editor_from`).
+        let idx_canon = sub.join("SUMMARY.md");
+        let idx_before = "- [A](a.md)\n- [B](b.md)\n";
+        let idx_after = "- [A](a.md)\n  - [B](b.md)\n";
+        std::fs::write(&idx_canon, idx_after).unwrap();
+        let idx_alt = alt_spelling("SUMMARY.md");
+        let twins = treeops::CaseTwins::read([&idx_canon]);
+        let idx_ed = shell
+            .update(&mut cx, |s, _, cx| {
+                let idx_ed = reload_test_editor(idx_alt.clone(), idx_before, cx);
+                s.insert_tab(idx_alt, idx_ed.clone(), false, cx);
+                apply_tree_index_rewrite(
+                    s,
+                    &idx_canon,
+                    Some((idx_before.to_string(), idx_after.to_string())),
+                    &twins,
+                    cx,
+                );
+                assert_eq!(idx_ed.read(cx).note_text(), idx_after);
+                idx_ed
+            })
+            .unwrap();
+        let _ = idx_ed;
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

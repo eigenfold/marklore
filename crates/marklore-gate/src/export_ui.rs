@@ -1240,4 +1240,92 @@ mod tests {
         assert!(!html.contains("Saved body"), "{html}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn export_html_refuses_to_overwrite_open_note_across_spellings_and_non_ascii_capitals() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-export-open-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        let other = dir.join("Other");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let active_note = sub.join("main.md");
+        std::fs::write(&active_note, "# Main\n\nBody\n").unwrap();
+        let open_html = sub.join("Übung.html");
+        std::fs::write(&open_html, "<p>keep me</p>\n").unwrap();
+
+        let mut settings_val = crate::settings::current();
+        settings_val.other_formats = true;
+        crate::settings::set(settings_val);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.skip_drawing();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+            page_scale: 1.0,
+        };
+        let settings = dir.join("settings");
+        let note_for_shell = active_note.clone();
+        let shell = cx.add_window(move |window, cx| {
+            Shell::new(Some(note_for_shell), Default::default(), style, "test", 18, settings, window, cx)
+        });
+
+        let open_tab_spelling = other.join("..").join("Sub").join("Übung.html");
+        let unwritten_tab_spelling = other.join("..").join("Sub").join("Draft.html");
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let active_ix = s.active.expect("active main.md tab");
+                let ed_open = crate::editor::state_tests::test_editor(
+                    open_tab_spelling.clone(),
+                    "<p>keep me</p>\n",
+                    cx,
+                );
+                s.insert_tab(open_tab_spelling, ed_open, false, cx);
+                let ed_draft = crate::editor::state_tests::test_editor(
+                    unwritten_tab_spelling.clone(),
+                    "<p>unsaved</p>\n",
+                    cx,
+                );
+                s.insert_tab(unwritten_tab_spelling, ed_draft, false, cx);
+                s.active = Some(active_ix);
+
+                let err = s.export_html_to_path(&open_html, 1.0, cx).unwrap_err();
+                assert!(err.contains("不能覆盖已打开的笔记"), "unexpected error: {}", err);
+
+                let err_draft = s.export_html_to_path(&sub.join("Draft.html"), 1.0, cx).unwrap_err();
+                assert!(
+                    err_draft.contains("不能覆盖已打开的笔记"),
+                    "unexpected error for unwritten open tab: {}",
+                    err_draft
+                );
+
+                #[cfg(windows)]
+                {
+                    let lower_dest = sub.join("übung.html");
+                    let err_ci = s.export_html_to_path(&lower_dest, 1.0, cx).unwrap_err();
+                    assert!(
+                        err_ci.contains("不能覆盖已打开的笔记"),
+                        "unexpected error for non-ASCII case variant: {}",
+                        err_ci
+                    );
+                }
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&open_html).unwrap(), "<p>keep me</p>\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

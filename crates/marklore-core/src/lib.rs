@@ -2,7 +2,6 @@
 //! note into top-level blocks, the editable tree, byte-exact writing and
 //! merging (L1, L2, L7).
 
-#[cfg_attr(windows, expect(unsafe_code, reason = "asks Windows whether a folder tells upper and lower case apart"))]
 pub mod breadcrumb;
 pub mod backlinks;
 #[cfg_attr(windows, expect(unsafe_code, reason = "asks Windows whether the process of a lock still runs"))]

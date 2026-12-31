@@ -115,10 +115,10 @@ pub(super) fn settle(
     let can_focus = shell.can_return_index_rename_focus(orig.editor_id, window, cx);
     let line = shell.clear_queued_index_title(&orig, cx);
     let Some(ed) = shell.index_rename_page(&orig) else { return };
-    let folder = marklore_core::paths::strip_verbatim_path(&orig.folder);
+    let folder = orig.folder.clone();
     ed.update(cx, |e, cx| {
         let same_folder = e.is_index_view()
-            && e.file.parent().is_some_and(|p| marklore_core::paths::strip_verbatim_path(p) == folder);
+            && e.file.parent().is_some_and(|p| marklore_core::paths::same_file_path(p, &folder));
         if !same_folder {
             return;
         }
