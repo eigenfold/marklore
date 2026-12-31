@@ -614,15 +614,8 @@ impl Shell {
         if self.export_dialog_blocked(cx) {
             return;
         }
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
+        self.before_shell_modal_open(true, window, cx);
         self.toast = None;
-        self.hide_tab_preview(None, cx);
-        if let Some(ed) = self.editor() {
-            ed.update(cx, |e, cx| {
-                e.leave_tab(window, cx);
-            });
-        }
         let open_drafts = self.collect_open_drafts(cx);
         let (live_drafts, live_folds) = self.collect_live_drafts(cx);
         let open_note_paths = self.open_note_paths();
@@ -675,11 +668,10 @@ impl Shell {
                 cx,
             )
         });
-        let shell_focus = self.focus.clone();
         self.set_multi_export(Some(dlg.clone()));
-        self.sync_shell_modal_open(Some(window), cx);
+        self.sync_shell_modal_open(cx);
         dlg.update(cx, |d, cx| {
-            d.focus.sync(true, &shell_focus, window, cx);
+            d.focus.open_focus(window, cx);
         });
         cx.notify();
     }
@@ -861,14 +853,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(dlg) = self.take_multi_export() {
-            let fallback = self.focus.clone();
-            dlg.update(cx, |d, cx| {
-                d.focus.sync(false, &fallback, window, cx);
+            dlg.update(cx, |d, _| {
+                d.focus.close();
             });
-            self.sync_shell_modal_open(None, cx);
-            if !self.has_l3_modal(cx) {
-                self.restore_focus(window, cx);
-            }
+            self.finish_shell_modal_close(window, cx);
             if let Some(msg) = toast {
                 self.show_toast(msg, false, cx);
             }

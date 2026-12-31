@@ -1729,6 +1729,9 @@ impl Editor {
     }
 
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() {
+            return;
+        }
         // Seed the query with a single-line visible selection (<= 200 chars),
         // matching Electron `find-bar.js` and `rich/editor.js`.
         self.show_find_placeholder(cx);
@@ -1812,6 +1815,9 @@ impl Editor {
     }
 
     pub fn open_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() {
+            return;
+        }
         self.open_find(window, cx);
         if !self.find_can_replace() {
             return;
@@ -1832,6 +1838,9 @@ impl Editor {
     }
 
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() {
+            return;
+        }
         self.flush_pending_find(cx);
         let Some(f) = self.find.take() else { return };
         self.cancel_pending_reveal_for_find();
@@ -2297,6 +2306,9 @@ impl Editor {
     }
 
     pub fn step_find(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() {
+            return;
+        }
         self.flush_pending_find(cx);
         let Some(f) = &mut self.find else { return };
         let n = f.count();

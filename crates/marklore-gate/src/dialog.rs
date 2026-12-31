@@ -103,16 +103,12 @@ pub(crate) fn dialog_focus_ring() -> Div {
 /// Where a `ModalFrame` puts its card.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ModalPlacement {
-    /// Centred in a scrim that covers the frame's parent (alert, tree, repair,
-    /// group, Settings and Export dialogs).
+    /// Centred in a scrim that covers the frame's parent (Settings, Export,
+    /// group and tree dialogs mounted at the window root).
     Centered,
     /// Centred in a scrim that covers the window, when mounted inside a pane
-    /// (the full-window diagram viewer).
+    /// (alert, repair dialog and the full-window diagram viewer).
     Window,
-    /// In a scrim that covers the window, the card's top pinned at
-    /// `max(16 px, 20%` of the window height`)` so it grows downward
-    /// (insert and anchor forms, `DESIGN.md` §7 "Modals").
-    Pinned,
 }
 
 /// Modal enter/exit (`DESIGN.md` §9): `180 ms`, opacity only, so a settled
@@ -190,19 +186,11 @@ impl RenderOnce for ModalFrame {
         };
         let z = crate::shell_style::elevation::z::MODAL;
         let viewport = window.viewport_size();
-        let scrim = match self.placement {
-            ModalPlacement::Centered | ModalPlacement::Window => self.scrim,
-            ModalPlacement::Pinned => {
-                use crate::shell_style::layout;
-                let top = (f32::from(viewport.height) * layout::MODAL_TOP_SHARE)
-                    .max(layout::MODAL_VIEWPORT_INSET);
-                self.scrim.items_start().pt(px(top))
-            }
-        };
+        let scrim = self.scrim;
         let layer = fade(scrim).child(self.card).children(self.overlays);
         match self.placement {
             ModalPlacement::Centered => deferred(layer).with_priority(z),
-            ModalPlacement::Window | ModalPlacement::Pinned => deferred(
+            ModalPlacement::Window => deferred(
                 gpui::anchored()
                     .position_mode(gpui::AnchoredPositionMode::Window)
                     .position(gpui::point(px(0.0), px(0.0)))
@@ -372,6 +360,31 @@ impl DialogFocus {
         }
     }
 
+    /// Captures focus for a Shell-owned modal whose return focus is held centrally.
+    pub(crate) fn open_focus(&mut self, window: &mut Window, cx: &mut App) {
+        self.open = true;
+        self.prev = None;
+        self.focused_ix.set(None);
+        self.dialog_key.set(0);
+        window.focus(&self.handle, cx);
+    }
+
+    /// Marks this dialog closed without unconditionally restoring focus.
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.prev = None;
+        self.focused_ix.set(None);
+        self.dialog_key.set(0);
+    }
+
+    /// Marks this dialog closed and returns the previously focused handle, if any.
+    pub(crate) fn close_taking_prev(&mut self) -> Option<FocusHandle> {
+        self.open = false;
+        self.focused_ix.set(None);
+        self.dialog_key.set(0);
+        self.prev.take()
+    }
+
     pub fn sync(&mut self, open: bool, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
         if open == self.open {
             if open && !self.handle.contains_focused(window, cx) {
@@ -388,7 +401,7 @@ impl DialogFocus {
         } else {
             let prev = self.prev.take();
             if self.handle.is_focused(window) || window.focused(cx).is_none() {
-                if let Some(p) = prev {
+                if let Some(p) = prev.filter(|p| p.is_rendered(window)) {
                     window.focus(&p, cx);
                 } else {
                     window.focus(fallback, cx);
@@ -907,7 +920,7 @@ impl ModalDialog {
     }
 
     pub fn render(&self, focus: &DialogFocus) -> AnyElement {
-        ModalFrame::new("modal-dialog", ModalPlacement::Centered, self.card(focus)).into_any_element()
+        ModalFrame::new("modal-dialog", ModalPlacement::Window, self.card(focus)).into_any_element()
     }
 
     /// The alert card alone, for an owner that mounts it in its own frame.

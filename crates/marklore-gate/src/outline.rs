@@ -241,6 +241,12 @@ impl OutlineView {
             || self.collapse_focus.borrow().as_ref().is_some_and(|f| f.is_focused(window))
     }
 
+    pub(crate) fn has_focus_handle(&self, handle: &FocusHandle) -> bool {
+        self.list_focus.borrow().as_ref().is_some_and(|f| f == handle)
+            || self.expand_focus.borrow().as_ref().is_some_and(|f| f == handle)
+            || self.collapse_focus.borrow().as_ref().is_some_and(|f| f == handle)
+    }
+
     pub(crate) fn list_focus_handle(&self, cx: &App) -> FocusHandle {
         self.list_focus
             .borrow_mut()

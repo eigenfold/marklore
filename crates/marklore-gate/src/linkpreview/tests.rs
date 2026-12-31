@@ -1385,6 +1385,8 @@ mod suite {
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
+                on_modal_opened: Rc::new(|_, _, _| {}),
+                on_modal_closed: Rc::new(|_, _| {}),
                 snap_guides: Rc::new(|_, _| Default::default()),
                 settings_path: std::path::PathBuf::new(),
             };
@@ -1517,6 +1519,8 @@ mod suite {
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
+                on_modal_opened: Rc::new(|_, _, _| {}),
+                on_modal_closed: Rc::new(|_, _| {}),
                 snap_guides: Rc::new(|_, _| Default::default()),
                 settings_path: std::path::PathBuf::new(),
             };
@@ -1791,6 +1795,8 @@ mod suite {
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
+                on_modal_opened: Rc::new(|_, _, _| {}),
+                on_modal_closed: Rc::new(|_, _| {}),
                 snap_guides: Rc::new(|_, _| Default::default()),
                 settings_path,
             };

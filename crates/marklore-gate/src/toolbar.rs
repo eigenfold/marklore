@@ -91,9 +91,15 @@ pub(crate) fn bind_keys(cx: &mut gpui::App) {
 }
 
 pub(crate) fn bind_editor_actions(el: Div, cx: &mut Context<Editor>) -> Div {
-    el.on_action(cx.listener(|e, _: &ToggleCode, _, cx| e.run_toggle_code(cx)))
-        .on_action(cx.listener(|e, _: &ToggleDetails, w, cx| e.run_toggle_details(w, cx)))
-        .on_action(cx.listener(|e, _: &InsertFootnote, w, cx| e.run_insert_footnote(w, cx)))
+    el.on_action(cx.listener(|e, _: &ToggleCode, _, cx| {
+        if !e.has_l3_modal() { e.run_toggle_code(cx); }
+    }))
+    .on_action(cx.listener(|e, _: &ToggleDetails, w, cx| {
+        if !e.has_l3_modal() { e.run_toggle_details(w, cx); }
+    }))
+    .on_action(cx.listener(|e, _: &InsertFootnote, w, cx| {
+        if !e.has_l3_modal() { e.run_insert_footnote(w, cx); }
+    }))
 }
 
 #[cfg(feature = "shot")]

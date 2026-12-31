@@ -1396,8 +1396,7 @@ impl Shell {
         untitled: bool,
         cx: &mut Context<Self>,
     ) {
-        let open = self.has_shell_modal(cx);
-        editor.update(cx, |e, cx| e.sync_shell_modal(open, None, cx));
+        self.sync_note_shell_modal(&editor, cx);
         let observer = self.observe_editor(&editor, cx);
         let tab = &mut self.tabs[ix];
         tab.path = path;
@@ -1946,14 +1945,12 @@ impl Shell {
             window.activate_window();
         }
         self.close_settings(window, cx);
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
-        self.hide_tab_preview(None, cx);
+        self.before_shell_modal_open(true, window, cx);
         self.disk.closing = true;
         self.disk.quit_prompt = Some(prompt);
-        self.sync_shell_modal_open(Some(window), cx);
+        self.sync_shell_modal_open(cx);
         self.message = None;
-        self.dialog_focus.sync(true, &self.focus, window, cx);
+        self.dialog_focus.open_focus(window, cx);
         cx.notify();
     }
 
@@ -1964,15 +1961,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(prompt) = self.disk.quit_prompt.take() else { return };
-        self.dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_shell_modal_open(None, cx);
+        self.dialog_focus.close();
         match choice {
             QuitChoice::Cancel => {
                 self.disk.closing = false;
                 self.disk.quit_after_close = false;
-                if !self.has_l3_modal(cx) {
-                    self.restore_focus(window, cx);
-                }
+                self.finish_shell_modal_close(window, cx);
                 cx.notify();
             }
             // The question before was about the notes alone.
@@ -1980,6 +1974,7 @@ impl Shell {
                 self.open_quit_prompt(QuitPrompt::AccessNotInForce, window, cx);
             }
             QuitChoice::Quit => {
+                self.sync_shell_modal_open(cx);
                 self.save_window_bounds(window, cx);
                 self.disk.closing = true;
                 self.finish_window_close(window, cx);

@@ -2132,32 +2132,33 @@ impl Editor {
 
     pub(crate) fn bind_index_extra_actions(d: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         d.on_action(cx.listener(|e, _: &IxIndent, _, cx| {
-            if e.index_row_focused() {
+            if !e.has_l3_modal() && e.index_row_focused() {
                 actions::index_edit_focused(e, IndexOp::Indent, cx);
             }
         }))
         .on_action(cx.listener(|e, _: &IxOutdent, _, cx| {
-            if e.index_row_focused() {
+            if !e.has_l3_modal() && e.index_row_focused() {
                 actions::index_edit_focused(e, IndexOp::Outdent, cx);
             }
         }))
         .on_action(cx.listener(|e, _: &IxMoveUp, _, cx| {
-            if e.index_row_focused() {
+            if !e.has_l3_modal() && e.index_row_focused() {
                 actions::index_edit_focused(e, IndexOp::Shift(-1), cx);
             }
         }))
         .on_action(cx.listener(|e, _: &IxMoveDown, _, cx| {
-            if e.index_row_focused() {
+            if !e.has_l3_modal() && e.index_row_focused() {
                 actions::index_edit_focused(e, IndexOp::Shift(1), cx);
             }
         }))
         .on_action(cx.listener(|e, _: &IxRename, w, cx| {
-            if e.index_row_focused() {
+            if !e.has_l3_modal() && e.index_row_focused() {
                 actions::start_focused_title_edit(e, w, cx);
             }
         }))
         .on_action(cx.listener(|e, _: &IxNewPage, w, cx| {
-            if e.is_index_view()
+            if !e.has_l3_modal()
+                && e.is_index_view()
                 && e.index_row_focused()
                 && e.modes.mode == crate::modes::Mode::Edit
                 && !e.is_diff()
@@ -2169,7 +2170,7 @@ impl Editor {
             }
         }))
         .on_action(cx.listener(|e, _: &crate::ctxmenu::OpenContextMenu, w, cx| {
-            if e.is_index_view() && e.index_row_focused() {
+            if !e.has_l3_modal() && e.is_index_view() && e.index_row_focused() {
                 cx.stop_propagation();
                 actions::open_index_ctx_menu_by_keyboard(e, w, cx);
             } else {

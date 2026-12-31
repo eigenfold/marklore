@@ -5,13 +5,23 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClickEvent, MouseButton, ScrollHandle, Window, div, px};
+use gpui::{AnyElement, App, ClickEvent, KeyBinding, MouseButton, ScrollHandle, Window, actions, div, px};
 use marklore_core::backlinks::RepairOptions;
 
 use crate::dialog::{
     ButtonTone, Dialog, DialogFocus, ModalFrame, ModalPlacement, modal_button,
     modal_danger_text_button, modal_split_footer, step_focus_stops,
 };
+
+actions!(repair_dialog, [RepairUp, RepairDown]);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    let c = Some("RepairDialog");
+    crate::keys::bind_keys(cx, [
+        KeyBinding::new("up", RepairUp, c),
+        KeyBinding::new("down", RepairDown, c),
+    ]);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairDialogFocus {
@@ -286,7 +296,8 @@ pub(super) fn render_repair_dialog_card(
     let act_enter = actions.on_activate.clone();
     let act_space = actions.on_activate;
     let step_focus = actions.on_step_focus;
-    let step_cand = actions.on_step_candidate;
+    let step_up = actions.on_step_candidate.clone();
+    let step_down = actions.on_step_candidate;
 
     let card = Dialog::new("repair-dialog")
         .title(title)
@@ -297,21 +308,23 @@ pub(super) fn render_repair_dialog_card(
             move |window, cx| cancel_cb(window, cx),
             Some(move |window: &mut Window, cx: &mut App| act_enter(window, cx)),
         )
+        .key_context("Dialog RepairDialog")
         .focus_keys(
             move |backward, _arrow, _, cx| step_focus(backward, cx),
             move |window, cx| act_space(window, cx),
         )
-        .on_key_down(move |ev, _, cx| {
-            let k = ev.keystroke.key.as_str();
-            if k == "up" || k == "down" {
-                cx.stop_propagation();
-                step_cand(k == "down", cx);
-            }
+        .on_action(move |_: &RepairUp, _, cx| {
+            cx.stop_propagation();
+            step_up(false, cx);
+        })
+        .on_action(move |_: &RepairDown, _, cx| {
+            cx.stop_propagation();
+            step_down(true, cx);
         })
         .child(body)
         .record_bounds(dlg.bounds.clone());
 
-    ModalFrame::new("repair-dialog", ModalPlacement::Centered, card).into_any_element()
+    ModalFrame::new("repair-dialog", ModalPlacement::Window, card).into_any_element()
 }
 
 #[cfg(test)]

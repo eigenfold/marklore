@@ -1950,6 +1950,10 @@ impl Editor {
         viewer::close_diagram_viewer(self, window, cx);
     }
 
+    pub(crate) fn diagram_viewer_focus_handle(&self) -> Option<gpui::FocusHandle> {
+        viewer::viewer_focus_handle(self)
+    }
+
     /// The viewer's zoom (natural size = 1), its fit, and the bitmap width.
     #[cfg(feature = "shot")]
     pub(crate) fn viewer_state(&self, window: &Window) -> Option<String> {

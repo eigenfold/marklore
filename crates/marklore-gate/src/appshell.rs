@@ -37,41 +37,70 @@ use crate::tabs::{Tab, TabId};
 use crate::textblock::TextStyle;
 use crate::shell_style::{radius, start as css};
 
-/// Captured before the native picker, carried by the save even if it waits.
+/// Which full-window (L3) modal is currently on top, in `Shell::render` priority order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopModal {
+    QuitPrompt,
+    ShowcasePrompt,
+    CloseConfirm,
+    TreeDialog,
+    Settings,
+    GroupDialog,
+    MultiExport,
+    PeekModal,
+    Editor(crate::editor::EditorL3Modal),
+}
+
+/// Captured before a modal or native picker, carried until the last one closes.
 #[derive(Default)]
 pub(crate) struct SaveAsFocus {
+    tab: Option<TabId>,
     focused: Option<gpui::WeakFocusHandle>,
     title: Option<gpui::EntityId>,
 }
 
 impl SaveAsFocus {
-    pub(crate) fn capture(shell: &Shell, id: gpui::EntityId, window: &Window, cx: &App) -> Self {
-        let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else {
-            return Self::default();
-        };
+    pub(crate) fn from_focus(
+        shell: &Shell,
+        focused: Option<gpui::FocusHandle>,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
+        let tab = shell.active_tab().map(|t| t.id);
+        let title = shell.editor().and_then(|ed| {
+            ed.read(cx)
+                .title_edit()
+                .filter(|f| {
+                    let fh = gpui::Focusable::focus_handle(f.input().read(cx), cx);
+                    focused.as_ref() == Some(&fh) || f.input().read(cx).is_focused(window)
+                })
+                .map(|f| f.input().entity_id())
+        });
         Self {
-            focused: window.focused(cx).map(|f| f.downgrade()),
-            title: ed.read(cx).title_edit()
-                .filter(|f| f.input().read(cx).is_focused(window))
-                .map(|f| f.input().entity_id()),
+            tab,
+            focused: focused.map(|f| f.downgrade()),
+            title,
+        }
+    }
+
+    pub(crate) fn capture_window(shell: &Shell, window: &Window, cx: &App) -> Self {
+        Self::from_focus(shell, window.focused(cx), window, cx)
+    }
+
+    pub(crate) fn capture(shell: &Shell, id: gpui::EntityId, window: &Window, cx: &App) -> Self {
+        if shell.editor().is_some_and(|ed| ed.entity_id() == id) {
+            Self::capture_window(shell, window, cx)
+        } else {
+            Self::default()
         }
     }
 
     pub(crate) fn restore(&self, shell: &mut Shell, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Shell>) {
         let left_at = self.focused.as_ref().and_then(|h| h.upgrade());
-        let Some(ed) = shell.can_return_focus_to(id, &[left_at.as_ref()], window, cx) else { return };
-        if let Some(field) = ed.read(cx).title_edit()
-            && !field.renaming()
-            && self.title == Some(field.input().entity_id())
-        {
-            window.focus(&gpui::Focusable::focus_handle(field.input().read(cx), cx), cx);
+        if shell.can_return_focus_to(id, &[left_at.as_ref()], window, cx).is_none() {
             return;
         }
-        if self.title.is_none()
-            && let Some(handle) = left_at
-            && handle != shell.focus
-            && (window.focused(cx).as_ref() == Some(&handle) || handle.is_rendered(window))
-        {
+        if let Some(handle) = shell.valid_saved_focus(self, window, cx) {
             window.focus(&handle, cx);
         } else {
             shell.restore_focus(window, cx);
@@ -503,17 +532,317 @@ impl Shell {
         self.has_l3_modal(cx) || self.tree_dialog.is_some()
     }
 
-    /// Computes `shell_modal_open` from the window's modal state and pushes it to every loaded note.
-    pub(crate) fn sync_shell_modal_open(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let open = self.has_shell_modal(cx);
-        for tab in &self.tabs {
-            if let Some(ed) = tab.editor()
-                && ed.read(cx).shell_modal_open() != open
-            {
-                let w = window.as_mut().map(|w| &mut **w);
-                ed.update(cx, |e, cx| e.sync_shell_modal(open, w, cx));
+    /// Switches to tab `ix` unless a dialog or name prompt blocks shell actions.
+    pub(crate) fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
+        self.activate(ix, window, cx);
+    }
+
+    pub(crate) fn dismiss_shell_menus(&mut self, cx: &mut Context<Self>) {
+        self.tree_menu = None;
+        self.tab_ext.menu = None;
+        self.hide_tab_preview(None, cx);
+    }
+
+    /// Ends any in-progress tree, tab, split, library-width, or editor drag without committing.
+    pub(crate) fn cancel_active_drags_for_modal(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.tree.as_ref().is_some_and(|t| t.drag.is_some()) {
+            if let Some(w) = window.as_deref_mut() {
+                self.tree_drag_end(None, w, cx);
+            } else if let Some(tree) = self.tree.as_mut() {
+                let _ = tree.end_drag(cx);
+                self.set_tree_drag_fast(false, cx);
             }
         }
+        if let Some(w) = window.as_deref_mut() {
+            let _ = self.finish_tab_drag(false, w, cx);
+        } else if self.tab_ext.drag.borrow_mut().take().is_some() {
+            self.tab_ext.pressed_tab.set(None);
+            self.set_tab_drag_fast(false, cx);
+        }
+        if self.split_drag.resizing {
+            self.split_drag.resizing = false;
+            self.split_drag.captured_anchor = None;
+            self.split_drag.live_split = None;
+            if let Some(ed) = self.split_drag.drag_editor.take() {
+                let clear_live = !self.is_window_resizing() && !self.is_library_resizing();
+                crate::editsplit::set_split_drag_lists_fast(&ed, false, clear_live, cx);
+            }
+        }
+        if self.is_library_resizing() {
+            self.cancel_library_resize(cx);
+        }
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |e, cx| {
+                e.stop_drag();
+                e.cancel_index_drag(cx);
+                e.stop_source_scrolling(cx);
+            });
+        }
+    }
+
+    pub(crate) fn handle_shell_mouse_move(
+        &mut self,
+        ev: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::tabs::TabStripView>> {
+        let split_or_lib = self.split_drag.resizing || self.is_library_resizing();
+        let tab_drag = self.tab_ext.drag.borrow().is_some();
+        if self.has_l3_modal(cx) {
+            if split_or_lib || tab_drag {
+                self.cancel_active_drags_for_modal(Some(window), cx);
+            }
+            return None;
+        }
+        let left_down = ev.pressed_button == Some(MouseButton::Left);
+        if split_or_lib {
+            self.update_split_drag(ev.position.x, left_down, window, cx);
+            self.update_library_resize(ev.position.x, left_down, cx);
+        }
+        tab_drag.then(|| self.tab_ext.strip_view.clone())
+    }
+
+    pub(crate) fn handle_shell_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal(cx) {
+            self.cancel_active_drags_for_modal(Some(window), cx);
+            return;
+        }
+        let _ = self.finish_split_drag(window, cx);
+        self.finish_library_resize(cx);
+        let _ = self.finish_tab_drag(true, window, cx);
+    }
+
+    /// Runs once right before a Shell-owned L3 modal becomes visible: captures return
+    /// focus (if no modal is already open), clears stale batch-close runs when requested,
+    /// closes menus/previews, cancels drags, and leaves the active note's editing state once.
+    pub(crate) fn before_shell_modal_open(
+        &mut self,
+        clear_batch_close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_l3_modal(cx) {
+            self.capture_modal_return_focus(window, cx);
+        }
+        if clear_batch_close {
+            self.tab_ext.pending_batch_close.clear();
+        }
+        self.dismiss_shell_menus(cx);
+        self.cancel_active_drags_for_modal(Some(window), cx);
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |e, cx| e.leave_tab(window, cx));
+        }
+    }
+
+    /// Tells a single loaded note the window's current `shell_modal_open` flag.
+    pub(crate) fn sync_note_shell_modal(&self, ed: &Entity<Editor>, cx: &mut Context<Self>) {
+        let open = self.has_shell_modal(cx);
+        if ed.read(cx).shell_modal_open() != open {
+            ed.update(cx, |e, cx| e.sync_shell_modal(open, cx));
+        }
+    }
+
+    /// Runs after `NotePeek` opens its own grant/external-link dialog so `Shell`
+    /// captures return focus, cancels drags/menus, leaves the active note, and syncs state.
+    pub(crate) fn on_peek_modal_opened(
+        &mut self,
+        prev: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.note_peek().read(cx).has_modal() {
+            return;
+        }
+        let saved = SaveAsFocus::from_focus(self, prev, window, cx);
+        self.set_modal_return_focus_if_empty(saved);
+        self.tab_ext.pending_batch_close.clear();
+        self.dismiss_shell_menus(cx);
+        self.cancel_active_drags_for_modal(Some(window), cx);
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |e, cx| e.leave_tab(window, cx));
+        }
+        self.sync_shell_modal_open(cx);
+        self.focus_top_l3_modal(window, cx);
+        cx.notify();
+    }
+
+    /// Computes `shell_modal_open` from the window's modal state and pushes it to every loaded note.
+    pub(crate) fn sync_shell_modal_open(&mut self, cx: &mut Context<Self>) {
+        let open = self.has_shell_modal(cx);
+        if open {
+            self.cancel_active_drags_for_modal(None, cx);
+        }
+        let editors: Vec<Entity<Editor>> = self.tabs.iter().filter_map(|t| t.editor().cloned()).collect();
+        for ed in editors {
+            if ed.read(cx).shell_modal_open() != open {
+                ed.update(cx, |e, cx| e.sync_shell_modal(open, cx));
+            }
+        }
+    }
+
+    /// Validates that `saved` still belongs to a rendered, editable control in the active
+    /// tab or a visible dock. Used by both modal restoration and `SaveAsFocus`.
+    pub(crate) fn valid_saved_focus(
+        &self,
+        saved: &SaveAsFocus,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::FocusHandle> {
+        let same_tab = saved.tab == self.active_tab().map(|t| t.id);
+        if saved.title.is_some() {
+            if !same_tab {
+                return None;
+            }
+            let ed = self.editor()?;
+            let field = ed.read(cx).title_edit()?;
+            if !field.renaming() && saved.title == Some(field.input().entity_id()) {
+                return Some(gpui::Focusable::focus_handle(field.input().read(cx), cx));
+            }
+            return None;
+        }
+        let handle = saved.focused.as_ref()?.upgrade()?;
+        if handle == self.focus {
+            return None;
+        }
+        if window.focused(cx).as_ref() != Some(&handle) && !handle.is_rendered(window) {
+            return None;
+        }
+        if self.sidebar_visible {
+            if self.tree.as_ref().is_some_and(|t| t.focus == handle) {
+                return Some(handle);
+            }
+            if self.search.as_ref().is_some_and(|s| {
+                s.list_focus == handle || gpui::Focusable::focus_handle(s.input.read(cx), cx) == handle
+            }) {
+                return Some(handle);
+            }
+        }
+        if self.outline_visible && self.outline_view.read(cx).has_focus_handle(&handle) {
+            return Some(handle);
+        }
+        if !same_tab {
+            return None;
+        }
+        if self.is_showing_start() && self.start_contents.read(cx).focus_handle() == handle {
+            return Some(handle);
+        }
+        if let Some(ed) = self.editor() {
+            let e = ed.read(cx);
+            if e.focus == handle && !e.modes.is_source() {
+                return Some(handle);
+            }
+            if e.modes.source_focus.as_ref() == Some(&handle)
+                && e.modes.source.is_some()
+                && (e.modes.is_source() || e.is_split_shown())
+            {
+                return Some(handle);
+            }
+            if e.find.as_ref().is_some_and(|f| {
+                gpui::Focusable::focus_handle(e.find_input.read(cx), cx) == handle
+                    || (f.replace_open && gpui::Focusable::focus_handle(f.replace_input.read(cx), cx) == handle)
+            }) {
+                return Some(handle);
+            }
+            if e.toolbar_form_owns_focus(&handle, cx) {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    /// Gives keyboard focus to the topmost open L3 modal, returning whether one existed.
+    pub(crate) fn focus_top_l3_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(top) = self.top_l3_modal(cx) else {
+            return false;
+        };
+        match top {
+            TopModal::QuitPrompt | TopModal::ShowcasePrompt | TopModal::CloseConfirm => {
+                let fh = self.dialog_focus.handle.clone();
+                window.focus(&fh, cx);
+                true
+            }
+            TopModal::TreeDialog => {
+                let fh = match &self.tree_dialog {
+                    Some(crate::treedialogs::TreeDialog::PickFolder {
+                        kb_focus: crate::treedialogs::PickFolderFocus::Input,
+                        ..
+                    }) => self.tree_input.read(cx).focus_handle(cx),
+                    _ => self.tree_dialog_focus.handle.clone(),
+                };
+                window.focus(&fh, cx);
+                true
+            }
+            TopModal::Settings => {
+                let fh = self.settings_focus_handle();
+                window.focus(&fh, cx);
+                true
+            }
+            TopModal::GroupDialog => {
+                let fh = self.tab_ext.group_dialog.as_ref().and_then(|d| {
+                    if d.kb_focus == crate::tabbar_ext::GroupDialogFocus::Input {
+                        self.tab_ext
+                            .group_input
+                            .as_ref()
+                            .map(|inp| inp.read(cx).focus_handle(cx))
+                            .or_else(|| Some(d.focus.handle.clone()))
+                    } else {
+                        Some(d.focus.handle.clone())
+                    }
+                });
+                if let Some(fh) = fh {
+                    window.focus(&fh, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            TopModal::MultiExport => {
+                if let Some(fh) = self.multi_export_focus_handle(cx) {
+                    window.focus(&fh, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            TopModal::PeekModal => {
+                let fh = self.note_peek().read(cx).modal_focus_handle().clone();
+                window.focus(&fh, cx);
+                true
+            }
+            TopModal::Editor(_) => self
+                .editor()
+                .cloned()
+                .is_some_and(|ed| ed.update(cx, |e, cx| e.focus_own_l3_modal(window, cx))),
+        }
+    }
+
+    /// Restores keyboard focus after a Shell-owned L3 modal closes: topmost remaining modal,
+    /// active tree name prompt, validated saved pre-modal control, or active note.
+    pub(crate) fn restore_after_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_top_l3_modal(window, cx) {
+            return;
+        }
+        if matches!(self.tree_dialog, Some(crate::treedialogs::TreeDialog::NamePrompt { .. })) {
+            let fh = self.tree_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            return;
+        }
+        let saved = self.take_modal_return_focus();
+        if let Some(fh) = saved.as_ref().and_then(|s| self.valid_saved_focus(s, window, cx)) {
+            window.focus(&fh, cx);
+            self.capture_focus_origin(window, cx);
+        } else {
+            self.restore_focus(window, cx);
+        }
+    }
+
+    /// Syncs `shell_modal_open` across all loaded notes and restores focus appropriately.
+    pub(crate) fn finish_shell_modal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_shell_modal_open(cx);
+        self.restore_after_modal(window, cx);
     }
 
     pub(crate) fn recent_add(&mut self, p: &Path, cx: &mut App) {
@@ -1257,6 +1586,9 @@ impl Shell {
     /// saved through the serialized tree-write queue, then renamed when its
     /// leading heading changed; an untitled note asks where to go.
     pub(crate) fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         let Some(ix) = self.active else { return };
         if self.tabs[ix].is_generated_folder(cx) {
             self.show_toast(t("自动生成的目录为只读视图"), false, cx);
@@ -1293,14 +1625,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if clear_modal {
-            self.dialog_focus.sync(false, &self.focus, window, cx);
-            self.sync_shell_modal_open(None, cx);
+            self.dialog_focus.close();
+            self.sync_shell_modal_open(cx);
         }
         if closing {
             self.cancel_save_close(true);
-            if !self.has_l3_modal(cx) {
-                self.restore_focus(window, cx);
-            }
+            self.restore_after_modal(window, cx);
         }
         if clear_modal || closing {
             cx.notify();
@@ -1311,6 +1641,9 @@ impl Shell {
     /// writes there; the tab then holds that file. `after`: a tab or the
     /// window closing once it is saved.
     pub(crate) fn save_as_dialog(&mut self, ix: usize, after: Option<AfterClose>, window: &mut Window, cx: &mut Context<Self>) {
+        if after.is_none() && self.blocks_shell_keys(cx) {
+            return;
+        }
         let Some(tab) = self.tabs.get(ix) else {
             self.abort_save_close(false, after.is_some(), window, cx);
             return;
@@ -1855,7 +2188,7 @@ pub(crate) fn shell_actions<E: InteractiveElement>(d: E, cx: &mut Context<Shell>
         .on_action(cx.listener(|s, _: &NewNote, w, cx| s.new_note(w, cx)))
         .on_action(cx.listener(|s, _: &NewTab, w, cx| s.open_start_tab(w, cx)))
         .on_action(cx.listener(|s, _: &SaveAs, w, cx| {
-            if let Some(ix) = s.active.filter(|_| !s.blocks_shell_keys(cx)) {
+            if let Some(ix) = s.active {
                 s.save_as_dialog(ix, None, w, cx);
             }
         }))
@@ -2138,6 +2471,28 @@ impl Shell {
                         }
                         inserted
                     }),
+                    on_modal_opened: {
+                        let w_modal = weak_peek.clone();
+                        std::rc::Rc::new(move |prev, window, cx| {
+                            let w_modal = w_modal.clone();
+                            window.defer(cx, move |w, cx| {
+                                let _ = w_modal.update(cx, |shell, cx| {
+                                    shell.on_peek_modal_opened(prev, w, cx);
+                                });
+                            });
+                        })
+                    },
+                    on_modal_closed: {
+                        let w_modal = weak_peek.clone();
+                        std::rc::Rc::new(move |window, cx| {
+                            let w_modal = w_modal.clone();
+                            window.defer(cx, move |w, cx| {
+                                let _ = w_modal.update(cx, |shell, cx| {
+                                    shell.finish_shell_modal_close(w, cx);
+                                });
+                            });
+                        })
+                    },
                     snap_guides: std::rc::Rc::new(move |viewport, cx| {
                         w_guides
                             .upgrade()
@@ -2150,7 +2505,7 @@ impl Shell {
             )
         });
         cx.observe(&peek, |shell, _, cx| {
-            shell.sync_shell_modal_open(None, cx);
+            shell.sync_shell_modal_open(cx);
             cx.notify();
         })
         .detach();
@@ -2279,10 +2634,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.before_shell_modal_open(true, window, cx);
         self.toast = None;
         self.showcase_mut().prompt = Some(prompt);
-        self.sync_shell_modal_open(Some(window), cx);
-        self.dialog_focus.sync(true, &self.focus, window, cx);
+        self.sync_shell_modal_open(cx);
+        self.dialog_focus.open_focus(window, cx);
         cx.notify();
     }
 
@@ -2295,19 +2651,18 @@ impl Shell {
         let Some(prompt) = self.showcase_mut().prompt.take() else {
             return;
         };
-        self.dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_shell_modal_open(None, cx);
+        self.dialog_focus.close();
         match choice {
             crate::showcase::ShowcaseChoice::Cancel => {
-                if !self.has_l3_modal(cx) {
-                    self.restore_focus(window, cx);
-                }
+                self.finish_shell_modal_close(window, cx);
                 cx.notify();
             }
             crate::showcase::ShowcaseChoice::OpenExisting => {
+                self.sync_shell_modal_open(cx);
                 self.finish_open_showcase(prompt.existing, window, cx);
             }
             crate::showcase::ShowcaseChoice::NewCopy => {
+                self.sync_shell_modal_open(cx);
                 if self.showcase().is_busy() {
                     return;
                 }
@@ -3583,8 +3938,9 @@ mod tests {
         settings.edit_split = false;
         crate::settings::set(settings);
 
-        let b_text = "paragraph line\n\n".repeat(80);
-        let a_text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n{b_text}");
+        let b_text = format!("# Different Heading\n\n{}", "paragraph line\n\n".repeat(80));
+        let a_text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n[b](b.md)\n\n{}", "paragraph line\n\n".repeat(80));
+        let img_text = format!("![pic](../outside.png)\n\n{}", "paragraph line\n\n".repeat(80));
         let cols: Vec<&str> = row.split('\t').collect();
         let [case, note_col, win_col, toast_col, keys_col, wheel_col] = cols[..] else {
             panic!("bad row: {row:?}");
@@ -3594,28 +3950,43 @@ mod tests {
         let want_toast = toast_col == "yes";
         let want_keys = keys_col == "yes";
         let want_wheel = wheel_col == "yes";
+        let is_source_case = case.starts_with("source-");
 
         let dir = marklore_core::paths::canonical_temp_dir()
             .join(format!("marklore-l3-modals-{case}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("lib");
-        std::fs::create_dir_all(&lib).unwrap();
+        let sub = lib.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
         let a_path = lib.join("a.md");
         let b_path = lib.join("b.md");
+        let img_path = lib.join("img.md");
+        let outside_img = dir.join("outside.png");
         std::fs::write(&a_path, &a_text).unwrap();
         std::fs::write(&b_path, &b_text).unwrap();
+        std::fs::write(&img_path, &img_text).unwrap();
+        std::fs::write(&outside_img, [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+            0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+            0x42, 0x60, 0x82,
+        ]).unwrap();
+        if case == "tree-pick-index-issue" {
+            std::fs::write(lib.join("SUMMARY.md"), "- [One](missing1.md)\n- [Two](missing2.md)\n").unwrap();
+        } else if case == "tree-ask-index-repair" {
+            std::fs::write(lib.join("SUMMARY.md"), "- [One](missing1.md)\n").unwrap();
+        }
         let settings_path = dir.join("settings.cfg");
 
         let mut cx = TestAppContext::single();
         cx.update(|cx| {
             cx.set_reduce_motion(true);
-            crate::editor::bind_keys(cx);
-            crate::shell::bind_keys(cx);
-            crate::find::bind_keys(cx);
-            crate::treedialogs::bind_keys(cx);
-            crate::tree::bind_keys(cx);
-            crate::dialog::bind_keys(cx);
-            crate::diagram_view::bind_keys(cx);
+            crate::bind_all(cx);
         });
         let style = crate::editor::state_tests::test_style();
         let lib_for_shell = lib.clone();
@@ -3634,14 +4005,15 @@ mod tests {
         let (tid0, ed0) = vcx.update(|w, cx| {
             w.activate_window();
             shell.update(cx, |s, cx| {
-                s.open_paths(vec![a_path.clone(), b_path.clone()], w, cx);
+                let open_first = if case == "editor-image-grant" { img_path.clone() } else { a_path.clone() };
+                s.open_paths(vec![open_first, b_path.clone()], w, cx);
                 assert_eq!(s.tabs.len(), 2, "{case}");
                 for tab in &s.tabs {
                     if let Some(ed) = tab.editor() {
                         ed.update(cx, |e, cx| {
                             e.set_mode(Mode::Edit, w, cx);
-                            if e.doc.blocks.len() > 1 {
-                                e.move_to(Caret { path: TextPath::top(1), at: 0 }, false, cx);
+                            if e.doc.blocks.len() > 2 {
+                                e.move_to(Caret { path: TextPath::top(2), at: 0 }, false, cx);
                             }
                         });
                     }
@@ -3650,21 +4022,75 @@ mod tests {
                 (s.tabs[0].id, s.tabs[0].editor().cloned().unwrap())
             })
         });
-        vcx.run_until_parked();
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
-        vcx.run_until_parked();
+        let pump = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+        let wait_until = |vcx: &mut gpui::VisualTestContext, label: &str, pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+            for _ in 0..80 {
+                if pred(vcx) {
+                    return;
+                }
+                vcx.executor().advance_clock(std::time::Duration::from_millis(20));
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+            }
+            assert!(pred(vcx), "{case}: timed out waiting for {label}");
+        };
+        pump(vcx);
+
+        if is_source_case {
+            vcx.update(|w, cx| ed0.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+            pump(vcx);
+        }
+
+        let trigger_reload_disk = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                if is_source_case {
+                    let src = ed0.read(cx).modes.source.clone().unwrap();
+                    src.update(cx, |v, cx| v.replace_text_in_range(None, "EDIT\n", w, cx));
+                } else {
+                    ed0.update(cx, |e, cx| e.paste_text("EDIT\n", cx));
+                }
+            });
+            std::fs::write(&a_path, format!("external\n\n{a_text}")).unwrap();
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.refresh_tab_disk(0, w, cx)));
+            wait_until(vcx, "disk conflict", &|vcx| {
+                vcx.update(|_, cx| shell.read(cx).active_conflict().is_some())
+            });
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.conflict_load(w, cx)));
+        };
 
         match case {
             "none" => {}
             "settings" => {
                 vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
             }
-            "close-confirm" => {
+            "close-confirm" | "source-close-confirm" => {
                 vcx.update(|w, cx| shell.update(cx, |s, cx| s.confirm(tid0, AfterClose::Tab, w, cx)));
             }
             "quit-prompt" => {
                 vcx.update(|w, cx| {
                     shell.update(cx, |s, cx| s.open_quit_prompt(crate::session::QuitPrompt::Dirty, w, cx));
+                });
+            }
+            "quit-prompt-write-error" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_quit_prompt(
+                            crate::session::QuitPrompt::WriteError { error: "disk full".into(), dirty: true },
+                            w,
+                            cx,
+                        );
+                    });
+                });
+            }
+            "quit-prompt-access" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_quit_prompt(crate::session::QuitPrompt::AccessNotInForce, w, cx);
+                    });
                 });
             }
             "showcase-prompt" => {
@@ -3684,6 +4110,19 @@ mod tests {
                     });
                 });
             }
+            "group-dialog-edit" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_group_dialog(crate::tabbar_ext::GroupDialogMode::CreateForTab(tid0), w, cx);
+                        if let Some(inp) = s.tab_ext.group_input.clone() {
+                            inp.update(cx, |i, cx| i.set_text("GroupA", cx));
+                        }
+                        s.submit_group_dialog(w, cx);
+                        let gid = s.tab_groups[0].id.clone();
+                        s.open_group_dialog(crate::tabbar_ext::GroupDialogMode::EditGroup(gid), w, cx);
+                    });
+                });
+            }
             "multi-export" => {
                 vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_multi_export_picker(w, cx)));
             }
@@ -3695,10 +4134,120 @@ mod tests {
                     });
                 });
             }
+            "tree-ask-create-index" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        crate::treedialogs::open_create_index_for_editor(s, sub.clone(), ed0.entity_id(), w, cx);
+                    });
+                });
+            }
+            "tree-pick-folder" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        let target = s.tree_target_for_row(&b_path, false, cx).expect("b.md tree target");
+                        s.enqueue_tree_op(crate::treedialogs::TreeOpJob::OpenPickFolder { target }, w, cx);
+                    });
+                });
+                wait_until(vcx, "PickFolder", &|vcx| {
+                    vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::PickFolder { .. })))
+                });
+            }
+            "tree-ask-links" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.open_name_prompt(
+                            crate::treedialogs::NamePromptKind::Rename {
+                                old_name: "b.md".into(),
+                                is_dir: false,
+                            },
+                            lib.clone(),
+                            "b.md",
+                            w,
+                            cx,
+                        );
+                        s.tree_input.update(cx, |inp, cx| inp.set_text("b-renamed.md", cx));
+                        s.submit_tree_dialog(w, cx);
+                    });
+                });
+                wait_until(vcx, "AskLinks", &|vcx| {
+                    vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. })))
+                });
+            }
+            "tree-ask-unify" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.start_unify_note(&b_path, w, cx);
+                    });
+                });
+                wait_until(vcx, "AskUnify", &|vcx| {
+                    vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskUnify { .. })))
+                });
+            }
+            "tree-pick-index-issue" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.enqueue_tree_op(
+                            crate::treedialogs::TreeOpJob::StartRepairIndex { folder: lib.clone() },
+                            w,
+                            cx,
+                        );
+                    });
+                });
+                wait_until(vcx, "PickIndexIssue", &|vcx| {
+                    vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::PickIndexIssue { .. })))
+                });
+            }
+            "tree-ask-index-repair" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.enqueue_tree_op(
+                            crate::treedialogs::TreeOpJob::StartRepairIndex { folder: lib.clone() },
+                            w,
+                            cx,
+                        );
+                    });
+                });
+                wait_until(vcx, "AskIndexRepair", &|vcx| {
+                    vcx.update(|_, cx| matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskIndexRepair { .. })))
+                });
+            }
             "peek-external-link" => {
                 let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
                 vcx.update(|w, cx| {
                     peek.update(cx, |pk, cx| pk.confirm_external_link("https://example.com".into(), w, cx));
+                });
+            }
+            "peek-image-grant" => {
+                let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
+                let lib_for_peek = lib.clone();
+                let img_for_peek = img_path.clone();
+                vcx.update(|_, cx| {
+                    peek.update(cx, |pk, cx| {
+                        pk.request(
+                            crate::linkpreview::PeekRequest {
+                                path: img_for_peek,
+                                library_root: Some(lib_for_peek),
+                                location: crate::linkpreview::PeekLocation::Top,
+                                placement: crate::linkpreview::PeekPlacement::InlineRect(gpui::Bounds::new(
+                                    gpui::point(px(100.0), px(100.0)),
+                                    gpui::size(px(100.0), px(24.0)),
+                                )),
+                                trigger: crate::linkpreview::PeekTrigger::Explicit,
+                                source: crate::linkpreview::PeekSourceKind::ProseLink { href: "img.md".into() },
+                                return_focus: None,
+                                step: None,
+                                on_open: None,
+                                above_modal: false,
+                                live_doc: None,
+                            },
+                            cx,
+                        );
+                    });
+                });
+                wait_until(vcx, "peek image grant target", &|vcx| {
+                    vcx.update(|w, cx| {
+                        peek.update(cx, |pk, cx| pk.script_image_grant("../outside.png", w, cx).is_ok())
+                    })
                 });
             }
             "editor-modal" => {
@@ -3718,6 +4267,36 @@ mod tests {
                     });
                 });
             }
+            "editor-external-link" => {
+                vcx.update(|w, cx| {
+                    ed0.update(cx, |e, cx| {
+                        e.open_resolved_link(
+                            crate::links::ResolvedLink::Web("https://example.com".into()),
+                            OpenDisposition::Default,
+                            w,
+                            cx,
+                        );
+                    });
+                });
+            }
+            "editor-image-grant" => {
+                wait_until(vcx, "editor image grant target", &|vcx| {
+                    vcx.update(|w, cx| {
+                        ed0.update(cx, |e, cx| e.script_image_grant("../outside.png", w, cx).is_ok())
+                    })
+                });
+            }
+            "editor-reload-disk" | "source-editor-reload-disk" => {
+                trigger_reload_disk(vcx);
+            }
+            "editor-keep-window" => {
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.disk.kept_session = Some(crate::session::Session::default());
+                        s.ask_keep_window(w, cx);
+                    });
+                });
+            }
             "repair-dialog" => {
                 vcx.update(|w, cx| {
                     ed0.update(cx, |e, cx| e.open_repair_dialog("missing.md".into(), w, cx));
@@ -3726,6 +4305,9 @@ mod tests {
             "diagram-viewer" => {
                 vcx.update(|w, cx| {
                     ed0.update(cx, |e, cx| e.open_diagram_viewer(&TextPath::top(0), w, cx).unwrap());
+                });
+                wait_until(vcx, "diagram viewer compiled", &|vcx| {
+                    vcx.update(|_, cx| !ed0.read(cx).viewer_is_loading())
                 });
             }
             "toolbar-form" => {
@@ -3778,12 +4360,11 @@ mod tests {
             other => panic!("unknown l3-modals case: {other}"),
         }
 
-        vcx.run_until_parked();
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
-        vcx.run_until_parked();
+        pump(vcx);
 
         let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
-        let (before_scroll, pos, before_viewer, before_text) = vcx.update(|w, cx| {
+        let src_ent = vcx.update(|_, cx| ed.read(cx).modes.source.clone());
+        let (before_scroll, pos, before_viewer, before_text, before_mode) = vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.show_toast("shell-toast", false, cx);
                 assert_eq!(s.has_l3_modal(cx), want_win, "{case}: window_blocked");
@@ -3795,12 +4376,24 @@ mod tests {
                 assert_eq!(e.has_l3_modal(), want_note, "{case}: note_blocked");
                 assert_eq!(e.image_editing(), !want_note, "{case}: image_editing");
                 assert_eq!(e.render_toast(cx).is_none(), want_toast, "{case}: editor toast");
-                (
-                    e.list.logical_scroll_top(),
-                    e.list.viewport_bounds().center(),
-                    e.viewer_state(w),
-                    e.note_text(),
-                )
+                if is_source_case {
+                    let s = src_ent.as_ref().unwrap().read(cx);
+                    (
+                        s.list.logical_scroll_top(),
+                        s.list.viewport_bounds().center(),
+                        e.viewer_state(w),
+                        s.buf.text.clone(),
+                        e.modes.mode,
+                    )
+                } else {
+                    (
+                        e.list.logical_scroll_top(),
+                        e.list.viewport_bounds().center(),
+                        e.viewer_state(w),
+                        e.note_text(),
+                        e.modes.mode,
+                    )
+                }
             })
         });
 
@@ -3812,22 +4405,80 @@ mod tests {
         });
         vcx.run_until_parked();
         vcx.update(|w, cx| {
-            let e = ed.read(cx);
-            assert_eq!(e.list.logical_scroll_top() == before_scroll, want_wheel, "{case}: wheel_stopped");
-            if case == "diagram-viewer" && before_viewer.as_deref() != Some("loading") {
-                assert_ne!(e.viewer_state(w), before_viewer, "{case}: viewer takes wheel");
+            let cur_scroll = if is_source_case {
+                src_ent.as_ref().unwrap().read(cx).list.logical_scroll_top()
+            } else {
+                ed.read(cx).list.logical_scroll_top()
+            };
+            assert_eq!(cur_scroll == before_scroll, want_wheel, "{case}: wheel_stopped (lines)");
+            if case == "diagram-viewer" {
+                assert_ne!(before_viewer.as_deref(), Some("loading"), "{case}: viewer compiled");
+                assert_ne!(ed.read(cx).viewer_state(w), before_viewer, "{case}: viewer takes wheel");
             }
+        });
+
+        let after_lines_scroll = vcx.update(|_, cx| {
+            if is_source_case {
+                src_ent.as_ref().unwrap().read(cx).list.logical_scroll_top()
+            } else {
+                ed.read(cx).list.logical_scroll_top()
+            }
+        });
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-60.0))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let cur_scroll = if is_source_case {
+                src_ent.as_ref().unwrap().read(cx).list.logical_scroll_top()
+            } else {
+                ed.read(cx).list.logical_scroll_top()
+            };
+            assert_eq!(cur_scroll == after_lines_scroll, want_wheel, "{case}: wheel_stopped (pixels)");
         });
 
         if want_note {
             vcx.update(|w, cx| {
-                ed.update(cx, |e, cx| {
-                    let fh = e.focus.clone();
+                if is_source_case {
+                    let s = src_ent.as_ref().unwrap();
+                    let fh = s.read(cx).focus.clone();
                     w.focus(&fh, cx);
-                    e.replace_text_in_range(None, "Z", w, cx);
-                    assert_eq!(e.note_text(), before_text, "{case}: typing blocked");
-                });
+                    s.update(cx, |v, cx| v.replace_text_in_range(None, "Z", w, cx));
+                    assert_eq!(s.read(cx).buf.text, before_text, "{case}: source typing blocked");
+                } else {
+                    ed.update(cx, |e, cx| {
+                        let fh = e.focus.clone();
+                        w.focus(&fh, cx);
+                        e.replace_text_in_range(None, "Z", w, cx);
+                        assert_eq!(e.note_text(), before_text, "{case}: typing blocked");
+                    });
+                }
             });
+            let mode_key = if is_source_case { "ctrl-1" } else { "ctrl-3" };
+            vcx.simulate_keystrokes(mode_key);
+            vcx.simulate_keystrokes("ctrl-tab");
+            vcx.simulate_keystrokes("ctrl-r");
+            vcx.simulate_keystrokes("backspace");
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.modes.mode, before_mode, "{case}: mode key blocked");
+                if case == "diagram-viewer" {
+                    assert!(e.diagram_viewer.is_some(), "{case}: viewer stays open under ctrl-3");
+                }
+            });
+        }
+
+        if case == "toolbar-form" {
+            let form_b = vcx.update(|_, cx| ed.read(cx).toolbar_form_bounds()).expect("toolbar form bounds");
+            let outside = gpui::point(px(12.0), px(12.0));
+            assert!(!form_b.contains(&outside), "{case}: outside point");
+            vcx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+            vcx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+            vcx.run_until_parked();
+            assert!(vcx.update(|_, cx| ed.read(cx).toolbar.form.is_none()), "{case}: outside click closes L2 form");
         }
 
         vcx.update(|w, cx| {
@@ -3838,6 +4489,508 @@ mod tests {
             });
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    fn make_modal_test_window<'a>(
+        label: &str,
+        cx: &'a mut gpui::TestAppContext,
+        setup_files: impl FnOnce(&Path, &Path),
+    ) -> (PathBuf, PathBuf, gpui::Entity<Shell>, &'a mut gpui::VisualTestContext) {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-modal-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        setup_files(&dir, &lib);
+        let settings_path = dir.join("settings.cfg");
+        let mut settings = crate::settings::current();
+        settings.edit_split = false;
+        crate::settings::set(settings);
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::bind_all(cx);
+        });
+        let style = crate::editor::state_tests::test_style();
+        let lib_for_shell = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-modal", 18, settings_path, w, cx);
+            s.sidebar_visible = true;
+            let mut roots = crate::settings::LibraryRoots::default();
+            roots.add(lib_for_shell);
+            let mut tree = crate::tree::Tree::new(roots, cx);
+            tree.refresh_all(cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        (dir, lib, shell, vcx)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn modal_stack_closing_order_and_focus_restoration() {
+        use crate::modes::Mode;
+        use gpui::{Focusable as _, TestAppContext};
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("stack-focus", &mut cx, |_, lib| {
+            std::fs::write(lib.join("a.md"), "# Alpha\n\nBody text.\n").unwrap();
+            std::fs::write(lib.join("b.md"), "# Beta\n\nMore text.\n").unwrap();
+            std::fs::write(lib.join("SUMMARY.md"), "# Dir\n\n- [Alpha](a.md)\n").unwrap();
+        });
+        let a_path = lib.join("a.md");
+        let b_path = lib.join("b.md");
+        let idx_path = lib.join("SUMMARY.md");
+
+        let (tid0, ed0) = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![a_path.clone(), b_path.clone()], w, cx);
+                (s.tabs[0].id, s.tabs[0].editor().cloned().unwrap())
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        // (a) Library tree focus restored after closing CloseConfirm then Settings.
+        let tree_fh = vcx.update(|w, cx| {
+            let fh = shell.read(cx).tree.as_ref().unwrap().focus.clone();
+            w.focus(&fh, cx);
+            shell.update(cx, |s, cx| {
+                s.open_settings(None, w, cx);
+                s.confirm(tid0, AfterClose::Tab, w, cx);
+            });
+            fh
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(shell.read(cx).dialog_focus.handle.is_focused(w), "top CloseConfirm owns focus");
+            shell.update(cx, |s, cx| s.answer(crate::shell::Choice::Cancel, w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(shell.read(cx).settings_focus_handle().is_focused(w), "remaining Settings owns focus");
+            shell.update(cx, |s, cx| s.close_settings(w, cx));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, _| tree_fh.is_focused(w)), "tree focus restored");
+
+        // (b) Find input focus restored after Settings closes.
+        let find_fh = vcx.update(|w, cx| {
+            ed0.update(cx, |e, cx| {
+                e.open_find(w, cx);
+                let fh = e.find_input.read(cx).focus_handle(cx);
+                w.focus(&fh, cx);
+                fh
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_settings(w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, _| find_fh.is_focused(w)), "find input focus restored");
+
+        // (c) Source pane focus restored after Settings closes.
+        let src_fh = vcx.update(|w, cx| {
+            ed0.update(cx, |e, cx| {
+                e.close_find(w, cx);
+                e.set_mode(Mode::Source, w, cx);
+                let fh = e.modes.source_focus.clone().unwrap();
+                w.focus(&fh, cx);
+                fh
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_settings(w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, _| src_fh.is_focused(w)), "source pane focus restored");
+
+        // (d) Fallback to active note when saved pre-modal control (tree) is hidden.
+        let ed_fh = vcx.update(|w, cx| {
+            ed0.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+            w.focus(&tree_fh, cx);
+            shell.update(cx, |s, cx| {
+                s.open_settings(None, w, cx);
+                s.sidebar_visible = false;
+                s.close_settings(w, cx);
+            });
+            ed0.read(cx).focus.clone()
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, _| !tree_fh.is_focused(w) && ed_fh.is_focused(w)), "fallback to active note when tree hidden");
+
+        // (e) Index title rename field: focus returns to the note when closing modal ends/keeps edit.
+        let idx_ed = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![idx_path.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+                ed
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let row_pos = vcx.update(|_, cx| {
+            idx_ed.read(cx).index_view.as_ref().and_then(|ix| ix.shot_bounds.borrow().rows.values().next().map(|b| b.center()))
+        });
+        if let Some(pos) = row_pos {
+            vcx.simulate_mouse_move(pos, None, gpui::Modifiers::none());
+            vcx.simulate_mouse_down(pos, MouseButton::Left, gpui::Modifiers::none());
+            vcx.simulate_mouse_up(pos, MouseButton::Left, gpui::Modifiers::none());
+            vcx.simulate_keystrokes("f2");
+            vcx.run_until_parked();
+            let title_fh = vcx.update(|_, cx| {
+                idx_ed.read(cx).title_edit().map(|te| te.input().read(cx).focus_handle(cx))
+            });
+            if let Some(tfh) = title_fh {
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
+                vcx.run_until_parked();
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_settings(w, cx)));
+                vcx.run_until_parked();
+                let idx_focus = vcx.update(|_, cx| idx_ed.read(cx).focus.clone());
+                assert!(vcx.update(|w, _| tfh.is_focused(w) || idx_focus.is_focused(w)), "index title or note focus valid after close");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn diagram_viewer_blocks_mode_switch_keeps_zoom_and_restores_focus() {
+        use crate::modes::Mode;
+        use gpui::TestAppContext;
+        use marklore_core::edit::TextPath;
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("diagram-viewer", &mut cx, |_, lib| {
+            std::fs::write(lib.join("d.md"), "```mermaid\ngraph TD\nA-->B\n```\n\nBody.\n").unwrap();
+        });
+        let ed = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![lib.join("d.md")], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+                ed
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let orig_focus = vcx.update(|w, cx| {
+            let fh = ed.read(cx).focus.clone();
+            w.focus(&fh, cx);
+            ed.update(cx, |e, cx| e.open_diagram_viewer(&TextPath::top(0), w, cx).unwrap());
+            fh
+        });
+        for _ in 0..80 {
+            if vcx.update(|_, cx| !ed.read(cx).viewer_is_loading()) {
+                break;
+            }
+            vcx.executor().advance_clock(std::time::Duration::from_millis(20));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        let (before_viewer, pos) = vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            assert!(!e.viewer_is_loading());
+            (e.viewer_state(w), e.list.viewport_bounds().center())
+        });
+        vcx.simulate_keystrokes("ctrl-3");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.mode, Mode::Edit, "ctrl-3 blocked under diagram viewer");
+            assert!(e.diagram_viewer.is_some(), "viewer stays open");
+        });
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert_ne!(ed.read(cx).viewer_state(w), before_viewer, "wheel zooms viewer");
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(ed.read(cx).diagram_viewer.is_none(), "escape closes viewer");
+            assert!(orig_focus.is_focused(w), "focus restored to editor");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn failed_save_from_confirm_reopens_confirm_with_synced_state_and_focus() {
+        use crate::modes::Mode;
+        use gpui::TestAppContext;
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("reopen-confirm", &mut cx, |_, lib| {
+            std::fs::write(lib.join("a.md"), "# A\n\nOriginal.\n").unwrap();
+        });
+        let a_path = lib.join("a.md");
+        let (tid0, ed0) = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![a_path.clone()], w, cx);
+                let ed = s.tabs[0].editor().cloned().unwrap();
+                ed.update(cx, |e, cx| {
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.paste_text("Dirty", cx);
+                });
+                (s.tabs[0].id, ed)
+            })
+        });
+        vcx.run_until_parked();
+        // Replacing the target file with a directory makes saving fail on Windows and Linux alike.
+        std::fs::remove_file(&a_path).unwrap();
+        std::fs::create_dir(&a_path).unwrap();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.confirm(tid0, AfterClose::Tab, w, cx);
+                s.answer(crate::shell::Choice::Save, w, cx);
+            });
+        });
+        for _ in 0..80 {
+            if vcx.update(|_, cx| shell.read(cx).pending.is_some()) {
+                break;
+            }
+            vcx.executor().advance_clock(std::time::Duration::from_millis(20));
+            vcx.run_until_parked();
+        }
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.pending.is_some(), "confirm reopened on save failure");
+            assert!(s.message.is_some(), "save failure message shown in confirm");
+            assert!(s.has_l3_modal(cx), "shell modal state synced");
+            assert!(ed0.read(cx).shell_modal_open(), "editor shell_modal_open synced");
+            assert!(s.dialog_focus.handle.is_focused(w), "reopened confirm owns keyboard");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_drag_cancelled_when_settings_opens() {
+        use gpui::{Modifiers, TestAppContext};
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("tree-drag", &mut cx, |_, lib| {
+            std::fs::write(lib.join("a.md"), "# A\n").unwrap();
+            std::fs::write(lib.join("b.md"), "# B\n").unwrap();
+            std::fs::create_dir_all(lib.join("sub")).unwrap();
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let (b_pos, sub_pos) = vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            let b = tree.row_bounds.borrow()[&lib.join("b.md")].center();
+            let s = tree.row_bounds.borrow()[&lib.join("sub")].center();
+            (b, s)
+        });
+        vcx.simulate_mouse_down(b_pos, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(sub_pos, Some(MouseButton::Left), Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().drag.is_some()), "drag started before Settings");
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(sub_pos, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().drag.is_none(), "drag cleared");
+            assert!(s.tree_dialog.is_none(), "no move dialog committed");
+            assert!(lib.join("b.md").exists(), "file not moved");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn source_mode_blocked_under_dialog_and_draws_editor_confirm_with_full_scrim() {
+        use crate::modes::Mode;
+        use gpui::{EntityInputHandler as _, TestAppContext};
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("source-scrim", &mut cx, |_, lib| {
+            std::fs::write(lib.join("s.md"), "line\n\n".repeat(60)).unwrap();
+        });
+        let ed = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![lib.join("s.md")], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx));
+                ed
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let src = vcx.update(|_, cx| ed.read(cx).modes.source.clone().unwrap());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.open_dialog(
+                    crate::dialog::ModalDialog {
+                        title: "Confirm".into(),
+                        message: "Body".into(),
+                        buttons: Vec::new(),
+                        default_ix: 0,
+                        cancel_ix: 0,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let scrim = vcx.debug_bounds("dialog-scrim").expect("editor confirm scrim in Source mode");
+        assert_eq!(scrim.size, gpui::size(px(1280.0), px(800.0)), "scrim covers full viewport");
+        let (before_text, before_scroll, pos) = vcx.update(|_, cx| {
+            let s = src.read(cx);
+            (s.buf.text.clone(), s.list.logical_scroll_top(), s.list.viewport_bounds().center())
+        });
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+            ..Default::default()
+        });
+        vcx.update(|w, cx| {
+            src.update(cx, |v, cx| v.replace_text_in_range(None, "Z", w, cx));
+        });
+        vcx.simulate_keystrokes("ctrl-b");
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.simulate_keystrokes("ctrl-1");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = src.read(cx);
+            assert_eq!(s.buf.text, before_text, "source typing and format blocked");
+            assert_eq!(s.list.logical_scroll_top(), before_scroll, "source wheel blocked");
+            assert_eq!(ed.read(cx).modes.mode, Mode::Source, "mode switch blocked");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn repair_dialog_arrows_step_candidates_and_blocks_peek_insert_link() {
+        use crate::modes::Mode;
+        use gpui::TestAppContext;
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("repair-arrows", &mut cx, |_, lib| {
+            std::fs::create_dir_all(lib.join("sub1")).unwrap();
+            std::fs::create_dir_all(lib.join("sub2")).unwrap();
+            std::fs::write(lib.join("a.md"), "First paragraph.\n\n[broken](target.md)\n").unwrap();
+            std::fs::write(lib.join("sub1/target.md"), "# T1\n").unwrap();
+            std::fs::write(lib.join("sub2/target.md"), "# T2\n").unwrap();
+        });
+        let a_path = lib.join("a.md");
+        let lib_idx = vcx.update(|_, cx| cx.new(|cx| crate::backlinks::LibraryIndex::new(vec![lib.clone()], vec![], cx)));
+        let ed = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![a_path.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| {
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.attach_library_index(lib_idx.clone(), cx);
+                });
+                ed
+            })
+        });
+        for _ in 0..80 {
+            let ready = vcx.update(|_, cx| {
+                lib_idx.read(cx).repair_options_for_dialog(&a_path, "target.md").0.is_some_and(|o| o.candidates.len() >= 2)
+            });
+            if ready {
+                break;
+            }
+            vcx.executor().advance_clock(std::time::Duration::from_millis(20));
+            vcx.run_until_parked();
+        }
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_repair_dialog("target.md".into(), w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let scrim = vcx.debug_bounds("dialog-scrim").expect("repair dialog scrim");
+        assert_eq!(scrim.size, gpui::size(px(1280.0), px(800.0)), "repair scrim covers full viewport");
+        let (sel0, caret0) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(!e.can_insert_link_at_caret(), "preview card insert link blocked under repair dialog");
+            (e.backlinks.repair_dialog.as_ref().unwrap().selected, e.caret.clone())
+        });
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_ne!(e.backlinks.repair_dialog.as_ref().unwrap().selected, sel0, "down steps candidate");
+            assert_eq!(e.caret, caret0, "editor caret unchanged");
+        });
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.backlinks.repair_dialog.as_ref().unwrap().selected, sel0, "up steps candidate back");
+            assert_eq!(e.caret, caret0, "editor caret unchanged");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn batch_close_cleared_when_modal_intervenes() {
+        use gpui::TestAppContext;
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("batch-close", &mut cx, |_, lib| {
+            std::fs::write(lib.join("a.md"), "# A\n").unwrap();
+            std::fs::write(lib.join("b.md"), "# B\n").unwrap();
+        });
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![lib.join("a.md"), lib.join("b.md")], w, cx);
+                s.tab_ext.pending_batch_close.push_back(s.tabs[1].id);
+                s.open_settings(None, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).tab_ext.pending_batch_close.is_empty()), "batch close cleared on Settings open");
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_settings(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tabs.len()), 2, "stale batch close does not resume");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn second_instance_keeps_keyboard_on_open_modal() {
+        use gpui::TestAppContext;
+
+        let mut cx = TestAppContext::single();
+        let (dir, lib, shell, vcx) = make_modal_test_window("second-inst", &mut cx, |_, lib| {
+            std::fs::write(lib.join("a.md"), "# A\n").unwrap();
+        });
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![lib.join("a.md")], w, cx);
+                s.open_settings(None, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(shell.read(cx).settings_focus_handle().is_focused(w));
+            shell.update(cx, |s, cx| s.handle_second_instance(Vec::new(), false, w, cx));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, cx| shell.read(cx).settings_focus_handle().is_focused(w)), "second instance keeps focus on Settings");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

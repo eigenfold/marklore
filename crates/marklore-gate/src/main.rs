@@ -875,7 +875,7 @@ async fn settle_startup_note(handle: gpui::WindowHandle<Shell>, cx: &mut gpui::A
 }
 
 /// Registration order matters: later bindings can override earlier ones (e.g. LinkBox).
-fn bind_all(cx: &mut App) {
+pub(crate) fn bind_all(cx: &mut App) {
     crate::editor::bind_keys(cx);
     crate::shell::bind_keys(cx);
     crate::appshell::bind_keys(cx);

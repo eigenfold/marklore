@@ -454,6 +454,9 @@ pub(super) fn open_diagram_viewer_compiled(ed: &mut Editor, compiled: Rc<Compile
 }
 
 fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, window: &mut Window, cx: &mut Context<Editor>) {
+    ed.stop_drag();
+    ed.cancel_index_drag(cx);
+    ed.stop_source_scrolling(cx);
     let prev_focus = window.focused(cx);
     let editor = cx.weak_entity();
     let mut focus_out = None;
@@ -475,7 +478,7 @@ fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, win
         state_out = Some(state.clone());
         ViewerView { state, editor }
     });
-    if let Some(focus) = focus_out {
+    if let Some(focus) = focus_out && !ed.shell_modal_open() {
         window.focus(&focus, cx);
     }
     ed.diagram_viewer = Some(Viewer { entity, state: state_out.expect("viewer state") });
@@ -516,14 +519,17 @@ pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut
     Ok(())
 }
 
+pub(super) fn viewer_focus_handle(ed: &Editor) -> Option<FocusHandle> {
+    ed.diagram_viewer.as_ref().map(|v| v.state.borrow().focus.clone())
+}
+
 pub(super) fn close_diagram_viewer(ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
     if let Some(v) = ed.diagram_viewer.take() {
-        let back = {
+        let prev = {
             let st = v.state.borrow();
             st.prev_focus.clone().filter(|f| *f != st.focus)
-        }
-        .unwrap_or_else(|| ed.focus.clone());
-        window.focus(&back, cx);
+        };
+        ed.restore_focus_after_own_modal(prev, window, cx);
         cx.notify();
     }
 }

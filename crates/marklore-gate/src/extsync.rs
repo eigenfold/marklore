@@ -1422,6 +1422,9 @@ impl Shell {
     /// Checks external changes on disk for tab `ix` (`Ctrl+R` and tab menu `"刷新文件"`),
     /// reading the file off the UI thread and keeping only the latest request per tab.
     pub(crate) fn refresh_tab_disk(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         let Some(tab) = self.tabs.get(ix) else { return };
         if tab.untitled {
             return;
@@ -1550,6 +1553,9 @@ impl Shell {
 
     /// "加载磁盘版本": after a confirmation (it drops the unsaved edits).
     pub(crate) fn conflict_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         let Some(ed) = self.editor().cloned() else { return };
         let id = ed.entity_id();
         if !self.disk.conflicts.contains_key(&id) {

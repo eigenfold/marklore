@@ -1019,6 +1019,128 @@ impl Editor {
         }
     }
 
+    pub(crate) fn top_own_l3_modal(&self) -> Option<EditorL3Modal> {
+        if self.modal_dialog.is_some() {
+            Some(EditorL3Modal::Dialog)
+        } else if self.diagram_viewer.is_some() {
+            Some(EditorL3Modal::DiagramViewer)
+        } else if self.backlinks.repair_dialog.is_some() {
+            Some(EditorL3Modal::Repair)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn has_own_l3_modal(&self) -> bool {
+        self.top_own_l3_modal().is_some()
+    }
+
+    pub(crate) fn has_l3_modal(&self) -> bool {
+        self.shell_modal_open || self.has_own_l3_modal()
+    }
+
+    pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_drag();
+        self.cancel_index_drag(cx);
+        self.stop_source_scrolling(cx);
+        self.leave_image_box(cx);
+        self.modal_dialog = Some(dlg);
+        if !self.shell_modal_open {
+            self.dialog_focus.sync(true, &self.focus, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog.take().is_some() {
+            let prev = self.dialog_focus.close_taking_prev();
+            self.restore_focus_after_own_modal(prev, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_own_l3_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if let Some(el) = self.render_repair_dialog(window, cx) {
+            out.push(el);
+        }
+        if let Some(el) = self.render_diagram_viewer(window, cx) {
+            out.push(el);
+        }
+        if let Some(el) = self.modal_dialog.as_ref().map(|d| d.render(&self.dialog_focus)) {
+            out.push(el);
+        }
+        out
+    }
+
+    pub(crate) fn focus_own_l3_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.top_own_l3_modal() {
+            Some(crate::editor::EditorL3Modal::Dialog) => {
+                window.focus(&self.dialog_focus.handle, cx);
+                true
+            }
+            Some(crate::editor::EditorL3Modal::DiagramViewer) => {
+                if let Some(fh) = self.diagram_viewer_focus_handle() {
+                    window.focus(&fh, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(crate::editor::EditorL3Modal::Repair) => {
+                window.focus(&self.backlinks.repair_focus.handle, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn restore_focus_after_own_modal(
+        &mut self,
+        prev: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shell_modal_open || self.focus_own_l3_modal(window, cx) {
+            return;
+        }
+        let valid = prev.filter(|p| {
+            if *p == self.dialog_focus.handle || *p == self.backlinks.repair_focus.handle {
+                return false;
+            }
+            if let Some(te) = self.title_edit() {
+                let tfh = gpui::Focusable::focus_handle(te.input().read(cx), cx);
+                if tfh == *p {
+                    return !te.renaming();
+                }
+            }
+            if gpui::Focusable::focus_handle(self.find_input.read(cx), cx) == *p {
+                return self.find.is_some() && p.is_rendered(window);
+            }
+            if let Some(f) = &self.find
+                && gpui::Focusable::focus_handle(f.replace_input.read(cx), cx) == *p
+            {
+                return f.replace_open && p.is_rendered(window);
+            }
+            if *p == self.focus {
+                return !self.modes.is_source();
+            }
+            if self.modes.source_focus.as_ref() == Some(p) {
+                return self.modes.source.is_some() && (self.modes.is_source() || self.is_split_shown());
+            }
+            p.is_rendered(window)
+        });
+        if let Some(fh) = valid {
+            window.focus(&fh, cx);
+        } else {
+            let fallback = crate::breadcrumb::note_focus_handles(self, cx)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&fallback, cx);
+        }
+    }
+
     /// Closes every transient editor float after the page under them actually
     /// scrolled or changed size (text zoom or inline diagram zoom).
     pub(crate) fn dismiss_floating_on_viewport_change(
@@ -1086,6 +1208,13 @@ impl Editor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditorL3Modal {
+    Dialog,
+    Repair,
+    DiagramViewer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewportChange {
     /// Page scrolled via `SmoothScroller` (already emitted `note_view_scroll`).
     PageScroll,
@@ -1093,6 +1222,18 @@ pub(crate) enum ViewportChange {
     PageLayout,
     /// Shared body text size changed (affects both rich page and split source pane).
     SharedTextSize,
+}
+
+fn on_editor_action<A: gpui::Action>(
+    d: gpui::Div,
+    cx: &mut Context<Editor>,
+    f: impl Fn(&mut Editor, &A, &mut Window, &mut Context<Editor>) + 'static,
+) -> gpui::Div {
+    d.on_action(cx.listener(move |e, a: &A, w, cx| {
+        if !e.has_l3_modal() {
+            f(e, a, w, cx);
+        }
+    }))
 }
 
 impl Render for Editor {
@@ -1105,7 +1246,17 @@ impl Render for Editor {
         if self.ctx_menu.as_ref().is_some_and(|m| !m.focus.is_focused(window)) {
             self.ctx_menu = None;
         }
-        self.dialog_focus.sync(self.modal_dialog.is_some(), &self.focus, window, cx);
+        if !self.shell_modal_open {
+            if self.modal_dialog.is_some() {
+                self.dialog_focus.sync(true, &self.focus, window, cx);
+            } else {
+                self.dialog_focus.close();
+            }
+        }
+        if self.has_own_l3_modal() {
+            self.stop_drag();
+            self.cancel_index_drag(cx);
+        }
         self.sync_math_pop_focus(window, cx);
         self.reconcile_breadcrumb_focus(window, cx);
         self.sync_focus_origin_subs(window, cx);
@@ -1328,63 +1479,63 @@ impl Render for Editor {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::enter))
-            .on_action(cx.listener(Self::shift_enter))
-            .on_action(cx.listener(Self::mod_enter))
-            .on_action(cx.listener(Self::tab))
-            .on_action(cx.listener(Self::shift_tab))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::up))
-            .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::page_up))
-            .on_action(cx.listener(Self::page_down))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::doc_start))
-            .on_action(cx.listener(Self::doc_end))
-            .on_action(cx.listener(Self::select_doc_start))
-            .on_action(cx.listener(Self::select_doc_end))
-            .on_action(cx.listener(Self::para_up))
-            .on_action(cx.listener(Self::para_down))
-            .on_action(cx.listener(Self::select_para_up))
-            .on_action(cx.listener(Self::select_para_down))
-            .on_action(cx.listener(Self::save))
-            .on_action(cx.listener(Self::undo))
-            .on_action(cx.listener(Self::redo))
-            .on_action(cx.listener(Self::zoom_in))
-            .on_action(cx.listener(Self::zoom_out))
-            .on_action(cx.listener(Self::zoom_reset))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::delete_word_left))
-            .on_action(cx.listener(Self::delete_word_right))
-            .on_action(cx.listener(|e, _: &OpenFind, window, cx| e.open_find(window, cx)))
-            .on_action(cx.listener(|e, _: &FindNext, window, cx| {
+            .map(|d| on_editor_action(d, cx, Self::backspace))
+            .map(|d| on_editor_action(d, cx, Self::delete))
+            .map(|d| on_editor_action(d, cx, Self::enter))
+            .map(|d| on_editor_action(d, cx, Self::shift_enter))
+            .map(|d| on_editor_action(d, cx, Self::mod_enter))
+            .map(|d| on_editor_action(d, cx, Self::tab))
+            .map(|d| on_editor_action(d, cx, Self::shift_tab))
+            .map(|d| on_editor_action(d, cx, Self::left))
+            .map(|d| on_editor_action(d, cx, Self::right))
+            .map(|d| on_editor_action(d, cx, Self::select_left))
+            .map(|d| on_editor_action(d, cx, Self::select_right))
+            .map(|d| on_editor_action(d, cx, Self::up))
+            .map(|d| on_editor_action(d, cx, Self::down))
+            .map(|d| on_editor_action(d, cx, Self::home))
+            .map(|d| on_editor_action(d, cx, Self::end))
+            .map(|d| on_editor_action(d, cx, Self::page_up))
+            .map(|d| on_editor_action(d, cx, Self::page_down))
+            .map(|d| on_editor_action(d, cx, Self::select_up))
+            .map(|d| on_editor_action(d, cx, Self::select_down))
+            .map(|d| on_editor_action(d, cx, Self::select_home))
+            .map(|d| on_editor_action(d, cx, Self::select_end))
+            .map(|d| on_editor_action(d, cx, Self::doc_start))
+            .map(|d| on_editor_action(d, cx, Self::doc_end))
+            .map(|d| on_editor_action(d, cx, Self::select_doc_start))
+            .map(|d| on_editor_action(d, cx, Self::select_doc_end))
+            .map(|d| on_editor_action(d, cx, Self::para_up))
+            .map(|d| on_editor_action(d, cx, Self::para_down))
+            .map(|d| on_editor_action(d, cx, Self::select_para_up))
+            .map(|d| on_editor_action(d, cx, Self::select_para_down))
+            .map(|d| on_editor_action(d, cx, Self::save))
+            .map(|d| on_editor_action(d, cx, Self::undo))
+            .map(|d| on_editor_action(d, cx, Self::redo))
+            .map(|d| on_editor_action(d, cx, Self::zoom_in))
+            .map(|d| on_editor_action(d, cx, Self::zoom_out))
+            .map(|d| on_editor_action(d, cx, Self::zoom_reset))
+            .map(|d| on_editor_action(d, cx, Self::select_all))
+            .map(|d| on_editor_action(d, cx, Self::copy))
+            .map(|d| on_editor_action(d, cx, Self::cut))
+            .map(|d| on_editor_action(d, cx, Self::paste))
+            .map(|d| on_editor_action(d, cx, Self::word_left))
+            .map(|d| on_editor_action(d, cx, Self::word_right))
+            .map(|d| on_editor_action(d, cx, Self::select_word_left))
+            .map(|d| on_editor_action(d, cx, Self::select_word_right))
+            .map(|d| on_editor_action(d, cx, Self::delete_word_left))
+            .map(|d| on_editor_action(d, cx, Self::delete_word_right))
+            .map(|d| on_editor_action(d, cx, |e, _: &OpenFind, window, cx| e.open_find(window, cx)))
+            .map(|d| on_editor_action(d, cx, |e, _: &FindNext, window, cx| {
                 if e.find.is_some() {
                     e.step_find(true, window, cx);
                 }
             }))
-            .on_action(cx.listener(|e, _: &FindPrev, window, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &FindPrev, window, cx| {
                 if e.find.is_some() {
                     e.step_find(false, window, cx);
                 }
             }))
-            .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &CloseFind, window, cx| {
                 if e.cancel_image_gesture(cx) {
                     return;
                 }
@@ -1409,21 +1560,21 @@ impl Render for Editor {
                     e.close_math_escape(window, cx);
                 }
             }))
-            .on_action(cx.listener(|e, _: &EditLink, window, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &EditLink, window, cx| {
                 if e.toolbar_source().is_some() {
                     e.open_source_link_form(window, cx);
                 } else {
                     e.open_link_box(window, cx);
                 }
             }))
-            .on_action(cx.listener(|e, _: &ToggleBold, _, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &ToggleBold, _, cx| {
                 e.toggle_format(marklore_core::rules::FormatMark::Strong, cx);
             }))
-            .on_action(cx.listener(|e, _: &ToggleItalic, _, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &ToggleItalic, _, cx| {
                 e.toggle_format(marklore_core::rules::FormatMark::Em, cx);
             }))
             .map(|el| toolbar::bind_editor_actions(el, cx))
-            .on_action(cx.listener(|e, _: &crate::bubble::FocusBubble, window, cx| {
+            .map(|d| on_editor_action(d, cx, |e, _: &crate::bubble::FocusBubble, window, cx| {
                 e.focus_bubble(window, cx);
             }))
             // Before the click of a listed row, which keeps the event from the page.
@@ -1631,6 +1782,7 @@ impl Render for Editor {
                             }
                             if zoomer.read(cx).backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).link_picker_bounds().is_some_and(|b| b.contains(&ev.position))
+                                || zoomer.read(cx).toolbar_form_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).math_pop_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&ev.position))
                             {
@@ -1863,9 +2015,7 @@ impl Render for Editor {
                     })
                     .children(self.render_toast(cx)),
             )
-            .children(self.modal_dialog.as_ref().map(|d| d.render(&self.dialog_focus)))
-            .children(self.render_repair_dialog(window, cx))
-            .children(self.render_diagram_viewer(window, cx))
+            .children(self.render_own_l3_modals(window, cx))
             .children(self.render_toolbar_form(window, cx))
             // Runs after the list paints. A redraw requested here must survive paint.
             .child({

@@ -1265,6 +1265,7 @@ impl Editor {
             || self.prop_card.editing.is_some()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
+            || self.toolbar.form.is_some()
     }
 
     /// Closes the shared set of transient editor floats. For a mouse press,
@@ -1339,6 +1340,15 @@ impl Editor {
             })
         {
             self.close_color_picker(restore_focus, window, cx);
+        }
+        if self.toolbar.form.is_some()
+            && !pos_opt.is_some_and(|p| {
+                self.toolbar_form_bounds().is_some_and(|b| b.contains(&p))
+                    || self.link_picker_bounds().is_some_and(|b| b.contains(&p))
+                    || preview_hit
+            })
+        {
+            self.close_toolbar_form(restore_focus, window, cx);
         }
     }
 
@@ -3976,6 +3986,8 @@ mod tests {
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, true, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
+                on_modal_opened: Rc::new(|_, _, _| {}),
+                on_modal_closed: Rc::new(|_, _| {}),
                 snap_guides: Rc::new(|_, _| Default::default()),
                 settings_path: std::path::PathBuf::new(),
             };

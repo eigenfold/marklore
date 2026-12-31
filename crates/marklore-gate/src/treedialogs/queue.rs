@@ -1278,12 +1278,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         this_shell.show_toast(tf!("保存失败：{}", err), false, cx);
                     }
                     SaveAfter::ConfirmClose(ac) => {
-                        this_shell.message = Some(err);
-                        this_shell.pending = Some(crate::shell::Confirmation {
-                            id: this_shell.tabs[ix].id,
-                            after: ac,
-                        });
-                        cx.notify();
+                        this_shell.reopen_confirm(this_shell.tabs[ix].id, ac, err, window, cx);
                     }
                     SaveAfter::SaveAsClose(ac, focus) => {
                         this_shell.cancel_save_close(ac.is_some());
@@ -1393,8 +1388,6 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             match after {
                                 SaveAfter::None => {}
                                 SaveAfter::ConfirmClose(ac) => {
-                                    shell.dialog_focus.sync(false, &shell.focus, window, cx);
-                                    shell.sync_shell_modal_open(None, cx);
                                     finish_after_close(shell, cur_ix, Some(ac), draft_unchanged, defer_window_close, window, cx);
                                 }
                                 SaveAfter::SaveAsClose(ac, focus) if cur_ix.is_some() => {
@@ -1421,13 +1414,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                         cx.notify();
                                     }
                                     SaveAfter::ConfirmClose(ac) => {
-                                        shell.message = Some(err);
-                                        shell.pending = Some(crate::shell::Confirmation {
-                                            id: shell.tabs[cur_ix].id,
-                                            after: ac,
-                                        });
-                                        shell.sync_shell_modal_open(Some(window), cx);
-                                        cx.notify();
+                                        shell.reopen_confirm(shell.tabs[cur_ix].id, ac, err, window, cx);
                                     }
                                     SaveAfter::SaveAsClose(_, focus) => {
                                         shell.cancel_save_close(closing);
@@ -1835,8 +1822,6 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             // A note open where the create put the new entry (one deleted
                             // outside, its tab kept) saved against what is gone.
                             shell.forget_saved_identity_of(&created_path, &twins, cx);
-                            shell.tree_dialog_focus.sync(false, &shell.focus, window, cx);
-                            shell.sync_dialog_modal_flag(false, window, cx);
                             if let Some(tree) = &mut shell.tree {
                                 tree.refresh_all(cx);
                                 if is_folder {
@@ -1958,21 +1943,21 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             f.set_placeholder(t("筛选文件夹"), cx);
                             f.set_text("", cx);
                         });
-                        shell.present_tree_dialog(TreeDialog::PickFolder {
-                            source_path: target.path,
-                            source_name: target.name,
-                            filtered: choices.clone(),
-                            all_folders: choices,
-                            selected_ix: 0,
-                            scroll: ScrollHandle::new(),
-                            last_query: String::new(),
-                            kb_focus: PickFolderFocus::Input,
-                        });
-                        shell.sync_dialog_modal_flag(true, window, cx);
-                        shell.tree_dialog_focus.sync(true, &shell.focus, window, cx);
-                        let fh = shell.tree_input.read(cx).focus_handle(cx);
-                        window.focus(&fh, cx);
-                        cx.notify();
+                        shell.open_tree_l3_dialog(
+                            TreeDialog::PickFolder {
+                                source_path: target.path,
+                                source_name: target.name,
+                                filtered: choices.clone(),
+                                all_folders: choices,
+                                selected_ix: 0,
+                                scroll: ScrollHandle::new(),
+                                last_query: String::new(),
+                                kb_focus: PickFolderFocus::Input,
+                            },
+                            true,
+                            window,
+                            cx,
+                        );
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
@@ -2003,24 +1988,25 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     .file_name()
                                     .unwrap_or(plan.to_dir.as_os_str())
                                     .to_string_lossy();
-                                shell.present_tree_dialog(TreeDialog::AskLinks {
-                                    kind: AskLinksKind::Move,
-                                    title: tf!("把“{name}”移到“{to}”", name => plan.name, to => to),
-                                    children: plan.children.clone(),
-                                    children_checked: !plan.children.is_empty(),
-                                    children_error: plan.children_error.clone(),
-                                    affected: plan.affected_alone.clone(),
-                                    affected_with: plan.affected_with.clone().unwrap_or_default(),
-                                    pending: PendingLinkOp::Move(plan),
-                                    kb_focus: AskLinksFocus::Ok,
-                                });
-                                shell.sync_dialog_modal_flag(true, window, cx);
-                                shell.tree_dialog_focus.sync(true, &shell.focus, window, cx);
-                                cx.notify();
+                                shell.open_tree_l3_dialog(
+                                    TreeDialog::AskLinks {
+                                        kind: AskLinksKind::Move,
+                                        title: tf!("把“{name}”移到“{to}”", name => plan.name, to => to),
+                                        children: plan.children.clone(),
+                                        children_checked: !plan.children.is_empty(),
+                                        children_error: plan.children_error.clone(),
+                                        affected: plan.affected_alone.clone(),
+                                        affected_with: plan.affected_with.clone().unwrap_or_default(),
+                                        pending: PendingLinkOp::Move(plan),
+                                        kb_focus: AskLinksFocus::Ok,
+                                    },
+                                    false,
+                                    window,
+                                    cx,
+                                );
                             }
                         }
                         Err(e) => {
-                            shell.sync_dialog_modal_flag(false, window, cx);
                             shell.show_toast(e, false, cx);
                         }
                     }
@@ -2229,19 +2215,21 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     .to_string_lossy()
                                     .into_owned();
                                 let kb_focus = AskUnifyFocus::initial(!plan.notes.is_empty());
-                                shell.present_tree_dialog(TreeDialog::AskUnify {
-                                    folder,
-                                    folder_name,
-                                    only,
-                                    note_title,
-                                    deep: false,
-                                    plan,
-                                    scroll: ScrollHandle::new(),
-                                    kb_focus,
-                                });
-                                shell.sync_dialog_modal_flag(true, window, cx);
-                                shell.tree_dialog_focus.sync(true, &shell.focus, window, cx);
-                                cx.notify();
+                                shell.open_tree_l3_dialog(
+                                    TreeDialog::AskUnify {
+                                        folder,
+                                        folder_name,
+                                        only,
+                                        note_title,
+                                        deep: false,
+                                        plan,
+                                        scroll: ScrollHandle::new(),
+                                        kb_focus,
+                                    },
+                                    false,
+                                    window,
+                                    cx,
+                                );
                             }
                         }
                         Err(e) => shell.show_toast(e, false, cx),
@@ -2375,17 +2363,19 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         }
                         Ok(StartRepairOut::Many(index_file, index_text, issues)) => {
                             let kb_focus = PickIndexIssueFocus::initial(!issues.is_empty());
-                            shell.present_tree_dialog(TreeDialog::PickIndexIssue {
-                                index_file,
-                                index_text,
-                                issues,
-                                selected_ix: 0,
-                                scroll: ScrollHandle::new(),
-                                kb_focus,
-                            });
-                            shell.sync_dialog_modal_flag(true, window, cx);
-                            shell.tree_dialog_focus.sync(true, &shell.focus, window, cx);
-                            cx.notify();
+                            shell.open_tree_l3_dialog(
+                                TreeDialog::PickIndexIssue {
+                                    index_file,
+                                    index_text,
+                                    issues,
+                                    selected_ix: 0,
+                                    scroll: ScrollHandle::new(),
+                                    kb_focus,
+                                },
+                                false,
+                                window,
+                                cx,
+                            );
                         }
                         Err(e) => shell.show_toast(e, false, cx),
                     }
@@ -2440,19 +2430,21 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             .parent()
                             .is_some_and(|p| shell.tree_root_for(p).is_some());
                     let kb_focus = AskIndexRepairFocus::initial(creatable, !candidates.is_empty());
-                    shell.present_tree_dialog(TreeDialog::AskIndexRepair {
-                        index_file,
-                        entry,
-                        rel,
-                        candidates,
-                        creatable,
-                        selected_ix: 0,
-                        scroll: ScrollHandle::new(),
-                        kb_focus,
-                    });
-                    shell.sync_dialog_modal_flag(true, window, cx);
-                    shell.tree_dialog_focus.sync(true, &shell.focus, window, cx);
-                    cx.notify();
+                    shell.open_tree_l3_dialog(
+                        TreeDialog::AskIndexRepair {
+                            index_file,
+                            entry,
+                            rel,
+                            candidates,
+                            creatable,
+                            selected_ix: 0,
+                            scroll: ScrollHandle::new(),
+                            kb_focus,
+                        },
+                        false,
+                        window,
+                        cx,
+                    );
                     pump_tree_op_queue(shell, window, cx);
                 });
             })
@@ -2853,10 +2845,10 @@ pub(super) fn finish_after_close(this_shell: &mut Shell,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    let Some(after) = after else { return this_shell.restore_focus(window, cx) };
+    let Some(after) = after else { return this_shell.restore_after_modal(window, cx) };
     if !draft_unchanged {
         this_shell.cancel_save_close(true);
-        return this_shell.restore_focus(window, cx);
+        return this_shell.restore_after_modal(window, cx);
     }
     if let Some(ix) = cur_ix {
         this_shell.remove(ix, window, cx);
@@ -2893,16 +2885,18 @@ pub(crate) fn open_create_index_for_editor(
         .unwrap_or(folder.as_os_str())
         .to_string_lossy()
         .into_owned();
-    this_shell.present_tree_dialog(TreeDialog::AskCreateIndex {
-        folder,
-        folder_name,
-        under_name: String::new(),
-        after: None,
-        upgrade_editor: Some(editor_id),
-    });
-    this_shell.sync_dialog_modal_flag(true, window, cx);
-    this_shell.tree_dialog_focus.sync(true, &this_shell.focus, window, cx);
-    cx.notify();
+    this_shell.open_tree_l3_dialog(
+        TreeDialog::AskCreateIndex {
+            folder,
+            folder_name,
+            under_name: String::new(),
+            after: None,
+            upgrade_editor: Some(editor_id),
+        },
+        false,
+        window,
+        cx,
+    );
 }
 
 pub(crate) fn upgrade_generated_editor_tab(

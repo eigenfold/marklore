@@ -1229,7 +1229,7 @@ impl Shell {
                 visible[((cur_pos as isize + step).rem_euclid(n)) as usize]
             }
         };
-        self.activate(target_ix, window, cx);
+        self.select_tab(target_ix, window, cx);
         let focus = self.tabs[target_ix].focus.clone();
         window.focus(&focus, cx);
     }
@@ -1331,7 +1331,7 @@ impl Shell {
     }
 
     pub(crate) fn close_tab_group(&mut self, gid: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.has_pending_save_close() {
+        if self.blocks_shell_keys(cx) || self.has_pending_save_close() {
             return;
         }
         let queue: VecDeque<TabId> = self
@@ -1377,6 +1377,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         let Some(ix) = self.index_of_tab(id) else {
             return;
         };
@@ -1703,7 +1706,11 @@ impl Shell {
     }
 
     pub(crate) fn continue_batch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.blocks_shell_keys(cx) || self.has_pending_save_close() {
+        if self.blocks_shell_keys(cx) {
+            self.tab_ext.pending_batch_close.clear();
+            return;
+        }
+        if self.has_pending_save_close() {
             return;
         }
         while let Some(next_id) = self.tab_ext.pending_batch_close.pop_front() {
@@ -1772,6 +1779,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.blocks_shell_keys(cx) {
+            return;
+        }
         let (initial_name, color) = match &mode {
             GroupDialogMode::CreateForTab(_) => (String::new(), GroupColor::Green),
             GroupDialogMode::EditGroup(gid) => match self.group_by_id(gid) {
@@ -1779,14 +1789,7 @@ impl Shell {
                 None => return,
             },
         };
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
-        self.hide_tab_preview(None, cx);
-        if let Some(ed) = self.editor() {
-            ed.update(cx, |e, cx| {
-                e.leave_tab(window, cx);
-            });
-        }
+        self.before_shell_modal_open(true, window, cx);
         let input = self.ensure_group_input(cx);
         input.update(cx, |f, cx| {
             f.set_text(&initial_name, cx);
@@ -1803,10 +1806,9 @@ impl Shell {
             kb_focus: GroupDialogFocus::Input,
             kb_visible: false,
         });
-        self.sync_shell_modal_open(Some(window), cx);
-        let shell_focus = self.focus.clone();
+        self.sync_shell_modal_open(cx);
         if let Some(d) = &mut self.tab_ext.group_dialog {
-            d.focus.sync(true, &shell_focus, window, cx);
+            d.focus.open_focus(window, cx);
         }
         let input_fh = input.read(cx).focus_handle(cx);
         window.focus(&input_fh, cx);
@@ -1842,11 +1844,8 @@ impl Shell {
         let Some(mut dlg) = self.tab_ext.group_dialog.take() else {
             return;
         };
-        dlg.focus.sync(false, &self.focus, window, cx);
-        self.sync_shell_modal_open(None, cx);
-        if !self.has_l3_modal(cx) {
-            self.restore_focus(window, cx);
-        }
+        dlg.focus.close();
+        self.finish_shell_modal_close(window, cx);
         cx.notify();
     }
 
@@ -1869,8 +1868,8 @@ impl Shell {
         let Some(mut dlg) = self.tab_ext.group_dialog.take() else {
             return;
         };
-        dlg.focus.sync(false, &self.focus, window, cx);
-        self.sync_shell_modal_open(None, cx);
+        dlg.focus.close();
+        self.sync_shell_modal_open(cx);
         match dlg.mode {
             GroupDialogMode::CreateForTab(tab_id) => {
                 if self.index_of_tab(tab_id).is_some_and(|ix| self.tabs[ix].can_group()) {
@@ -1895,7 +1894,9 @@ impl Shell {
                         }
                     }
                     let chip_fh = self.group_focus_handle(&gid, cx);
-                    window.focus(&chip_fh, cx);
+                    if !self.focus_top_l3_modal(window, cx) {
+                        window.focus(&chip_fh, cx);
+                    }
                 }
             }
             GroupDialogMode::EditGroup(gid) => {
@@ -1904,8 +1905,13 @@ impl Shell {
                     g.color = dlg.color;
                 }
                 let chip_fh = self.group_focus_handle(&gid, cx);
-                window.focus(&chip_fh, cx);
+                if !self.focus_top_l3_modal(window, cx) {
+                    window.focus(&chip_fh, cx);
+                }
             }
+        }
+        if !self.has_l3_modal(cx) {
+            let _ = self.take_modal_return_focus();
         }
         if self.disk.session_on {
             let _ = self.save_session_now(cx);

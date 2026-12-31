@@ -913,6 +913,10 @@ impl SourceView {
         cx.notify();
     }
 
+    fn is_blocked(&self, cx: &App) -> bool {
+        self.editor.upgrade().is_some_and(|e| e.read(cx).has_l3_modal())
+    }
+
     fn replace_recorded(
         &mut self,
         r: Range<usize>,
@@ -921,7 +925,7 @@ impl SourceView {
         now: Instant,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
         let r = clamp_range(&self.buf.text, r);
@@ -958,7 +962,7 @@ impl SourceView {
     /// A Markdown key's edit (`sourceedit.rs`), as one undo step; false
     /// when the key does what it does in plain text.
     pub(crate) fn markdown_key(&mut self, f: impl FnOnce(&Buffer) -> Option<crate::sourceedit::Change>, cx: &mut Context<Self>) -> bool {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return true;
         }
         let Some(c) = f(&self.buf) else { return false };
@@ -999,7 +1003,7 @@ impl SourceView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
         self.sync = None;
@@ -1032,7 +1036,7 @@ impl SourceView {
     /// Tab and Shift+Tab: step between table cells inside a pipe table, or
     /// indent/outdent lines elsewhere (kept as one undo step).
     fn tab_key(&mut self, dir: isize, cx: &mut Context<Self>) {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
         if let Some((a, h)) = crate::sourceedit::table_cell(&self.buf.text, self.buf.anchor, self.buf.head, dir) {
@@ -1353,6 +1357,9 @@ impl SourceView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_blocked(cx) {
+            return;
+        }
         self.end_drag();
         self.following_scroll = false;
         self.press_no += 1;
@@ -1624,6 +1631,9 @@ impl SourceView {
     }
 
     fn right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_blocked(cx) {
+            return;
+        }
         cx.stop_propagation();
         window.focus(&self.focus, cx);
         let hit = self.index_at(ev.position);
@@ -1681,7 +1691,7 @@ impl SourceView {
     }
 
     fn open_ctx_menu_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) {
+        if !self.focus.is_focused(window) || self.is_blocked(cx) {
             return;
         }
         self.commit_composition(cx);
@@ -1735,7 +1745,7 @@ impl SourceView {
     }
 
     pub(crate) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> bool {
-        if (cut && self.read_only) || !self.buf.has_sel() {
+        if (cut && (self.read_only || self.is_blocked(cx))) || !self.buf.has_sel() {
             return false;
         }
         let sel = clamp_range(&self.buf.text, self.buf.sel());
@@ -1747,7 +1757,7 @@ impl SourceView {
     }
 
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
         let Some(ed) = self.editor.upgrade() else { return };
@@ -1785,7 +1795,7 @@ impl SourceView {
 
     /// Ctrl+Shift+V: the clipboard's text goes in as Ctrl+V puts it; a picture alone pastes nothing.
     pub(crate) fn paste_plain(&mut self, cx: &mut Context<Self>) {
-        if self.read_only || self.marked.is_some() {
+        if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
         let Some(ed) = self.editor.upgrade() else { return };
@@ -2135,7 +2145,7 @@ impl Render for SourceView {
             .bg(look.paper)
             .text_color(look.ink)
             .cursor(gpui::CursorStyle::IBeam)
-            .on_action(cx.listener(|v, _: &Backspace, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &Backspace, _, cx| {
                 if v.plain_text || !v.markdown_key(|b| crate::sourceedit::delete_markup(&b.text, b.anchor, b.head), cx) {
                     let r = if v.buf.has_sel() { v.buf.sel() } else { v.buf.prev(v.buf.head)..v.buf.head };
                     if !r.is_empty() {
@@ -2143,13 +2153,13 @@ impl Render for SourceView {
                     }
                 }
             }))
-            .on_action(cx.listener(|v, _: &Delete, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &Delete, _, cx| {
                 let r = if v.buf.has_sel() { v.buf.sel() } else { v.buf.head..v.buf.next(v.buf.head) };
                 if !r.is_empty() {
                     v.replace_recorded(r, "", crate::sourcebuf::Kind::Deleting, Instant::now(), cx);
                 }
             }))
-            .on_action(cx.listener(|v, _: &Enter, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &Enter, _, cx| {
                 if v.plain_text || v.buf.has_sel() {
                     v.insert_recorded("\n", cx);
                 } else if !v.markdown_key(|b| crate::sourceedit::continue_markup(&b.text, b.head, b.eol), cx) {
@@ -2157,30 +2167,30 @@ impl Render for SourceView {
                     v.insert_recorded(&line_break, cx);
                 }
             }))
-            .on_action(cx.listener(|v, _: &ShiftEnter, _, cx| v.insert_recorded("\n", cx)))
-            .on_action(cx.listener(|v, _: &ToggleBold, _, cx| v.format(Format::Bold, cx)))
-            .on_action(cx.listener(|v, _: &ToggleItalic, _, cx| v.format(Format::Italic, cx)))
-            .on_action(cx.listener(|v, _: &FormatCode, _, cx| v.format(Format::Code, cx)))
-            .on_action(cx.listener(|v, _: &crate::editor::toolbar::ToggleDetails, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &ShiftEnter, _, cx| v.insert_recorded("\n", cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &ToggleBold, _, cx| v.format(Format::Bold, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &ToggleItalic, _, cx| v.format(Format::Italic, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &FormatCode, _, cx| v.format(Format::Code, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &crate::editor::toolbar::ToggleDetails, _, cx| {
                 v.markdown_key(|b| Some(crate::editor::toolbar::markdown::details(b)), cx);
             }))
-            .on_action(cx.listener(|v, _: &crate::editor::toolbar::InsertFootnote, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &crate::editor::toolbar::InsertFootnote, _, cx| {
                 v.markdown_key(|b| Some(crate::editor::toolbar::markdown::footnote(b)), cx);
             }))
-            .on_action(cx.listener(|v, _: &crate::editor::CloseFind, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &crate::editor::CloseFind, _, cx| {
                 if v.cancel_composition(cx) {
                     return;
                 }
                 cx.propagate();
             }))
-            .on_action(cx.listener(|v, _: &crate::find::OpenReplace, window, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &crate::find::OpenReplace, window, cx| {
                 v.commit_composition(cx);
                 let ed = v.editor.clone();
                 window.defer(cx, move |w, cx| {
                     let _ = ed.update(cx, |e, cx| e.open_find_replace(w, cx));
                 });
             }))
-            .on_action(cx.listener(|v, _: &EditLink, window, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &EditLink, window, cx| {
                 if v.read_only || v.plain_text {
                     return;
                 }
@@ -2193,11 +2203,11 @@ impl Render for SourceView {
                     });
                 });
             }))
-            .on_action(cx.listener(|v, _: &Tab, _, cx| v.tab_key(1, cx)))
-            .on_action(cx.listener(|v, _: &ShiftTab, _, cx| v.tab_key(-1, cx)))
-            .on_action(cx.listener(|v, _: &IndentLines, _, cx| v.indent_key(true, cx)))
-            .on_action(cx.listener(|v, _: &OutdentLines, _, cx| v.indent_key(false, cx)))
-            .on_action(cx.listener(|v, _: &DeleteWordLeft, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &Tab, _, cx| v.tab_key(1, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &ShiftTab, _, cx| v.tab_key(-1, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &IndentLines, _, cx| v.indent_key(true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &OutdentLines, _, cx| v.indent_key(false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &DeleteWordLeft, _, cx| {
                 let r = if v.buf.has_sel() {
                     v.buf.sel()
                 } else {
@@ -2207,7 +2217,7 @@ impl Render for SourceView {
                     v.replace_recorded(r, "", crate::sourcebuf::Kind::Deleting, Instant::now(), cx);
                 }
             }))
-            .on_action(cx.listener(|v, _: &DeleteWordRight, _, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &DeleteWordRight, _, cx| {
                 let r = if v.buf.has_sel() {
                     v.buf.sel()
                 } else {
@@ -2217,40 +2227,40 @@ impl Render for SourceView {
                     v.replace_recorded(r, "", crate::sourcebuf::Kind::Deleting, Instant::now(), cx);
                 }
             }))
-            .on_action(cx.listener(|v, _: &Left, _, cx| v.sideways(false, false, cx)))
-            .on_action(cx.listener(|v, _: &Right, _, cx| v.sideways(true, false, cx)))
-            .on_action(cx.listener(|v, _: &SelectLeft, _, cx| v.sideways(false, true, cx)))
-            .on_action(cx.listener(|v, _: &SelectRight, _, cx| v.sideways(true, true, cx)))
-            .on_action(cx.listener(|v, _: &Up, w, cx| v.vertical(false, false, w, cx)))
-            .on_action(cx.listener(|v, _: &Down, w, cx| v.vertical(true, false, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectUp, w, cx| v.vertical(false, true, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectDown, w, cx| v.vertical(true, true, w, cx)))
-            .on_action(cx.listener(|v, _: &Home, w, cx| v.row_edge(false, false, w, cx)))
-            .on_action(cx.listener(|v, _: &End, w, cx| v.row_edge(true, false, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectHome, w, cx| v.row_edge(false, true, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectEnd, w, cx| v.row_edge(true, true, w, cx)))
-            .on_action(cx.listener(|v, _: &PageUp, w, cx| v.page(false, false, w, cx)))
-            .on_action(cx.listener(|v, _: &PageDown, w, cx| v.page(true, false, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectPageUp, w, cx| v.page(false, true, w, cx)))
-            .on_action(cx.listener(|v, _: &SelectPageDown, w, cx| v.page(true, true, w, cx)))
-            .on_action(cx.listener(|v, _: &DocStart, _, cx| v.go(0, false, cx)))
-            .on_action(cx.listener(|v, _: &DocEnd, _, cx| { let n = v.buf.text.len(); v.go(n, false, cx) }))
-            .on_action(cx.listener(|v, _: &SelectDocStart, _, cx| v.go(0, true, cx)))
-            .on_action(cx.listener(|v, _: &SelectDocEnd, _, cx| { let n = v.buf.text.len(); v.go(n, true, cx) }))
-            .on_action(cx.listener(|v, _: &WordLeft, _, cx| v.word(false, false, cx)))
-            .on_action(cx.listener(|v, _: &WordRight, _, cx| v.word(true, false, cx)))
-            .on_action(cx.listener(|v, _: &SelectWordLeft, _, cx| v.word(false, true, cx)))
-            .on_action(cx.listener(|v, _: &SelectWordRight, _, cx| v.word(true, true, cx)))
-            .on_action(cx.listener(|v, _: &SelectAll, _, cx| v.select_all_text(cx)))
-            .on_action(cx.listener(|v, _: &Copy, _, cx| { v.copy(false, cx); }))
-            .on_action(cx.listener(|v, _: &Cut, _, cx| { v.copy(true, cx); }))
-            .on_action(cx.listener(|v, _: &Paste, _, cx| v.paste(cx)))
-            .on_action(cx.listener(|v, _: &crate::htmlclip::PastePlain, _, cx| v.paste_plain(cx)))
-            .on_action(cx.listener(|v, _: &Undo, w, cx| v.edit_history(false, Some(w), cx)))
-            .on_action(cx.listener(|v, _: &Redo, w, cx| v.edit_history(true, Some(w), cx)))
-            .on_action(cx.listener(|v, _: &Save, window, cx| v.save_source(window, cx)))
-            .on_action(cx.listener(|v, _: &SourceSave, window, cx| v.save_source(window, cx)))
-            .on_action(cx.listener(|v, _: &crate::ctxmenu::OpenContextMenu, w, cx| {
+            .map(|d| on_source_action(d, cx, |v, _: &Left, _, cx| v.sideways(false, false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Right, _, cx| v.sideways(true, false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectLeft, _, cx| v.sideways(false, true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectRight, _, cx| v.sideways(true, true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Up, w, cx| v.vertical(false, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Down, w, cx| v.vertical(true, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectUp, w, cx| v.vertical(false, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectDown, w, cx| v.vertical(true, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Home, w, cx| v.row_edge(false, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &End, w, cx| v.row_edge(true, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectHome, w, cx| v.row_edge(false, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectEnd, w, cx| v.row_edge(true, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &PageUp, w, cx| v.page(false, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &PageDown, w, cx| v.page(true, false, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectPageUp, w, cx| v.page(false, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectPageDown, w, cx| v.page(true, true, w, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &DocStart, _, cx| v.go(0, false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &DocEnd, _, cx| { let n = v.buf.text.len(); v.go(n, false, cx) }))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectDocStart, _, cx| v.go(0, true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectDocEnd, _, cx| { let n = v.buf.text.len(); v.go(n, true, cx) }))
+            .map(|d| on_source_action(d, cx, |v, _: &WordLeft, _, cx| v.word(false, false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &WordRight, _, cx| v.word(true, false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectWordLeft, _, cx| v.word(false, true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectWordRight, _, cx| v.word(true, true, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SelectAll, _, cx| v.select_all_text(cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Copy, _, cx| { v.copy(false, cx); }))
+            .map(|d| on_source_action(d, cx, |v, _: &Cut, _, cx| { v.copy(true, cx); }))
+            .map(|d| on_source_action(d, cx, |v, _: &Paste, _, cx| v.paste(cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &crate::htmlclip::PastePlain, _, cx| v.paste_plain(cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Undo, w, cx| v.edit_history(false, Some(w), cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Redo, w, cx| v.edit_history(true, Some(w), cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Save, window, cx| v.save_source(window, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &SourceSave, window, cx| v.save_source(window, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &crate::ctxmenu::OpenContextMenu, w, cx| {
                 v.open_ctx_menu_at_caret(w, cx);
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
@@ -2428,6 +2438,18 @@ impl SourceView {
     }
 }
 
+fn on_source_action<A: gpui::Action>(
+    d: gpui::Stateful<gpui::Div>,
+    cx: &mut Context<SourceView>,
+    f: impl Fn(&mut SourceView, &A, &mut Window, &mut Context<SourceView>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    d.on_action(cx.listener(move |v, a: &A, w, cx| {
+        if !v.is_blocked(cx) {
+            f(v, a, w, cx);
+        }
+    }))
+}
+
 impl EntityInputHandler for SourceView {
     fn text_for_range(&mut self, r16: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         bufime::text_for_range(&self.buf, &self.marked, r16, actual)
@@ -2442,12 +2464,12 @@ impl EntityInputHandler for SourceView {
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only { return; }
+        if self.read_only || self.is_blocked(cx) { return; }
         self.commit_edit(false, cx);
     }
 
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only { return; }
+        if self.read_only || self.is_blocked(cx) { return; }
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
         self.end_drag();
@@ -2467,7 +2489,7 @@ impl EntityInputHandler for SourceView {
     }
 
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only { return; }
+        if self.read_only || self.is_blocked(cx) { return; }
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
         self.end_drag();

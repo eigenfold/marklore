@@ -1496,6 +1496,8 @@ mod render_io {
                     on_toast: Rc::new(|_, _| {}),
                     active_note_info: Rc::new(|_| (None, false, false)),
                     on_insert_link: Rc::new(|_, _, _, _| false),
+                    on_modal_opened: Rc::new(|_, _, _| {}),
+                    on_modal_closed: Rc::new(|_, _| {}),
                     snap_guides: Rc::new(|_, _| Default::default()),
                     settings_path: PathBuf::new(),
                 };
@@ -1706,5 +1708,46 @@ mod render_io {
         assert!(!waiting(vcx));
         stays_closed(vcx);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn settings_modal_blocks_backlinks_hover_preview() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-backlinks-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.md");
+        std::fs::write(&a_path, "# A\n\nBody.\n").unwrap();
+        let settings_path = dir.join("settings.cfg");
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::bind_all(cx);
+        });
+        let style = crate::editor::state_tests::test_style();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(None, Default::default(), style, "test-bl-settings", 18, settings_path, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![a_path], w, cx);
+                assert!(!s.is_peek_blocked(cx));
+                s.open_settings(None, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let center = point(px(640.0), px(400.0));
+            assert!(s.is_peek_blocked(cx));
+            assert!(!s.allows_page_peek(center, cx));
+            assert!(!s.allows_contents_peek(crate::linkpreview::ContentsSurface::Page, center, cx));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

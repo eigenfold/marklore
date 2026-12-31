@@ -935,12 +935,18 @@ impl Editor {
 
     /// A click on a section's marker, rail or summary.
     pub(crate) fn toggle_section(&mut self, s: usize, cx: &mut Context<Self>) {
+        if self.has_l3_modal() {
+            return;
+        }
         let map = self.sections();
         self.apply_section_toggle(&map, s, cx);
     }
 
     /// `Alt+Shift+[` / `Alt+Shift+]` and the outline's buttons (Read mode).
     pub(crate) fn fold_level(&mut self, step: Level, cx: &mut Context<Self>) -> bool {
+        if self.has_l3_modal() {
+            return false;
+        }
         if self.is_index_view() {
             return self.index_fold_level(step, cx);
         }

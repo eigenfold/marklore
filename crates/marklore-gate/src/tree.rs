@@ -1588,7 +1588,7 @@ impl Tree {
         });
     }
 
-    fn end_drag(&mut self, cx: &mut Context<Shell>) -> Option<TreeDrag> {
+    pub(crate) fn end_drag(&mut self, cx: &mut Context<Shell>) -> Option<TreeDrag> {
         let drag = self.drag.take()?;
         if std::mem::take(&mut self.rebuild_after_drag) { self.rebuild(); }
         if let Some(path) = self.keep_relisted_focus() { self.follow(&path); }
@@ -1720,7 +1720,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn set_tree_drag_fast(&self, pause: bool, cx: &gpui::App) {
+    pub(crate) fn set_tree_drag_fast(&self, pause: bool, cx: &gpui::App) {
         if let Some(ed) = self.editor() {
             let overdraw = if pause { px(0.0) } else { px(crate::scrollbar::OVERDRAW) };
             let e = ed.read(cx);
@@ -1737,7 +1737,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn tree_drag_start(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn tree_drag_start(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = self.tree.as_mut() else { return };
         window.focus(&tree.focus, cx);
         let pointer = window.mouse_position();
@@ -1747,9 +1747,9 @@ impl Shell {
         cx.notify();
     }
 
-    fn tree_drag_end(&mut self, position: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn tree_drag_end(&mut self, position: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(tree) = self.tree.as_mut() else { return false };
-        let drop = position.and_then(|p| tree.drop_at(p));
+        let drop = (!self.has_l3_modal(cx)).then(|| position.and_then(|p| tree.drop_at(p))).flatten();
         let Some(drag) = tree.end_drag(cx) else { return false };
         self.set_tree_drag_fast(false, cx);
         cx.stop_active_drag(window);
@@ -1885,11 +1885,14 @@ impl Shell {
         }
     }
 
-    pub(crate) fn finish_library_resize(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn finish_library_resize(&mut self, cx: &mut Context<Self>) { self.end_library_resize(true, cx); }
+    pub(crate) fn cancel_library_resize(&mut self, cx: &mut Context<Self>) { self.end_library_resize(false, cx); }
+    fn end_library_resize(&mut self, commit: bool, cx: &mut Context<Self>) {
         let (drag_ed, unchanged) = {
             let Some(tree) = self.tree.as_mut() else { return };
             let Some(drag) = tree.resize.take() else { return };
-            (tree.resize_editor.take(), tree.width == drag.before)
+            if !commit { tree.width = drag.before; }
+            (tree.resize_editor.take(), !commit || tree.width == drag.before)
         };
         if let Some(ed) = drag_ed {
             let clear_live = !self.is_window_resizing() && !self.split_drag.resizing;
@@ -2076,16 +2079,12 @@ impl Shell {
                     })
             }
             ContentsSurface::RepairDialog => {
-                !self.has_shell_modal(cx)
+                self.top_l3_modal(cx) == Some(crate::appshell::TopModal::Editor(crate::editor::EditorL3Modal::Repair))
                     && self.tree_menu.is_none()
                     && self.tab_ext.menu.is_none()
                     && self.editor().is_some_and(|ed| {
                         let e = ed.read(cx);
-                        e.backlinks.repair_dialog.is_some()
-                            && !e.dragging
-                            && e.modal_dialog.is_none() && e.diagram_viewer.is_none()
-                            && e.toolbar.form.is_none()
-                            && e.ctx_menu.is_none()
+                        !e.dragging && e.toolbar.form.is_none() && e.ctx_menu.is_none()
                     })
             }
             ContentsSurface::BreadcrumbMenu => {
@@ -2678,7 +2677,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
             }
             let _ = owner.update(cx, |s, cx| {
                 if s.tree.as_ref().is_some_and(|t| t.drag.is_some()) {
-                    if ev.pressed_button == Some(MouseButton::Left) {
+                    if !s.has_l3_modal(cx) && ev.pressed_button == Some(MouseButton::Left) {
                         if let Some(tree) = s.tree.as_mut().filter(|tree| tree.drag.is_some()) {
                             tree.follow_drag(ev.position, window, cx);
                         }
@@ -2703,7 +2702,10 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
                 && owner
                     .upgrade()
                     .is_some_and(|s| s.read(cx).tree.as_ref().is_some_and(|t| t.drag.is_some()))
-                && owner.update(cx, |s, cx| s.tree_drag_end(Some(ev.position), window, cx)).unwrap_or(false)
+                && owner.update(cx, |s, cx| {
+                    let pos = (!s.has_l3_modal(cx)).then_some(ev.position);
+                    s.tree_drag_end(pos, window, cx)
+                }).unwrap_or(false)
             {
                 cx.stop_propagation();
             }
@@ -2715,6 +2717,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
         .track_focus(&tree.focus)
         .key_context("LibraryTree")
         .on_key_down(cx.listener(|s, ev: &gpui::KeyDownEvent, w, cx| {
+            if s.blocks_shell_keys(cx) { return; }
             if tree_keys::handle_empty_tree_key(s, ev, w, cx) {
                 cx.stop_propagation();
                 return;

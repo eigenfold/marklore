@@ -141,6 +141,7 @@ pub struct Shell {
     pub(crate) icon_sheet: bool,
     pub(crate) focus: FocusHandle,
     focus_origin: Option<FocusHandle>,
+    modal_return_focus: Option<crate::appshell::SaveAsFocus>,
     pub(crate) style: TextStyle,
     pub(crate) last_vp_w: f32,
     backend: &'static str,
@@ -249,7 +250,7 @@ impl Shell {
             file_drop_over: false,
             #[cfg(feature = "shot")]
             icon_sheet: false,
-            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, settings, window_handle: window.window_handle(),
+            focus: cx.focus_handle(), focus_origin: None, modal_return_focus: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, settings, window_handle: window.window_handle(),
         };
         let folder = file.as_ref().filter(|p| p.is_dir());
         // A scripted single-note fixture with no library setting keeps its
@@ -490,6 +491,7 @@ impl Shell {
                 }
             }
             crate::editor::EditorEvent::SaveRequest => {
+                if self.blocks_shell_keys(cx) { return; }
                 if let Some(window) = window {
                     let rename_heading = !self.index_of(ed_id).is_some_and(|ix| {
                         self.tabs[ix].editor().is_some_and(|e| e.read(cx).is_diff())
@@ -996,8 +998,7 @@ impl Shell {
         untitled: bool,
         cx: &mut Context<Self>,
     ) -> Tab {
-        let open = self.has_shell_modal(cx);
-        editor.update(cx, |e, cx| e.sync_shell_modal(open, None, cx));
+        self.sync_note_shell_modal(&editor, cx);
         let observer = self.observe_editor(&editor, cx);
         let mut tab = Tab {
             id: TabId::next(),
@@ -1092,11 +1093,11 @@ impl Shell {
             self.on_tab_activated_for_peek(ix, cx);
         }
         self.active = Some(ix);
-        self.sync_shell_modal_open(Some(window), cx);
+        self.sync_shell_modal_open(cx);
         if reveal_group {
             self.reveal_tab_group(ix);
         }
-        if !self.has_shell_modal(cx) {
+        if !self.focus_top_l3_modal(window, cx) {
             self.restore_focus(window, cx);
         }
         if let Some(item_ix) = self.strip_index_for_tab(ix) {
@@ -1145,13 +1146,13 @@ impl Shell {
 
     /// A note of the tree or of the search.
     pub(super) fn open(&mut self, path: &Path, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
-        if self.accepting_input() && self.tree.is_some() {
+        if !self.blocks_shell_keys(cx) && self.tree.is_some() {
             self.open_or_tell(OpenTarget::note(path), disposition, Opener::Elsewhere, window, cx);
         }
     }
 
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepting_input() || self.has_pending_save_close() || self.tree_dialog.is_some() || ix >= self.tabs.len() { return; }
+        if self.blocks_shell_keys(cx) || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
         let id = self.tabs[ix].id;
         if let Some(ed) = self.tabs[ix].editor().cloned() {
             // A keyboard close can arrive while a field still has focus.
@@ -1241,7 +1242,7 @@ impl Shell {
         if !only_start && ix != previous {
             self.active = Some(if ix < previous { previous - 1 } else { previous });
             self.normalize_tab_groups();
-            if closing_focus { self.restore_focus(window, cx); }
+            if closing_focus && !self.focus_top_l3_modal(window, cx) { self.restore_focus(window, cx); }
             return cx.notify();
         }
         self.active = None;
@@ -1258,19 +1259,25 @@ impl Shell {
             self.outline_view.update(cx, |ov, cx| {
                 ov.set_items(std::rc::Rc::new(Vec::new()), true, cx);
             });
-            self.restore_focus(window, cx);
+            if !self.focus_top_l3_modal(window, cx) { self.restore_focus(window, cx); }
             cx.notify();
         }
     }
 
     pub(crate) fn confirm(&mut self, id: TabId, after: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
-        self.hide_tab_preview(None, cx);
+        self.before_shell_modal_open(false, window, cx);
         self.pending = Some(Confirmation { id, after });
-        self.sync_shell_modal_open(Some(window), cx);
         self.message = None;
-        self.dialog_focus.sync(true, &self.focus, window, cx);
+        self.sync_shell_modal_open(cx);
+        self.dialog_focus.open_focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reopen_confirm(&mut self, id: TabId, after: AfterClose, err: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.message = Some(err);
+        self.pending = Some(Confirmation { id, after });
+        self.sync_shell_modal_open(cx);
+        self.dialog_focus.open_focus(window, cx);
         cx.notify();
     }
 
@@ -1297,7 +1304,7 @@ impl Shell {
             self.show_toast(t("正在迁移数据，完成后重启 Marklore"), false, cx);
             return false;
         }
-        if !self.accepting_input() || self.tree_dialog.is_some() {
+        if self.blocks_shell_keys(cx) {
             return false;
         }
         if self.disk.closing {
@@ -1377,22 +1384,24 @@ impl Shell {
     pub(super) fn answer(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending.take() else { return };
         self.message = None;
+        self.dialog_focus.close();
+        self.sync_shell_modal_open(cx);
         let Some(ix) = self.index_of_tab(pending.id) else {
-            return self.abort_save_close(true, true, window, cx);
+            return self.abort_save_close(false, true, window, cx);
         };
         if matches!(choice, Choice::Save) {
             if let Err(e) = self.hydrate_tab(ix, window, cx) {
-                self.abort_save_close(true, true, window, cx);
+                self.abort_save_close(false, true, window, cx);
                 self.show_toast(e, false, cx);
                 return;
             }
             if self.tabs[ix].untitled {
-                self.abort_save_close(true, false, window, cx);
+                self.abort_save_close(false, false, window, cx);
                 self.save_as_dialog(ix, Some(pending.after), window, cx);
                 return cx.notify();
             }
             let Some(ed_id) = self.tabs[ix].editor_id() else {
-                return self.abort_save_close(true, true, window, cx);
+                return self.abort_save_close(false, true, window, cx);
             };
             let rename_heading = !self.tabs[ix].editor().is_some_and(|e| e.read(cx).is_diff());
             self.enqueue_save_editor(
@@ -1405,9 +1414,9 @@ impl Shell {
             return cx.notify();
         }
         if matches!(choice, Choice::Cancel) {
-            return self.abort_save_close(true, true, window, cx);
+            return self.abort_save_close(false, true, window, cx);
         }
-        self.abort_save_close(true, false, window, cx);
+        self.abort_save_close(false, false, window, cx);
         match pending.after {
             AfterClose::Tab => {
                 self.remove(ix, window, cx);
@@ -1493,7 +1502,9 @@ impl Shell {
             window.activate_window();
             cx.activate(true);
         }
-        self.restore_focus(window, cx);
+        if !self.focus_top_l3_modal(window, cx) && !self.blocks_shell_keys(cx) {
+            self.restore_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1725,29 +1736,28 @@ impl Shell {
     }
 
     pub(crate) fn open_settings(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_panel.is_none() && self.blocks_shell_keys(cx)
-            || self.pending.is_some() || self.tab_ext.group_dialog.is_some() || self.showcase.has_prompt()
-            || self.disk.quit_prompt.is_some() || self.multi_export.is_some() || self.tree_dialog.is_some()
-            || self.note_peek.read(cx).has_modal() { return; }
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
-        self.hide_tab_preview(None, cx);
-        // Pages without a working setting are hidden; never open one.
-        let target_page = Some(page.unwrap_or(self.settings_last_page))
-            .filter(|p| PageId::visible().contains(p))
-            .unwrap_or(PageId::Appearance);
+        self.open_settings_inner(page, window, cx);
+    }
+    fn open_settings_inner(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
+        let allowed = match self.top_l3_modal(cx) {
+            None => !self.blocks_shell_keys(cx),
+            Some(crate::appshell::TopModal::Settings) => self.tree_dialog.is_none(),
+            Some(_) => false,
+        };
+        if !allowed { return; }
+        let opening = self.settings_panel.is_none();
+        if opening { self.before_shell_modal_open(true, window, cx); } else { self.dismiss_shell_menus(cx); }
+        let target_page = Some(page.unwrap_or(self.settings_last_page)).filter(|p| PageId::visible().contains(p)).unwrap_or(PageId::Appearance);
         self.settings_last_page = target_page;
-        if target_page == PageId::System {
-            self.desktop.refresh_status();
-        }
+        if target_page == PageId::System { self.desktop.refresh_status(); }
         self.fonts.ensure_system_fonts(cx);
-        if self.settings_panel.is_none() {
+        if opening {
             let mut panel = SettingsPanelState::new(target_page);
             panel.init_controls(&self.style, cx);
             self.settings_panel = Some(panel);
-            self.sync_shell_modal_open(Some(window), cx);
+            self.sync_shell_modal_open(cx);
             self.settings_search.update(cx, |f, cx| f.set_text("", cx));
-            self.settings_focus.sync(true, &self.focus, window, cx);
+            self.settings_focus.open_focus(window, cx);
         } else if let Some(panel) = &mut self.settings_panel {
             panel.show_page(target_page, cx);
             panel.open_select = None;
@@ -1760,23 +1770,13 @@ impl Shell {
     }
 
     pub(crate) fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_panel.is_some() {
-            self.close_settings(window, cx);
-        } else {
-            self.open_settings(None, window, cx);
-        }
+        if self.settings_panel.is_some() { self.close_settings(window, cx); } else { self.open_settings(None, window, cx); }
     }
-
     pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_panel.take().is_none() {
-            return;
-        }
+        if self.settings_panel.take().is_none() { return; }
         self.settings_search.update(cx, |f, cx| f.set_text("", cx));
-        self.settings_focus.sync(false, &self.focus, window, cx);
-        self.sync_shell_modal_open(None, cx);
-        if !self.has_l3_modal(cx) {
-            self.restore_focus(window, cx);
-        }
+        self.settings_focus.close();
+        self.finish_shell_modal_close(window, cx);
         cx.notify();
     }
 
@@ -2081,21 +2081,31 @@ impl Shell {
             && !self.overlay_docks.iter().any(|cell| cell.get().is_some_and(|b| b.contains(&pos)))
     }
 
-    pub(crate) fn has_shell_modal(&self, cx: &gpui::App) -> bool {
-        self.pending.is_some()
-            || self.disk.quit_prompt.is_some()
-            || self.showcase.has_prompt()
-            || self.settings_panel.is_some()
-            || self.tab_ext.group_dialog.is_some()
-            || self.multi_export.is_some()
-            || self.note_peek.read(cx).has_modal()
-            || self.tree_dialog.as_ref().is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. }))
+    pub(crate) fn top_shell_modal(&self, cx: &gpui::App) -> Option<crate::appshell::TopModal> {
+        use crate::appshell::TopModal as M;
+        if self.disk.quit_prompt.is_some() { Some(M::QuitPrompt) }
+        else if self.showcase.has_prompt() { Some(M::ShowcasePrompt) }
+        else if self.pending.is_some() { Some(M::CloseConfirm) }
+        else if self.tree_dialog.as_ref().is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. })) { Some(M::TreeDialog) }
+        else if self.settings_panel.is_some() { Some(M::Settings) }
+        else if self.tab_ext.group_dialog.is_some() { Some(M::GroupDialog) }
+        else if self.multi_export.is_some() { Some(M::MultiExport) }
+        else if self.note_peek.read(cx).has_modal() { Some(M::PeekModal) }
+        else { None }
     }
-
-    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
-        self.has_shell_modal(cx)
-            || self.editor().is_some_and(|ed| ed.read(cx).has_own_l3_modal())
+    pub(crate) fn has_shell_modal(&self, cx: &gpui::App) -> bool { self.top_shell_modal(cx).is_some() }
+    pub(crate) fn top_l3_modal(&self, cx: &gpui::App) -> Option<crate::appshell::TopModal> {
+        self.top_shell_modal(cx).or_else(|| self.editor().and_then(|ed| ed.read(cx).top_own_l3_modal()).map(crate::appshell::TopModal::Editor))
     }
+    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool { self.top_l3_modal(cx).is_some() }
+    pub(crate) fn capture_modal_return_focus(&mut self, w: &Window, cx: &App) {
+        self.modal_return_focus = Some(crate::appshell::SaveAsFocus::capture_window(self, w, cx));
+    }
+    pub(crate) fn set_modal_return_focus_if_empty(&mut self, saved: crate::appshell::SaveAsFocus) {
+        if self.modal_return_focus.is_none() { self.modal_return_focus = Some(saved); }
+    }
+    pub(crate) fn take_modal_return_focus(&mut self) -> Option<crate::appshell::SaveAsFocus> { self.modal_return_focus.take() }
+    pub(crate) fn multi_export_focus_handle(&self, cx: &App) -> Option<FocusHandle> { self.multi_export.as_ref().map(|d| d.read(cx).focus.handle.clone()) }
 
     pub(crate) fn showcase(&self) -> &crate::showcase::ShowcaseState {
         &self.showcase
@@ -2769,33 +2779,11 @@ impl Render for Shell {
                     let shell = cx.entity().downgrade();
                     move |ev: &gpui::MouseMoveEvent, w, cx| {
                         let Some(shell) = shell.upgrade() else { return };
-                        let (split_or_lib, tab_drag, strip_view) = {
-                            let s = shell.read(cx);
-                            (
-                                s.split_drag.resizing || s.is_library_resizing(),
-                                s.tab_ext.drag.borrow().is_some(),
-                                s.tab_ext.strip_view.clone(),
-                            )
-                        };
-                        let left_down = ev.pressed_button == Some(MouseButton::Left);
-                        if split_or_lib {
-                            shell.update(cx, |s, cx| {
-                                s.update_split_drag(ev.position.x, left_down, w, cx);
-                                s.update_library_resize(ev.position.x, left_down, cx);
-                            });
-                        }
-                        if tab_drag {
-                            strip_view.update(cx, |v, cx| {
-                                v.update_tab_drag(ev.position.x, left_down, w, cx);
-                            });
-                        }
+                        let strip = shell.update(cx, |s, cx| s.handle_shell_mouse_move(ev, w, cx));
+                        if let Some(v) = strip { v.update(cx, |v, cx| v.update_tab_drag(ev.position.x, ev.pressed_button == Some(MouseButton::Left), w, cx)); }
                     }
                 })
-                .on_mouse_up(MouseButton::Left, cx.listener(|s, _, w, cx| {
-                    let _ = s.finish_split_drag(w, cx);
-                    s.finish_library_resize(cx);
-                    let _ = s.finish_tab_drag(true, w, cx);
-                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|s, _, w, cx| s.handle_shell_mouse_up(w, cx)))
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|s, _, w, cx| {
@@ -2810,7 +2798,7 @@ impl Render for Shell {
                 .on_action(cx.listener(|s, _: &NextTab, w, cx| s.cycle(false, w, cx)))
                 .on_action(cx.listener(|s, _: &PreviousTab, w, cx| s.cycle(true, w, cx)))
                 .on_action(cx.listener(|s, _: &CloseTab, w, cx| {
-                    if !s.blocks_shell_keys(cx) && let Some(ix) = s.active { s.close(ix, w, cx); }
+                    if let Some(ix) = s.active { s.close(ix, w, cx); }
                 }))
                 .on_action(cx.listener(|s, _: &OpenSettings, w, cx| s.toggle_settings(w, cx)))
                 .on_action(cx.listener(|s, _: &NavBack, w, cx| s.travel_history(-1, w, cx)))

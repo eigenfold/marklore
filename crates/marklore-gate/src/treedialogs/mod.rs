@@ -1464,14 +1464,38 @@ impl Shell {
         self.start_trash(&target.path, &target.name, target.is_dir, window, cx);
     }
 
-    pub(in crate::treedialogs) fn sync_dialog_modal_flag(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if open {
-            self.capture_focus_origin(window, cx);
-            self.tree_menu = None;
-            self.tab_ext.menu = None;
-            self.hide_tab_preview(None, cx);
+    pub(in crate::treedialogs) fn open_tree_l3_dialog(
+        &mut self,
+        dialog: TreeDialog,
+        focus_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.tree_dialog, Some(TreeDialog::AskLinks { .. })) {
+            return;
         }
-        self.sync_shell_modal_open(open.then_some(window), cx);
+        self.before_shell_modal_open(true, window, cx);
+        self.present_tree_dialog(dialog);
+        self.sync_shell_modal_open(cx);
+        self.tree_dialog_focus.open_focus(window, cx);
+        if focus_input {
+            let fh = self.tree_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::treedialogs) fn finish_tree_modal_close(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_dialog_focus.close();
+        self.sync_shell_modal_open(cx);
+        if restore_focus {
+            self.restore_after_modal(window, cx);
+        }
     }
 
     /// A link question owns the queue head and can leave only by an answer
@@ -1493,11 +1517,21 @@ impl Shell {
     pub(crate) fn close_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_name_prompt(cx);
         if let Some(dlg) = self.tree_dialog.take() {
-            self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-            self.sync_dialog_modal_flag(false, window, cx);
+            let was_l3 = !matches!(dlg, TreeDialog::NamePrompt { .. });
             let answering = matches!(dlg, TreeDialog::AskLinks { .. });
             if let TreeDialog::AskLinks { pending: PendingLinkOp::Rename(_, Some(orig)), .. } = dlg {
+                if was_l3 {
+                    self.finish_tree_modal_close(false, window, cx);
+                }
                 self.fail_index_rename(orig, Some(t("已取消改名")), None, window, cx);
+                if was_l3 {
+                    let _ = self.focus_top_l3_modal(window, cx);
+                    if !self.has_l3_modal(cx) {
+                        let _ = self.take_modal_return_focus();
+                    }
+                }
+            } else if was_l3 {
+                self.finish_tree_modal_close(true, window, cx);
             } else {
                 self.restore_focus_origin(window, cx);
             }
@@ -1617,16 +1651,18 @@ impl Shell {
                 .unwrap_or(folder.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            self.present_tree_dialog(TreeDialog::AskCreateIndex {
-                folder,
-                folder_name,
-                under_name,
-                after: None,
-                upgrade_editor: None,
-            });
-            self.sync_dialog_modal_flag(true, window, cx);
-            self.tree_dialog_focus.sync(true, &self.focus, window, cx);
-            cx.notify();
+            self.open_tree_l3_dialog(
+                TreeDialog::AskCreateIndex {
+                    folder,
+                    folder_name,
+                    under_name,
+                    after: None,
+                    upgrade_editor: None,
+                },
+                false,
+                window,
+                cx,
+            );
         }
     }
 
@@ -1642,16 +1678,18 @@ impl Shell {
             return;
         }
         let folder_name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
-        self.present_tree_dialog(TreeDialog::AskCreateIndex {
-            folder,
-            folder_name,
-            under_name: String::new(),
-            after: Some(request),
-            upgrade_editor: None,
-        });
-        self.sync_dialog_modal_flag(true, window, cx);
-        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
-        cx.notify();
+        self.open_tree_l3_dialog(
+            TreeDialog::AskCreateIndex {
+                folder,
+                folder_name,
+                under_name: String::new(),
+                after: Some(request),
+                upgrade_editor: None,
+            },
+            false,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn tree_ops_busy(&self) -> bool {
@@ -1891,14 +1929,16 @@ impl Shell {
         if self.changes_keep_from_trash(|note| marklore_core::paths::strip_verbatim_path(note).starts_with(&target), cx) {
             return;
         }
-        self.present_tree_dialog(TreeDialog::ConfirmTrash {
-            target_path: target_path.to_path_buf(),
-            name: name.to_string(),
-            is_dir,
-        });
-        self.sync_dialog_modal_flag(true, window, cx);
-        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
-        cx.notify();
+        self.open_tree_l3_dialog(
+            TreeDialog::ConfirmTrash {
+                target_path: target_path.to_path_buf(),
+                name: name.to_string(),
+                is_dir,
+            },
+            false,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn on_tree_input_event(
@@ -2245,8 +2285,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_dialog_modal_flag(false, window, cx);
+        self.finish_tree_modal_close(true, window, cx);
         let Some(own_root) = self.tree_root_for(index_file).map(Path::to_owned) else { return };
         let mut roots = self.roots();
         if !roots.iter().any(|r| r == &own_root) {
@@ -2332,8 +2371,7 @@ impl Shell {
                     .tree_root_for(&folder)
                     .map(Path::to_owned)
                     .unwrap_or_else(|| folder.clone());
-                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-                self.sync_dialog_modal_flag(false, window, cx);
+                self.finish_tree_modal_close(true, window, cx);
                 queue::enqueue_tree_op(
                     self,
                     TreeOpJob::CreateIndex {
@@ -2373,6 +2411,7 @@ impl Shell {
                     cx.notify();
                     return;
                 };
+                self.finish_tree_modal_close(true, window, cx);
                 self.confirm_move(&source_path, &dest.path, window, cx);
             }
             TreeDialog::AskLinks {
@@ -2380,14 +2419,11 @@ impl Shell {
                 pending,
                 ..
             } => {
-                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-                self.sync_dialog_modal_flag(false, window, cx);
+                self.finish_tree_modal_close(true, window, cx);
                 self.dispatch_pending_link_op(pending, children_checked, true, window, cx);
             }
             TreeDialog::ConfirmTrash { target_path, .. } => {
-                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-                self.sync_dialog_modal_flag(false, window, cx);
-                self.restore_focus_origin(window, cx);
+                self.finish_tree_modal_close(true, window, cx);
                 let Some(root) = self.tree_root_for(&target_path).map(Path::to_owned) else { return };
                 queue::enqueue_tree_op(self, TreeOpJob::TrashEntry { root, target_path }, window, cx);
             }
@@ -2415,8 +2451,7 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-                self.sync_dialog_modal_flag(false, window, cx);
+                self.finish_tree_modal_close(true, window, cx);
                 let Some(root) = self.tree_root_for(&folder).map(Path::to_owned) else { return };
                 let expect_key = treeops::unify_key(&plan.notes);
                 queue::enqueue_tree_op(self, 
@@ -2438,11 +2473,9 @@ impl Shell {
                 selected_ix,
                 ..
             } => {
+                self.finish_tree_modal_close(true, window, cx);
                 if let Some(entry) = issues.get(selected_ix).cloned() {
                     self.open_index_repair_entry(index_file, index_text, entry, window, cx);
-                } else {
-                    self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-                    self.sync_dialog_modal_flag(false, window, cx);
                 }
             }
             TreeDialog::AskIndexRepair {
@@ -2490,8 +2523,7 @@ impl Shell {
         let Some(TreeDialog::AskLinks { children_checked, pending, .. }) = self.tree_dialog.take() else {
             return;
         };
-        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_dialog_modal_flag(false, window, cx);
+        self.finish_tree_modal_close(true, window, cx);
         self.dispatch_pending_link_op(pending, children_checked, false, window, cx);
         cx.notify();
     }
@@ -2774,20 +2806,22 @@ impl Shell {
         } else {
             treeops::plain_title(&plan.title)
         };
-        self.present_tree_dialog(TreeDialog::AskLinks {
-            kind: AskLinksKind::Rename,
-            title: tf!("把“{shown}”改名为“{to}”", shown => shown, to => to),
-            children: Vec::new(),
-            children_checked: false,
-            children_error: None,
-            affected: plan.affected.clone(),
-            affected_with: Vec::new(),
-            pending: PendingLinkOp::Rename(plan, origin),
-            kb_focus: AskLinksFocus::Ok,
-        });
-        self.sync_dialog_modal_flag(true, window, cx);
-        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
-        cx.notify();
+        self.open_tree_l3_dialog(
+            TreeDialog::AskLinks {
+                kind: AskLinksKind::Rename,
+                title: tf!("把“{shown}”改名为“{to}”", shown => shown, to => to),
+                children: Vec::new(),
+                children_checked: false,
+                children_error: None,
+                affected: plan.affected.clone(),
+                affected_with: Vec::new(),
+                pending: PendingLinkOp::Rename(plan, origin),
+                kb_focus: AskLinksFocus::Ok,
+            },
+            false,
+            window,
+            cx,
+        );
     }
 
     pub(in crate::treedialogs) fn finish_rename(
@@ -2798,8 +2832,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_dialog_modal_flag(false, window, cx);
+        self.finish_tree_modal_close(true, window, cx);
         let shown = self
             .tree_target_for_path(&plan.source, cx)
             .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
@@ -2848,7 +2881,6 @@ impl Shell {
 
     pub(crate) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some((bounds, from)) = self.drop_scope(source, dest).zip(self.tree_root_for(source)) else {
-            self.sync_dialog_modal_flag(false, window, cx);
             self.show_toast(t("不能移动到这个文件夹"), false, cx);
             return;
         };
@@ -2873,8 +2905,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
-        self.sync_dialog_modal_flag(false, window, cx);
+        self.finish_tree_modal_close(true, window, cx);
         let Some(root) = self
             .tree_root_for(&plan.source)
             .filter(|_| self.drop_scope(&plan.source, &plan.to_dir).is_some())

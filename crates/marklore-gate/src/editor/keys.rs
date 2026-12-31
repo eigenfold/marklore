@@ -61,7 +61,7 @@ impl Editor {
     }
 
     pub(crate) fn delete_back(&mut self, cx: &mut Context<Self>) {
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
+        if self.has_l3_modal() || !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
             return;
         }
         self.stored_marks = None;
@@ -185,7 +185,7 @@ impl Editor {
     }
 
     pub(crate) fn delete_forward(&mut self, cx: &mut Context<Self>) {
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
+        if self.has_l3_modal() || !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
             return;
         }
         self.stored_marks = None;
@@ -1110,7 +1110,7 @@ impl Editor {
 
     /// Copies the current selection as rendered HTML + clean plain text (`Ctrl+Shift+C`).
     pub(crate) fn copy_rendered(&mut self, cx: &mut Context<Self>) {
-        if self.modes.is_source() {
+        if self.has_l3_modal() || self.modes.is_source() {
             return;
         }
         let Some(rc) = self.rendered_selection() else {

@@ -1061,6 +1061,9 @@ fn group_chip_element(
         .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
             let preview_view = {
                 let s = sh_down.read(cx);
+                if s.has_l3_modal(cx) {
+                    return;
+                }
                 s.begin_group_drag_state(gid_down.clone(), ev.position.x);
                 s.tab_ext.preview_view.clone()
             };
@@ -1118,6 +1121,9 @@ fn group_chip_element(
 }
 
 fn close_tab_with_overlays(s: &mut Shell, id: TabId, w: &mut Window, cx: &mut Context<Shell>) {
+    if s.blocks_shell_keys(cx) {
+        return;
+    }
     let Some(ix) = s.index_of_tab(id) else {
         return;
     };
@@ -1352,7 +1358,7 @@ fn tab_element(
         .on_action(move |_: &TabActivate, w, cx| {
             cx.stop_propagation();
             sh_act.update(cx, |s, cx| {
-                if let Some(ix) = s.index_of_tab(id) { s.activate(ix, w, cx); }
+                if let Some(ix) = s.index_of_tab(id) { s.select_tab(ix, w, cx); }
             });
         })
         .on_action(move |_: &OpenContextMenu, w, cx| {
@@ -1393,6 +1399,9 @@ fn tab_element(
         .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
             let preview_view = {
                 let s = sh_down.read(cx);
+                if s.has_l3_modal(cx) {
+                    return;
+                }
                 s.tab_ext.pressed_tab.set(Some(id));
                 s.begin_tab_drag_state(id, ev.position.x);
                 s.tab_ext.preview_view.clone()
@@ -1418,7 +1427,7 @@ fn tab_element(
                 if s.finish_tab_drag(true, w, cx) {
                     return;
                 }
-                if let Some(ix) = s.index_of_tab(id) { s.activate(ix, w, cx); }
+                if let Some(ix) = s.index_of_tab(id) { s.select_tab(ix, w, cx); }
             });
         })
         .on_aux_click(move |e: &gpui::ClickEvent, w, cx| {

@@ -67,6 +67,7 @@ fn link_place(path: PathBuf, line: usize, column: usize, name: &str) -> OpenTarg
 }
 
 pub fn bind_keys(cx: &mut App) {
+    repair_dialog::bind_keys(cx);
     let ctx = Some("BacklinksCard");
     crate::keys::bind_keys(cx, [
         KeyBinding::new("up", BacklinkUp, ctx),
@@ -2416,6 +2417,9 @@ impl Editor {
             self.report_repair_feedback(marklore_core::i18n::t("请先保存当前笔记"), cx);
             return;
         }
+        self.stop_drag();
+        self.cancel_index_drag(cx);
+        self.stop_source_scrolling(cx);
         self.backlinks.repair_task = None;
         self.backlinks.repair_gen = self.backlinks.repair_gen.wrapping_add(1);
         let (opts, roots, excluded) = if let Some(lib) = &self.library_index {
@@ -2449,7 +2453,9 @@ impl Editor {
             #[cfg(feature = "shot")]
             row_bounds: Rc::new(RefCell::new(Vec::new())),
         });
-        self.backlinks.repair_focus.sync(true, &self.focus, window, cx);
+        if !self.shell_modal_open() {
+            self.backlinks.repair_focus.sync(true, &self.focus, window, cx);
+        }
         if needs_walk {
             let repair_gen = self.backlinks.repair_gen;
             self.backlinks.repair_task = Some(cx.spawn(async move |this, cx| {
@@ -2491,7 +2497,8 @@ impl Editor {
         self.backlinks.repair_gen = self.backlinks.repair_gen.wrapping_add(1);
         self.close_contents_peek(crate::linkpreview::ContentsSurface::RepairDialog, cx);
         if self.backlinks.repair_dialog.take().is_some() {
-            self.backlinks.repair_focus.sync(false, &self.focus, window, cx);
+            let prev = self.backlinks.repair_focus.close_taking_prev();
+            self.restore_focus_after_own_modal(prev, window, cx);
             cx.notify();
         }
     }
@@ -2532,7 +2539,8 @@ impl Editor {
         let Some(dlg) = self.backlinks.repair_dialog.take() else {
             return;
         };
-        self.backlinks.repair_focus.sync(false, &self.focus, window, cx);
+        let prev = self.backlinks.repair_focus.close_taking_prev();
+        self.restore_focus_after_own_modal(prev, window, cx);
 
         let _editor_lease = crate::editor::enter_editor_lease();
         match &action {

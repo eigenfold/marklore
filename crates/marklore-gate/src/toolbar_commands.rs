@@ -614,6 +614,9 @@ impl Editor {
     }
 
     pub(crate) fn can_insert_link_at_caret(&self) -> bool {
+        if self.has_l3_modal() {
+            return false;
+        }
         if self.toolbar_source().is_some() {
             return true;
         }

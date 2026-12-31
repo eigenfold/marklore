@@ -1363,6 +1363,7 @@ impl Editor {
 
     /// Switches the note to `want` (the switch, `Ctrl+1/2/3`, `mode` in scripts).
     pub(crate) fn set_mode(&mut self, want: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         if self.is_diff() && want == Mode::Edit { return; }
         if self.is_generated_index() && want != Mode::Read {
             if want == Mode::Edit {
@@ -1660,29 +1661,86 @@ impl Editor {
             .font(crate::shell_style::ui_font(cx))
             .map(|d| editor_actions(d, cx))
             .on_action(cx.listener(|e, _: &crate::editor::Save, w, cx| {
-                e.request_save(w, cx);
+                if !e.has_l3_modal() { e.request_save(w, cx); }
             }))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, _, cx| e.step_body_size(1, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, _, cx| e.step_body_size(-1, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, _, cx| e.step_body_size(0, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, _, cx| {
+                if !e.has_l3_modal() { e.step_body_size(1, cx); }
+            }))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, _, cx| {
+                if !e.has_l3_modal() { e.step_body_size(-1, cx); }
+            }))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, _, cx| {
+                if !e.has_l3_modal() { e.step_body_size(0, cx); }
+            }))
             // Find over the text, with the editor's bar (`find.rs`, `source.rs`).
-            .on_action(cx.listener(|e, _: &crate::editor::OpenFind, w, cx| e.open_find(w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::OpenFind, w, cx| {
+                if !e.has_l3_modal() { e.open_find(w, cx); }
+            }))
             .on_action(cx.listener(|e, _: &crate::editor::FindNext, w, cx| {
-                if e.find.is_some() {
+                if !e.has_l3_modal() && e.find.is_some() {
                     e.step_find(true, w, cx);
                 }
             }))
             .on_action(cx.listener(|e, _: &crate::editor::FindPrev, w, cx| {
-                if e.find.is_some() {
+                if !e.has_l3_modal() && e.find.is_some() {
                     e.step_find(false, w, cx);
                 }
             }))
             .on_action(cx.listener(|e, _: &crate::editor::CloseFind, w, cx| {
+                if e.has_l3_modal() { return; }
                 if e.find.is_some() {
                     e.close_find(w, cx);
                 } else if !e.try_index_escape(w, cx) {
                     cx.propagate();
                 }
+            }))
+            .when(!self.shell_modal_open(), |d| d.child({
+                let dismiss_ed = cx.entity();
+                canvas(
+                    |area, window, _| window.insert_hitbox(area, gpui::HitboxBehavior::Normal),
+                    move |_, hit, window, _cx| {
+                        let dismiss_ed = dismiss_ed.clone();
+                        window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Capture {
+                                return;
+                            }
+                            let (has_dialog, has_menu, ctx_hit, has_float, in_view) = {
+                                let e = dismiss_ed.read(cx);
+                                (
+                                    e.has_l3_modal(),
+                                    e.ctx_menu.is_some(),
+                                    e.ctx_menu_contains(ev.position),
+                                    e.has_dismissible_float(cx),
+                                    hit.is_hovered(window),
+                                )
+                            };
+                            if has_dialog {
+                                return;
+                            }
+                            if has_float {
+                                let restore_focus = ev.button != MouseButton::Right && in_view;
+                                dismiss_ed.update(cx, |e, cx| {
+                                    e.dismiss_floats(
+                                        crate::ctxmenu::FloatDismiss::ForPress {
+                                            pos: ev.position,
+                                            in_view,
+                                            restore_focus,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            if has_menu && !ctx_hit {
+                                dismiss_ed.update(cx, |e, cx| {
+                                    e.close_ctx_menu(in_view, window, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
             }))
             .when_some(save_banner, |d, (color, text)| {
                 let sm = crate::shell_style::ui_scale().sm;
@@ -1705,6 +1763,7 @@ impl Editor {
                 .children(self.render_find_bar(window, cx))
                 .children(self.render_color_picker(window, cx))
                 .when(!self.has_l3_modal(), |d| d.children(self.render_ctx_menu(window, cx))))
+            .children(self.render_own_l3_modals(window, cx))
             .children(self.render_toolbar_form(window, cx))
             .children(self.render_toast(cx))
             .into_any_element();
@@ -2009,28 +2068,36 @@ pub(crate) fn editor_actions(d: Div, cx: &mut Context<Editor>) -> Div {
     fn card_focused(e: &Editor, w: &Window, cx: &App) -> bool {
         e.note_peek().is_some_and(|pk| pk.read(cx).is_card_focused(w))
     }
-    d.on_action(cx.listener(|e, _: &ReadMode, w, cx| e.set_mode(Mode::Read, w, cx)))
-        .on_action(cx.listener(|e, _: &EditMode, w, cx| e.set_mode(Mode::Edit, w, cx)))
-        .on_action(cx.listener(|e, _: &SourceMode, w, cx| e.set_mode(Mode::Source, w, cx)))
-        .on_action(cx.listener(|e, _: &crate::find::OpenReplace, w, cx| e.open_find_replace(w, cx)))
+    d.on_action(cx.listener(|e, _: &ReadMode, w, cx| {
+            if !e.has_l3_modal() { e.set_mode(Mode::Read, w, cx); }
+        }))
+        .on_action(cx.listener(|e, _: &EditMode, w, cx| {
+            if !e.has_l3_modal() { e.set_mode(Mode::Edit, w, cx); }
+        }))
+        .on_action(cx.listener(|e, _: &SourceMode, w, cx| {
+            if !e.has_l3_modal() { e.set_mode(Mode::Source, w, cx); }
+        }))
+        .on_action(cx.listener(|e, _: &crate::find::OpenReplace, w, cx| {
+            if !e.has_l3_modal() { e.open_find_replace(w, cx); }
+        }))
         .on_action(cx.listener(|e, _: &FoldLevel, _, cx| {
-            if !e.fold_level(Level::Collapse, cx) {
+            if !e.has_l3_modal() && !e.fold_level(Level::Collapse, cx) {
                 cx.propagate();
             }
         }))
         .on_action(cx.listener(|e, _: &UnfoldLevel, _, cx| {
-            if !e.fold_level(Level::Expand, cx) {
+            if !e.has_l3_modal() && !e.fold_level(Level::Expand, cx) {
                 cx.propagate();
             }
         }))
         .on_action(cx.listener(|e, _: &FoldAll, _, cx| {
-            e.fold_level(Level::CollapseAll, cx);
+            if !e.has_l3_modal() { e.fold_level(Level::CollapseAll, cx); }
         }))
         .on_action(cx.listener(|e, _: &crate::htmlclip::CopyRendered, _, cx| {
-            e.copy_rendered(cx);
+            if !e.has_l3_modal() { e.copy_rendered(cx); }
         }))
         .on_action(cx.listener(|e, _: &crate::htmlclip::PastePlain, _, cx| {
-            e.paste_plain_clipboard(cx);
+            if !e.has_l3_modal() { e.paste_plain_clipboard(cx); }
         }))
         .capture_action(cx.listener(|e, _: &crate::editor::Tab, w, cx| {
             if card_focused(e, w, cx) || (can_tab_links(e, w) && e.step_focused_link(false, w, cx)) {
@@ -2070,6 +2137,9 @@ pub(crate) fn editor_actions(d: Div, cx: &mut Context<Editor>) -> Div {
 /// The same keys with the focus elsewhere in the window (the library, the outline).
 pub(crate) fn shell_actions<E: InteractiveElement>(d: E, cx: &mut Context<Shell>) -> E {
     fn with(s: &mut Shell, cx: &mut Context<Shell>, f: impl FnOnce(&mut Editor, &mut Context<Editor>)) {
+        if s.blocks_shell_keys(cx) {
+            return;
+        }
         if let Some(ed) = s.editor().cloned() {
             ed.update(cx, f);
         }

@@ -854,6 +854,7 @@ impl Editor {
                 self.prop_edit_bounds(),
                 self.breadcrumb.menu_bounds.get(),
                 self.math_pop_bounds(),
+                self.toolbar_form_bounds(),
                 self.ai_marks.popup.get(),
             ]
             .into_iter()
@@ -1363,32 +1364,37 @@ impl Shell {
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::OpenFind, w, cx| {
                         ed_of.update(cx, |e, cx| {
-                            e.modes.set_last_pane(ActivePane::Source);
-                            e.open_find(w, cx);
+                            if !e.has_l3_modal() {
+                                e.modes.set_last_pane(ActivePane::Source);
+                                e.open_find(w, cx);
+                            }
                         });
                     }))
                     .on_action(cx.listener(move |_, _: &crate::find::OpenReplace, w, cx| {
                         ed_or.update(cx, |e, cx| {
-                            e.modes.set_last_pane(ActivePane::Source);
-                            e.open_find_replace(w, cx);
+                            if !e.has_l3_modal() {
+                                e.modes.set_last_pane(ActivePane::Source);
+                                e.open_find_replace(w, cx);
+                            }
                         });
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::FindNext, w, cx| {
                         ed_fn.update(cx, |e, cx| {
-                            if e.find.is_some() {
+                            if !e.has_l3_modal() && e.find.is_some() {
                                 e.step_find(true, w, cx);
                             }
                         });
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::FindPrev, w, cx| {
                         ed_fp.update(cx, |e, cx| {
-                            if e.find.is_some() {
+                            if !e.has_l3_modal() && e.find.is_some() {
                                 e.step_find(false, w, cx);
                             }
                         });
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::CloseFind, w, cx| {
                         ed_cf.update(cx, |e, cx| {
+                            if e.has_l3_modal() { return; }
                             if e.find.is_some() {
                                 e.close_find(w, cx);
                             } else if !e.try_index_escape(w, cx) {
@@ -1398,14 +1404,18 @@ impl Shell {
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::EditLink, w, cx| {
                         ed_el.update(cx, |e, cx| {
-                            e.modes.set_last_pane(ActivePane::Source);
-                            e.open_source_link_form(w, cx);
+                            if !e.has_l3_modal() {
+                                e.modes.set_last_pane(ActivePane::Source);
+                                e.open_source_link_form(w, cx);
+                            }
                         });
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::toolbar::ToggleCode, _, cx| {
                         ed_tc.update(cx, |e, cx| {
-                            e.modes.set_last_pane(ActivePane::Source);
-                            e.run_toggle_code(cx);
+                            if !e.has_l3_modal() {
+                                e.modes.set_last_pane(ActivePane::Source);
+                                e.run_toggle_code(cx);
+                            }
                         });
                     }))
                     .child(src.cached(StyleRefinement::default().size_full()))

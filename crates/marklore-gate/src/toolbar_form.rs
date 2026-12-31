@@ -10,8 +10,7 @@ use marklore_core::{Block, RawKind};
 
 use super::{Editor, markdown};
 use crate::dialog::{
-    ButtonTone, Dialog, ModalFrame, ModalPlacement, dialog_focus_ring, modal_footer,
-    render_dialog_button,
+    ButtonTone, Dialog, dialog_focus_ring, modal_footer, render_dialog_button,
 };
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell_style::focus::{self, Kind};
@@ -470,16 +469,44 @@ impl Editor {
             .cloned()
     }
 
-    pub(crate) fn close_editing_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = self.toolbar.style_menu.take().is_some() | self.toolbar.table_picker.take().is_some();
+    pub(crate) fn toolbar_form_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.toolbar.form.as_ref().and_then(|f| f.bounds.get())
+    }
+
+    pub(crate) fn toolbar_form_owns_focus(&self, handle: &FocusHandle, cx: &App) -> bool {
+        self.toolbar.form.as_ref().is_some_and(|form| {
+            form.focus == *handle
+                || gpui::Focusable::focus_handle(form.first.read(cx), cx) == *handle
+                || form
+                    .second
+                    .as_ref()
+                    .is_some_and(|s| gpui::Focusable::focus_handle(s.read(cx), cx) == *handle)
+        })
+    }
+
+    pub(crate) fn close_toolbar_form(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = self.toolbar.form.take() {
             if form.kind == FormKind::Link {
                 self.close_link_picker(cx);
                 self.link_input
                     .update(cx, |input, cx| input.set_placeholder(t("链接地址"), cx));
             }
-            self.focus_toolbar_target(window, cx);
+            if restore_focus {
+                self.focus_toolbar_target(window, cx);
+            }
             cx.notify();
+        }
+    }
+
+    pub(crate) fn close_editing_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.toolbar.style_menu.take().is_some() | self.toolbar.table_picker.take().is_some();
+        if self.toolbar.form.is_some() {
+            self.close_toolbar_form(true, window, cx);
         } else if menu {
             cx.notify();
         }
@@ -726,6 +753,9 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.has_l3_modal() {
+            return None;
+        }
         let form = self.toolbar.form.as_ref()?;
         let focused_ctrl = form.focus.is_focused(window).then_some(form.focused_control).flatten();
         let active_ctrl = focused_ctrl.filter(|_| focus::visible(window));
@@ -777,8 +807,24 @@ impl Editor {
                     }
                 }),
             ));
-        let card = attach_form_keys(card.footer(footer), &form_focus, cx);
-        Some(ModalFrame::new("toolbar-form", ModalPlacement::Pinned, card).into_any_element())
+        let viewport = window.viewport_size();
+        let inset = crate::shell_style::layout::MODAL_VIEWPORT_INSET;
+        let top = (f32::from(viewport.height) * crate::shell_style::layout::MODAL_TOP_SHARE)
+            .max(inset);
+        let max_h = (f32::from(viewport.height) - top - inset).max(0.0);
+        let max_w = (f32::from(viewport.width) - 2.0 * inset).max(0.0);
+        let card_w = crate::shell_style::layout::DIALOG_W.min(max_w);
+        let left = ((f32::from(viewport.width) - card_w) * 0.5).max(inset);
+        let card = attach_form_keys(card.footer(footer), &form_focus, cx)
+            .record_bounds(form.bounds.clone())
+            .max_w(px(max_w))
+            .max_h(px(max_h));
+        Some(crate::floating::mount_with_margin(
+            gpui::point(px(left), px(top)),
+            inset,
+            crate::shell_style::elevation::z::FLOAT_CARD,
+            card,
+        ))
     }
 
     /// The link, table and code insert forms' card, without its footer.
@@ -844,8 +890,7 @@ impl Editor {
         };
         let mut card = Dialog::new("toolbar-form")
             .title(form.kind.title())
-            .child(fields)
-            .record_bounds(form.bounds.clone());
+            .child(fields);
         if form.kind == FormKind::Table {
             let mut checks = div().flex().flex_col();
             for (which, id, checked, label) in [

@@ -32,7 +32,7 @@ mod outline_step;
 pub(crate) use outline_step::*;
 
 mod render;
-pub(crate) use render::{EditorHost, ViewportChange};
+pub(crate) use render::{EditorHost, EditorL3Modal, ViewportChange};
 
 #[path = "editor_savebase.rs"]
 mod savebase;
@@ -824,32 +824,9 @@ impl Editor {
 
     pub(crate) fn shell_modal_open(&self) -> bool { self.shell_modal_open }
 
-    pub(crate) fn sync_shell_modal(&mut self, open: bool, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if open && !self.shell_modal_open && let Some(window) = window {
-            self.leave_tab(window, cx);
-        }
+    pub(crate) fn sync_shell_modal(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.shell_modal_open != open {
             self.shell_modal_open = open;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn has_own_l3_modal(&self) -> bool {
-        self.modal_dialog.is_some() || self.backlinks.repair_dialog.is_some() || self.diagram_viewer.is_some()
-    }
-
-    pub(crate) fn has_l3_modal(&self) -> bool { self.shell_modal_open || self.has_own_l3_modal() }
-
-    pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_image_box(cx);
-        self.modal_dialog = Some(dlg);
-        self.dialog_focus.sync(true, &self.focus, window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_dialog.take().is_some() {
-            self.dialog_focus.sync(false, &self.focus, window, cx);
             cx.notify();
         }
     }
@@ -951,6 +928,7 @@ impl Editor {
     }
 
     pub(crate) fn step_body_size(&mut self, delta: i16, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         let next = if delta == 0 {
             crate::settings::BODY_SIZE_DEFAULT
         } else {
@@ -1241,6 +1219,7 @@ impl Editor {
     }
 
     pub(crate) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
         let raw_top = self.undo.past.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
@@ -1249,6 +1228,7 @@ impl Editor {
     }
 
     pub(crate) fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
         let raw_top = self.undo.future.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
@@ -1972,7 +1952,7 @@ impl Editor {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_some() {
+        if self.has_l3_modal() || self.marked.is_some() {
             return;
         }
         // In a source opened in place (its own editor in Electron): its text.
@@ -1989,10 +1969,12 @@ impl Editor {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         self.copy_with_html(cx);
     }
 
     pub(crate) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || (self.selection_range().is_none() && self.cells.sel.is_none() && self.node_selection().is_none()) {
             return;
@@ -2044,6 +2026,7 @@ impl Editor {
     }
 
     pub(crate) fn paste_text_with_mode(&mut self, text: &str, markdown: bool, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
             return;
@@ -2620,6 +2603,7 @@ impl Editor {
     }
 
     pub(crate) fn request_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal() { return; }
         if self.has_shell_host() {
             self.emit_event(EditorEvent::SaveRequest, cx);
             return;

@@ -294,6 +294,8 @@ pub(crate) struct NotePeekHost {
     pub on_toast: Rc<dyn Fn(String, &mut App)>,
     pub active_note_info: Rc<dyn Fn(&App) -> (Option<PathBuf>, bool, bool)>,
     pub on_insert_link: Rc<dyn Fn(String, String, &mut Window, &mut App) -> bool>,
+    pub on_modal_opened: Rc<dyn Fn(Option<FocusHandle>, &mut Window, &mut App)>,
+    pub on_modal_closed: Rc<dyn Fn(&mut Window, &mut App)>,
     pub snap_guides: Rc<dyn Fn(f32, &App) -> float_win::SnapGuides>,
     pub settings_path: PathBuf,
 }
@@ -784,6 +786,23 @@ impl NotePeek {
         self.modal_dialog.is_some()
     }
 
+    pub(crate) fn modal_focus_handle(&self) -> &FocusHandle {
+        &self.dialog_focus.handle
+    }
+
+    fn close_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
+        self.grant_dialog_open = false;
+        let had = self.modal_dialog.take().is_some();
+        self.dialog_focus.close();
+        if had {
+            cx.notify();
+            if let Some(w) = window {
+                (self.host.on_modal_closed)(w, cx);
+            }
+        }
+        had
+    }
+
     /// How high the card is drawn, and the mark on it.
     fn card_priority(&self) -> usize {
         if self.above_modal && !self.has_modal() {
@@ -1133,15 +1152,16 @@ impl NotePeek {
             &dlg_path,
             move |choice, window, cx| {
                 let _ = weak.update(cx, |pk, cx| {
-                    pk.modal_dialog = None;
-                    pk.dialog_focus.sync(false, &pk.card_focus, window, cx);
+                    pk.close_modal(Some(window), cx);
                     pk.apply_image_grant(&source, &displayed_path, choice, cx);
                     cx.notify();
                     window.refresh();
                 });
             },
         ));
-        self.dialog_focus.sync(true, &self.card_focus, window, cx);
+        let prev = window.focused(cx);
+        self.dialog_focus.open_focus(window, cx);
+        (self.host.on_modal_opened)(prev, window, cx);
         cx.notify();
     }
 
@@ -1168,9 +1188,7 @@ impl NotePeek {
                     tone: crate::dialog::ButtonTone::Secondary,
                     on_press: Rc::new(move |window, cx| {
                         let _ = cancel_pk.update(cx, |pk, cx| {
-                            pk.modal_dialog = None;
-                            pk.dialog_focus.sync(false, &pk.card_focus, window, cx);
-                            cx.notify();
+                            pk.close_modal(Some(window), cx);
                         });
                     }),
                 },
@@ -1180,9 +1198,7 @@ impl NotePeek {
                     tone: crate::dialog::ButtonTone::Primary,
                     on_press: Rc::new(move |window, cx| {
                         let _ = open_pk.update(cx, |pk, cx| {
-                            pk.modal_dialog = None;
-                            pk.dialog_focus.sync(false, &pk.card_focus, window, cx);
-                            cx.notify();
+                            pk.close_modal(Some(window), cx);
                         });
                         crate::links::open_web_url(&url, cx);
                     }),
@@ -1191,7 +1207,9 @@ impl NotePeek {
             default_ix,
             cancel_ix,
         });
-        self.dialog_focus.sync(true, &self.card_focus, window, cx);
+        let prev = window.focused(cx);
+        self.dialog_focus.open_focus(window, cx);
+        (self.host.on_modal_opened)(prev, window, cx);
         cx.notify();
     }
 
@@ -2000,8 +2018,7 @@ impl NotePeek {
         self.pending_restore_scroll = None;
         self.source_deleted = false;
         self.history.clear();
-        self.grant_dialog_open = false;
-        let had_modal = self.modal_dialog.take().is_some();
+        let had_modal = self.close_modal(None, cx);
         self.generation = self.generation.wrapping_add(1);
         let was_visible = self.visible;
         self.shown_seq = self.shown_seq.wrapping_add(u64::from(was_visible));
@@ -2032,12 +2049,15 @@ impl NotePeek {
         } else if had_modal {
             cx.notify();
         }
-        if let Some(w) = window
-            && let Some(fh) = ret
-            && (was_card_focused || force_unpin)
-            && fh.is_rendered(w)
-        {
-            w.focus(&fh, cx);
+        if let Some(w) = window {
+            if had_modal {
+                (self.host.on_modal_closed)(w, cx);
+            } else if let Some(fh) = ret
+                && (was_card_focused || force_unpin)
+                && fh.is_rendered(w)
+            {
+                w.focus(&fh, cx);
+            }
         }
         was_visible
     }
