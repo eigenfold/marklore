@@ -587,13 +587,28 @@ thread_local! {
 /// of HTML elements and `^block-id` suffixes.
 pub(crate) struct DocAnchorTable {
     headings: HeadingTable,
+    footnotes: std::sync::Arc<marklore_core::footnotes::FootnoteIndex>,
     targets: HtmlTargets,
     block_ids: HashMap<String, TextPath>,
     marked_block: Vec<usize>,
 }
 
+pub(crate) struct AnchorHit<'a> {
+    pub(crate) path: TextPath,
+    pub(crate) label: String,
+    pub(crate) place: Option<&'a marklore_core::htmltarget::HtmlPlace>,
+}
+
 impl DocAnchorTable {
     pub(crate) fn build(doc: &Document) -> Self {
+        let footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(doc));
+        Self::build_with_footnotes(doc, footnotes)
+    }
+
+    pub(crate) fn build_with_footnotes(
+        doc: &Document,
+        footnotes: std::sync::Arc<marklore_core::footnotes::FootnoteIndex>,
+    ) -> Self {
         let mut block_ids = HashMap::new();
         walk_blocks(doc, |path, block, _| {
             if let Block::Heading { content: inlines, .. } | Block::Paragraph(inlines) = block
@@ -611,33 +626,54 @@ impl DocAnchorTable {
             }
             marked_block[bix] = if next < doc.blocks.len() { next } else { bix };
         }
-        Self { headings: HeadingTable::from_doc(doc), targets: HtmlTargets::of(doc), block_ids, marked_block }
+        let targets = HtmlTargets::of_with_footnotes(doc, &footnotes);
+        Self { headings: HeadingTable::from_doc(doc), footnotes, targets, block_ids, marked_block }
     }
 
     pub(crate) fn marked_block(&self, bix: usize) -> usize {
         self.marked_block.get(bix).copied().unwrap_or(bix)
     }
 
-    pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
+    pub(crate) fn resolve_exact(&self, anchor: &str) -> Option<AnchorHit<'_>> {
         match self.targets.spot(&self.headings, anchor) {
-            Some(Spot::Heading(h)) => return Some((h.path.clone(), h.display.clone())),
-            Some(Spot::Element(place)) => return Some((place.path.clone(), format!("#{anchor}"))),
+            Some(Spot::Heading(h)) => {
+                return Some(AnchorHit {
+                    path: h.path.clone(),
+                    label: h.display.clone(),
+                    place: None,
+                });
+            }
+            Some(Spot::Element(place)) => {
+                return Some(AnchorHit {
+                    path: place.path.clone(),
+                    label: format!("#{anchor}"),
+                    place: Some(place),
+                });
+            }
             None => {}
         }
         if let Some(h) = self.headings.resolve_ci(anchor) {
-            return Some((h.path.clone(), h.display.clone()));
+            return Some(AnchorHit {
+                path: h.path.clone(),
+                label: h.display.clone(),
+                place: None,
+            });
         }
         if let Some(id) = anchor.strip_prefix('^').filter(|s| !s.is_empty()) {
             if let Some(p) = self.block_ids.get(id) {
-                return Some((p.clone(), format!("#{anchor}")));
+                return Some(AnchorHit {
+                    path: p.clone(),
+                    label: format!("#{anchor}"),
+                    place: None,
+                });
             }
-            return self.path_exact(id);
+            return self.resolve_exact(id);
         }
         None
     }
 
-    pub(crate) fn path(&self, doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-        if let Some(hit) = self.path_exact(anchor) {
+    pub(crate) fn resolve(&self, doc: &Document, anchor: &str) -> Option<AnchorHit<'_>> {
+        if let Some(hit) = self.resolve_exact(anchor) {
             return Some(hit);
         }
         let (found, stats) = self.headings.resolve_in_doc_with_stats(doc, anchor);
@@ -646,10 +682,28 @@ impl DocAnchorTable {
             HEADING_READS.with(|n| n.set((n.get().0 + 1, n.get().1 + s.reparsed_blocks)));
         }
         let _ = stats;
-        found.map(|h| (h.path.clone(), h.display.clone())).or_else(|| {
-            let place = self.targets.by_old_name(anchor)?;
-            Some((place.path.clone(), format!("#{anchor}")))
-        })
+        found
+            .map(|h| AnchorHit {
+                path: h.path.clone(),
+                label: h.display.clone(),
+                place: None,
+            })
+            .or_else(|| {
+                let place = self.targets.by_old_name(anchor)?;
+                Some(AnchorHit {
+                    path: place.path.clone(),
+                    label: format!("#{anchor}"),
+                    place: Some(place),
+                })
+            })
+    }
+
+    pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
+        self.resolve_exact(anchor).map(|hit| (hit.path, hit.label))
+    }
+
+    pub(crate) fn path(&self, doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+        self.resolve(doc, anchor).map(|hit| (hit.path, hit.label))
     }
 }
 
@@ -678,8 +732,16 @@ impl<'a> AnchorLookup<'a> {
         self.doc
     }
 
+    pub(crate) fn footnotes(&self) -> &marklore_core::footnotes::FootnoteIndex {
+        &self.table.footnotes
+    }
+
     pub(crate) fn marked_block(&self, bix: usize) -> usize {
         self.table.marked_block(bix)
+    }
+
+    pub(crate) fn resolve(&self, anchor: &str) -> Option<AnchorHit<'_>> {
+        self.table.resolve(self.doc, anchor)
     }
 
     /// [`find_anchor_path`] in this document.
@@ -995,6 +1057,7 @@ impl Editor {
                     ed.link_hover.pending = None;
                     return;
                 }
+                ed.sync_footnotes();
                 let Some(cur) = ed.link_hover.hovered.as_ref() else {
                     return;
                 };
@@ -1350,7 +1413,11 @@ impl Editor {
         match cache.as_ref() {
             Some((r, t)) if *r == rev => Rc::clone(t),
             _ => {
-                let built = Rc::new(DocAnchorTable::build(&self.doc));
+                debug_assert_eq!(self.footnotes_rev, rev);
+                let built = Rc::new(DocAnchorTable::build_with_footnotes(
+                    &self.doc,
+                    std::sync::Arc::clone(&self.footnotes),
+                ));
                 *cache = Some((rev, Rc::clone(&built)));
                 built
             }
@@ -1380,31 +1447,15 @@ impl Editor {
             self.scroll_to_doc_outline_path(&ref_path, window, cx);
             return;
         }
-        if let Some(entry) = self.footnotes.entry_by_anchor(anchor).cloned() {
-            if is_script_mode() {
-                crate::log(&format!("opened footnote #{anchor} num={}", entry.num));
-            }
-            if !self.modes.is_read() {
-                self.scroll_to_doc_outline_path(&self.doc.footnote_def_target(&entry), window, cx);
-                return;
-            }
-            if self.list.viewport_bounds().size.height <= px(0.0) {
-                self.queue_pending_anchor(anchor.to_string());
-                self.smooth_scroll.request_reveal_frame(window);
-                return;
-            }
-            self.queue_reveal(
-                RevealRequest::new(
-                    RevealAsker::FootnoteLink { num: entry.num },
-                    self.doc_rev(),
-                    RevealTarget::FootnoteDef { num: entry.num, inner: None, align_top: true },
-                    crate::find::MAX_REVEAL_TRIES,
-                ),
-                window,
-                cx,
-            );
+        let numbered = self.footnotes.entry_by_anchor(anchor);
+        if let Some(entry) = numbered
+            && !self.modes.is_read()
+        {
+            self.scroll_to_doc_outline_path(&self.doc.footnote_def_target(entry), window, cx);
             return;
         }
+        let mut footnote = numbered.map(|entry| (entry.num, None, entry.def_path.block));
+        let record_jump = numbered.is_none();
         if self.modes.is_source() {
             if let Some((line, col)) = marklore_core::backlinks::parse_line_col_anchor(anchor) {
                 if self.jump_source_to_line_col(line, col, window, cx) {
@@ -1434,7 +1485,9 @@ impl Editor {
             }
         }
         let mut target_path: Option<TextPath> = None;
-        let target_ix = if let Some((line, col)) = marklore_core::backlinks::parse_line_col_anchor(anchor) {
+        let target_ix = if let Some((_, _, block)) = footnote {
+            Some((block, self.footnote_host_list_item().unwrap_or(block)))
+        } else if let Some((line, col)) = marklore_core::backlinks::parse_line_col_anchor(anchor) {
             let src = self.doc.save();
             let hit = marklore_core::backlinks::line_col_target(&self.doc, &src, line, col);
             if let Some((ix, ordinal)) = hit {
@@ -1449,24 +1502,20 @@ impl Editor {
                 }
             }
             hit.map(|(block_ix, _)| (block_ix, self.block_to_list_item(block_ix).unwrap_or(block_ix)))
-        } else if self.is_index_view() {
-            if let Some((path, _)) = self.anchor_lookup().path(anchor) {
-                let block_ix = path.block;
-                if !path.steps.is_empty() || path.cell.is_some() {
-                    target_path = Some(path);
-                }
-                Some((block_ix, self.block_to_list_item(block_ix).unwrap_or(block_ix)))
-            } else {
-                None
-            }
-        } else if let Some((path, _)) = self.anchor_lookup().path(anchor) {
-            let ix = path.block;
-            if !path.steps.is_empty() || path.cell.is_some() {
-                target_path = Some(path);
-            }
-            Some((ix, ix))
         } else {
-            None
+            self.anchor_lookup().resolve(anchor).map(|hit| {
+                let block = hit.path.block;
+                if self.modes.is_read()
+                    && let Some((num, inner)) = hit.place.and_then(|p| p.footnote.as_ref())
+                {
+                    footnote = Some((*num, Some((inner.clone(), Vec::new())), block));
+                    return (block, self.footnote_host_list_item().unwrap_or(block));
+                }
+                if !hit.path.steps.is_empty() || hit.path.cell.is_some() {
+                    target_path = Some(hit.path);
+                }
+                (block, self.block_to_list_item(block).unwrap_or(block))
+            })
         };
         let Some((block_ix, item_ix)) = target_ix else {
             if is_script_mode() {
@@ -1479,44 +1528,40 @@ impl Editor {
             return;
         };
         if is_script_mode() {
-            crate::log(&format!("opened heading #{anchor} block={item_ix}"));
-        }
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            self.queue_pending_anchor(anchor.to_string());
-            if let Some(orig) = origin {
-                let dest = crate::history::NavAnchor {
-                    block: item_ix,
-                    in_source: false,
-                    offset_y: 0.0,
-                    caret_path: Some(self.caret.path.clone()),
-                    caret_at: self.caret.at,
-                    target_id: Some(anchor.to_string()),
-                };
-                self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
+            if let Some((num, _, _)) = &footnote {
+                crate::log(&format!("opened footnote #{anchor} num={num}"));
+            } else {
+                crate::log(&format!("opened heading #{anchor} block={item_ix}"));
             }
-            self.smooth_scroll.request_reveal_frame(window);
-            return;
         }
-        let block_fallback = target_path.is_none();
-        let refine_path = target_path.unwrap_or_else(|| TextPath::top(block_ix));
-        self.queue_reveal(
-            RevealRequest::new(
-                RevealAsker::HeadingLink,
-                self.doc_rev(),
-                RevealTarget::TextRange {
-                    path: refine_path,
-                    spans: Vec::new(),
-                    index_slot: None,
-                    block_fallback,
-                    align_top: true,
-                },
-                4,
-            ),
-            window,
-            cx,
-        );
-        if let Some(orig) = origin {
+        if self.list.viewport_bounds().size.height <= px(0.0) {
+            self.queue_pending_anchor(anchor.to_string());
+            self.smooth_scroll.request_reveal_frame(window);
+        } else {
+            let request = if let Some((num, inner, _)) = footnote {
+                RevealRequest::new(
+                    RevealAsker::FootnoteLink { num },
+                    self.doc_rev(),
+                    RevealTarget::FootnoteDef { num, inner, align_top: true },
+                    crate::find::MAX_REVEAL_TRIES,
+                )
+            } else {
+                RevealRequest::new(
+                    RevealAsker::HeadingLink,
+                    self.doc_rev(),
+                    RevealTarget::TextRange {
+                        block_fallback: target_path.is_none(),
+                        path: target_path.unwrap_or_else(|| TextPath::top(block_ix)),
+                        spans: Vec::new(),
+                        index_slot: None,
+                        align_top: true,
+                    },
+                    4,
+                )
+            };
+            self.queue_reveal(request, window, cx);
+        }
+        if record_jump && let Some(orig) = origin {
             let dest = crate::history::NavAnchor {
                 block: item_ix,
                 in_source: false,
@@ -2653,13 +2698,12 @@ mod tests {
             }
             let old = row[6];
             if old != "-" {
-                assert_eq!(find_anchor_path_exact(&doc, old), None, "{}: exact {old}", row[0]);
-                assert_eq!(
-                    DocAnchorTable::build(&doc).path(&doc, old).map(|(p, _)| p.block),
-                    block,
-                    "{}: old {old}",
-                    row[0]
-                );
+                let (old_name, want_old_id) = old.split_once('>').unwrap_or((old, old));
+                assert_eq!(find_anchor_path_exact(&doc, old_name), None, "{}: exact {old_name}", row[0]);
+                let table = DocAnchorTable::build(&doc);
+                let hit = table.resolve(&doc, old_name).expect("old name resolves");
+                assert_eq!(Some(hit.path.block), block, "{}: old {old_name}", row[0]);
+                assert_eq!(hit.place.map(|p| p.id.as_str()), Some(want_old_id), "{}: old id {old_name}", row[0]);
             }
         }
     }
@@ -2668,24 +2712,71 @@ mod tests {
     #[test]
     fn html_places() {
         let format_path = |p: &TextPath| -> String {
-            if p.steps.is_empty() {
-                return p.block.to_string();
+            let mut path = p.block.to_string();
+            for step in &p.steps {
+                path.push_str(&format!("/{step:?}").replace(' ', ""));
             }
-            let steps: Vec<String> = p
-                .steps
-                .iter()
-                .map(|s| format!("{s:?}").replace(' ', ""))
-                .collect();
-            format!("{}/{}", p.block, steps.join("/"))
+            if let Some((row, col)) = p.cell {
+                path.push_str(&format!("/Cell({row},{col})"));
+            }
+            path
         };
         let table = include_str!("../../marklore-core/tests/fixtures/rules/html-places.tsv");
         for row in table.lines().skip(1) {
             let row: Vec<&str> = row.split('\t').collect();
-            let (what, md, target, want_path) = (row[0], row[1].replace("␊", "\n"), row[2], row[3]);
+            let (what, md, target, want_path, want_fn, want_id, entries_raw) = (
+                row[0],
+                row[1].replace("␊", "\n"),
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                row[6],
+            );
             let doc = Document::open(&md);
-            let found = find_anchor_path_exact(&doc, target)
-                .map(|(path, _)| format_path(&path));
-            assert_eq!(found.as_deref(), Some(want_path), "{what}: {target}");
+            let table = DocAnchorTable::build(&doc);
+            let hit = table
+                .resolve_exact(target)
+                .unwrap_or_else(|| panic!("{what}: missing {target}"));
+            assert_eq!(format_path(&hit.path), want_path, "{what}: {target}");
+            let place = hit.place.unwrap_or_else(|| panic!("{what}: expected element {target}"));
+            assert_eq!(place.id, want_id, "{what}: export id");
+            let got_fn = match &place.footnote {
+                Some((num, inner)) => format!("{num}:{}", format_path(inner)),
+                None => "-".to_string(),
+            };
+            assert_eq!(got_fn, want_fn, "{what}: footnote place");
+            if want_fn != "-" {
+                let want_label = entries_raw
+                    .split(';')
+                    .next()
+                    .and_then(|e| e.split('|').nth(2))
+                    .unwrap_or("");
+                let incoming = [marklore_core::backlinks::BacklinkEntry {
+                    source: PathBuf::from("other.md"),
+                    name: "other".into(),
+                    fragment: target.into(),
+                    section: String::new(),
+                    snippet: String::new(),
+                    line: 1,
+                    column: 1,
+                }];
+                let backlinks =
+                    crate::backlinks::resolve_backlink_targets(&AnchorLookup::new(&doc), &incoming);
+                let title_card = backlinks.iter().find(|t| t.is_title).expect("title card");
+                assert!(
+                    title_card.groups.iter().any(|(lbl, _)| lbl == want_label),
+                    "{what}: backlink label {want_label:?} not in {:?}",
+                    title_card.groups
+                );
+                let live = crate::linkpicker::live_self_target(Path::new("n.md"), &md);
+                let picker_lbl = live
+                    .anchors
+                    .iter()
+                    .find(|a| a.id == target)
+                    .map(|a| a.label.as_str());
+                assert_eq!(picker_lbl, Some(want_label), "{what}: picker label");
+            }
         }
     }
 
@@ -3379,5 +3470,108 @@ mod tests {
         vcx.executor().advance_clock(CTRL_DELAY);
         vcx.run_until_parked();
         vcx.update(|_, cx| assert!(!ed.read(cx).link_hover.visible));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn read_mode_jump_to_footnote_html_targets_lands_on_inner_paragraph() {
+        use gpui::size;
+
+        let filler = "Spacer paragraph.\n\n".repeat(40);
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/html-places.tsv");
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        for name in ["named footnote later paragraph", "inline footnote in html"] {
+            let row: Vec<_> = table.lines().find(|line| line.starts_with(name)).unwrap().split('\t').collect();
+            let anchor = row[2];
+            let (num, inner) = row[4].split_once(':').unwrap();
+            let num = num.parse::<usize>().unwrap();
+            let want_inner = TextPath::top(inner.parse().unwrap());
+            let label = row[6].split('|').nth(2).unwrap();
+            // The first paragraph and the target cannot both fit on screen.
+            let long_first = "first ".repeat(1000);
+            let note = format!("{}\n\n{filler}", row[1].replace('␊', "\n").replace("first", &long_first));
+            let (ed, vcx) = cx.add_window_view(|w, cx| {
+                w.set_scroll_layers(false);
+                w.activate_window();
+                Editor::from_text(
+                    PathBuf::from("Note.md"),
+                    note,
+                    None,
+                    crate::editor::state_tests::test_style(),
+                    "test",
+                    18,
+                    PathBuf::new(),
+                    cx,
+                )
+            });
+            vcx.simulate_resize(size(px(900.0), px(600.0)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                let table = e.anchor_table();
+                assert!(std::sync::Arc::ptr_eq(&table.footnotes, &e.footnotes));
+                let incoming = [marklore_core::backlinks::BacklinkEntry {
+                    source: PathBuf::from("other.md"),
+                    name: "other".into(),
+                    fragment: anchor.into(),
+                    section: String::new(),
+                    snippet: String::new(),
+                    line: 1,
+                    column: 1,
+                }];
+                e.backlinks.targets = crate::backlinks::resolve_backlink_targets(&e.anchor_lookup(), &incoming);
+                cx.notify();
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let e = ed.read(cx);
+                assert!(e.backlinks.badge_hits.borrow().contains_key(&0), "{name}: no title badge");
+                let title = e.backlinks.target_for_block(0).unwrap();
+                assert_eq!(title.groups[0].0, label, "{name}: backlink label");
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading(anchor, w, cx)));
+            for _ in 0..40 {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    break;
+                }
+            }
+            vcx.update(|w, cx| {
+                ed.update(cx, |_, cx| cx.notify());
+                w.draw(cx).clear(cx);
+            });
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert!(!e.status.contains("没有找到锚点"), "{name}: status={}", e.status);
+                let view = e.list.viewport_bounds();
+                let target = e
+                    .footnote_drawn_text(num, &want_inner)
+                    .unwrap_or_else(|| panic!("{name}: missing drawn footnote text at {want_inner:?}"));
+                assert!(
+                    target.bounds.is_contained_within(&view),
+                    "{name}: target {:?} outside {view:?}",
+                    target.bounds
+                );
+                if want_inner.block > 0 {
+                    let first = e.footnote_drawn_text(num, &TextPath::top(0)).expect("first paragraph");
+                    assert!(first.bounds.top() < view.top(), "{name}: {:?} in {view:?}", first.bounds);
+                }
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fnref1", w, cx)));
+            for _ in 0..40 {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    break;
+                }
+            }
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let view = e.list.viewport_bounds();
+                let body = e.drawn_text(&TextPath::top(0)).expect("reference paragraph");
+                assert!(body.bounds.is_contained_within(&view), "{name}: {:?} outside {view:?}", body.bounds);
+            });
+        }
     }
 }

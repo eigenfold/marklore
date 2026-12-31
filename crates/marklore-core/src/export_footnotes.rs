@@ -92,7 +92,7 @@ fn build_body_places(
                                 source,
                                 0,
                                 PlaceNeed::LOCS,
-                                |r| from + r.start..from + r.end,
+                                |r| Some(from + r.start..from + r.end),
                             );
                             PlaceNode::collect_ref_locs(&[quote], first, &line_starts, &mut out);
                         }
@@ -103,7 +103,9 @@ fn build_body_places(
                                     0,
                                     PlaceNeed::LOCS,
                                 );
-                                PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                                PlaceNode::map_ranges(&mut nodes, |r| {
+                                    Some(from + r.start..from + r.end)
+                                });
                                 PlaceNode::collect_ref_locs(&nodes, first, &line_starts, &mut out);
                             }
                         }
@@ -111,7 +113,7 @@ fn build_body_places(
                 } else if let Some(slice) = full_src.get(from..to) {
                     let (_, mut nodes) =
                         crate::read::parse_blocks_depth_with_places(slice, 0, PlaceNeed::LOCS);
-                    PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                    PlaceNode::map_ranges(&mut nodes, |r| Some(from + r.start..from + r.end));
                     PlaceNode::collect_ref_locs(&nodes, first, &line_starts, &mut out);
                 }
             }

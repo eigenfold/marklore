@@ -16,3 +16,4 @@ depth_limit_16	A^[d1 ^[d2 ^[d3 ^[d4 ^[d5 ^[d6 ^[d7 ^[d8 ^[d9 ^[d10 ^[d11 ^[d12 ^
 compact_summary_named_only	<details><summary>S[^a]</summary>Body</details>␊␊[^a]: note	note	1	1	fnref1
 tight_list_formula_then_footnote	- \[x\]␊  After^[note]	note	1	1	fnref1
 columns_formula_then_list_footnote	<div class="columns">␊<div class="column">␊␊A␊$$x$$␊2. B^[note]␊␊</div>␊</div>	note	1	1	fnref1
+tight_list_multiline_formula_then_footnote	- \[␊  x␊  \]␊  After^[note]	note	1	1	fnref1

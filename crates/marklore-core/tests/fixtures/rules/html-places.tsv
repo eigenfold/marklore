@@ -1,15 +1,21 @@
-what	markdown	window_target	window_path	index_entries
-same name twice	<a id="k"></a>first␊␊<a id="k"></a>second	k	0	k@1||first;k@3||second
-code before target same name	示例 `<a id="k"></a>`␊正文 <a id="k"></a>	k	0	k@2||示例 <a id="k"></a> 正文
-span across link	<span id="k">甲 [乙](b.md) 丙</span>	k	0	k@1||甲 乙 丙
-unclosed anchor before heading	<a id="k">␊␊## H	k	0	k@1||
-anchor with inline code	<a id="k"></a> `code`	k	0	k@1||code
-multiline tag	<a␊  name="old" id="new"></a>x	new	0	new@1||x;old@1||x
-quote in list	- x␊␊  > <a id="k"></a>y	k	0/List(0,1)/Quote(0)	k@3||y
-in columns	<div class="columns">␊<div class="column">␊␊<a id="k"></a>x␊␊</div>␊</div>	k	0/Column(0,0)	k@4||x
-in fold body	<details>␊<summary>S</summary>␊␊<a id="k"></a>x␊␊</details>	k	0/Details(1)	k@4||x
-in fold summary	<details>␊<summary><a id="k"></a>S</summary>␊␊x␊␊</details>	k	0/Details(0)	k@2||S
-table after code	| a |␊| --- |␊| `<a id="k"></a>` |␊| <a id="k"></a>b |	k	0	k@4||a <a id="k"></a> b
-referenced footnote target	A[^n]␊␊[^n]: <a id="k"></a>note	k	1	k@3||note
-multiline tag in quote	> a␊> <a␊> id="k"></a>b	k	0/Quote(0)	k@2||a b
-lone anchor before heading	<a id="k"></a>␊␊## H	k	0	k@1|h|
+what	markdown	window_target	window_path	footnote_place	export_id	index_entries
+same name twice	<a id="k"></a>first␊␊<a id="k"></a>second	k	0	-	k	k@1||first;k@3||second
+code before target same name	示例 `<a id="k"></a>`␊正文 <a id="k"></a>	k	0	-	k	k@2||示例 <a id="k"></a> 正文
+span across link	<span id="k">甲 [乙](b.md) 丙</span>	k	0	-	k	k@1||甲 乙 丙
+unclosed anchor before heading	<a id="k">␊␊## H	k	0	-	k	k@1||
+anchor with inline code	<a id="k"></a> `code`	k	0	-	k	k@1||code
+multiline tag	<a␊  name="old" id="new"></a>x	new	0	-	new	new@1||x;old@1||x
+quote in list	- x␊␊  > <a id="k"></a>y	k	0/List(0,1)/Quote(0)	-	k	k@3||y
+in columns	<div class="columns">␊<div class="column">␊␊<a id="k"></a>x␊␊</div>␊</div>	k	0/Column(0,0)	-	k	k@4||x
+in fold body	<details>␊<summary>S</summary>␊␊<a id="k"></a>x␊␊</details>	k	0/Details(1)	-	k	k@4||x
+in fold summary	<details>␊<summary><a id="k"></a>S</summary>␊␊x␊␊</details>	k	0/Details(0)	-	k	k@2||S
+table after code	| a |␊| --- |␊| `<a id="k"></a>` |␊| <a id="k"></a>b |	k	0	-	k	k@4||a <a id="k"></a> b
+referenced footnote target	A[^n]␊␊[^n]: <a id="k"></a>note	k	1	1:0	k	k@3||note
+multiline tag in quote	> a␊> <a␊> id="k"></a>b	k	0/Quote(0)	-	k	k@2||a b
+lone anchor before heading	<a id="k"></a>␊␊## H	k	0	-	k	k@1|h|
+named footnote later paragraph	A[^n]␊␊[^n]: first␊␊    <a id="k"></a>last␊␊Tail	k	1	1:1	k	k@5||last
+inline footnote in html	P <span>t^[<a id="k"></a>note]</span>	k	0	1:0	k	k@1||note
+named footnote list item	A[^n]␊␊[^n]: first␊␊    - item <a id="k"></a>last	k	1	1:1/List(0,0)	k	k@5||item last
+inline footnote in second cell	Intro␊␊| a | b |␊| --- | --- |␊| A^[one] | B^[<a id="k"></a>two] |	k	1/Cell(1,1)	2:0	k	k@5||two
+inline footnotes sharing a name	A^[<a id="k"></a>one] B^[<a id="k"></a>two]	k	0	1:0	k	k@1||one;k@1||two
+inline inside named footnote	A[^n]␊␊[^n]: first^[<a id="k"></a>inner]	k	1	2:0	k	k@3||inner
