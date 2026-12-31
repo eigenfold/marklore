@@ -273,7 +273,7 @@ impl Editor {
             return false;
         };
         let open = self.doc.open_raw_block_id();
-        self.doc = ready.doc;
+        let _ = self.doc.replace(ready.doc, false);
         self.doc.set_open_raw_block_id(open);
         self.caret = ready.caret;
         true
@@ -364,7 +364,7 @@ impl Editor {
         // Settling an inline formula discards its source-edit history.
         before.inline_source = None;
         self.push_undo(before);
-        self.doc.blocks = trial.blocks;
+        self.doc.mutate(|d| d.blocks = trial.blocks);
         self.caret = Caret { path: TextPath { cell: Some((0, 0)), ..path.clone() }, at: 0 };
         self.table_edited(spot_path.block, spot_path.block + 1, cx);
         path
@@ -418,7 +418,7 @@ impl Editor {
                 self.cells.press = None;
                 self.anchor = None;
                 self.checkpoint_isolated();
-                let Some(caret) = self.doc.delete_table(&path) else { return false };
+                let Some(caret) = self.doc.mutate_opt(|d| d.delete_table(&path)) else { return false };
                 self.caret = caret;
                 self.table_edited(path.block, path.block + 2, cx);
                 true
@@ -435,7 +435,7 @@ impl Editor {
                 let prev_caret = self.caret.clone();
                 let prev_anchor = self.anchor.clone();
                 self.checkpoint_isolated();
-                if !self.doc.edit_table(&path, row, col, edit) {
+                if !self.doc.mutate_if(|d| d.edit_table(&path, row, col, edit)) {
                     return false;
                 }
                 self.cells.press = None;

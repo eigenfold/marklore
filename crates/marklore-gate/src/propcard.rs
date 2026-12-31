@@ -456,7 +456,7 @@ impl Editor {
             return false;
         };
         self.checkpoint_isolated();
-        if self.doc.set_frontmatter_source(&p, candidate) {
+        if self.doc.mutate_if(|d| d.set_frontmatter_source(&p, candidate)) {
             if self.doc.frontmatter_emptied() {
                 self.remove_frontmatter_block(cx);
             } else {

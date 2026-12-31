@@ -1090,24 +1090,17 @@ impl Editor {
     }
 
     pub(crate) fn toggle_format(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) {
-        self.commit_pending_source(cx);
-        let whole = self.node_selection() == Some(None);
-        if !self.can_format()
-            || self.marked.is_some()
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || self.color_picker.open.is_some()
-            || !self.takes_format(kind)
-        {
+        if !self.enter_edit(crate::editor::EditGate::Format, cx) || !self.takes_format(kind) {
             return;
         }
+        let whole = self.node_selection() == Some(None);
         if self.toggle_format_in_cells(kind, cx) {
             return;
         }
         if let Some((s, e)) = self.selected_text() {
             self.stored_marks = None;
             let snap = self.snapshot();
-            if marklore_core::rules::toggle_format_selection(&mut self.doc, &s, &e, kind) {
+            if self.doc.mutate_if(|d| marklore_core::rules::toggle_format_selection(d, &s, &e, kind)) {
                 self.undo.isolated(snap);
                 self.edited_span(s.path.block, e.path.block + 1, cx);
                 if whole {
