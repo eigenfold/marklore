@@ -2,23 +2,213 @@ use super::*;
 use crate::htmlclip::{MARKLORE_MD_MARKER, write_rich_clipboard};
 use marklore_core::utf16::{byte_to_utf16, range_from_utf16, range_to_utf16, utf16_to_byte};
 
+/// Single owner of live `Document` mutations on `Editor`: every document
+/// change increments `edit_rev` before returning so no subsequent cached read
+/// or undo shadow snapshot can observe a stale version.
+pub struct EditorDoc {
+    inner: Document,
+    edit_rev: u64,
+}
+
+impl std::ops::Deref for EditorDoc {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.inner
+    }
+}
+
+impl EditorDoc {
+    pub(crate) fn new(inner: Document) -> Self {
+        Self { inner, edit_rev: 1 }
+    }
+
+    pub(crate) fn edit_rev(&self) -> u64 {
+        self.edit_rev
+    }
+
+    fn touch(&mut self) {
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn mutate<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        let out = f(&mut self.inner);
+        self.touch();
+        out
+    }
+
+    pub(crate) fn try_mutate<R>(&mut self, f: impl FnOnce(&mut Document) -> (bool, R)) -> R {
+        let (changed, out) = f(&mut self.inner);
+        if changed {
+            self.touch();
+        }
+        out
+    }
+
+    pub(crate) fn mutate_if(&mut self, f: impl FnOnce(&mut Document) -> bool) -> bool {
+        self.try_mutate(|d| {
+            let ok = f(d);
+            (ok, ok)
+        })
+    }
+
+    pub(crate) fn mutate_opt<T>(&mut self, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
+        self.try_mutate(|d| {
+            let out = f(d);
+            (out.is_some(), out)
+        })
+    }
+
+    pub(crate) fn replace(&mut self, mut next: Document, adopt: bool) -> Document {
+        if adopt {
+            next.adopt_from(&mut self.inner);
+        }
+        let old = std::mem::replace(&mut self.inner, next);
+        self.touch();
+        old
+    }
+
+    pub(crate) fn ensure_code_key(&mut self, path: &TextPath) -> Option<marklore_core::BlockId> {
+        self.inner.ensure_code_key(path)
+    }
+
+    pub(crate) fn toggle_html_details(&mut self, raw_path: &TextPath, detail_index: usize, default_open: bool) -> bool {
+        self.inner.toggle_html_details(raw_path, detail_index, default_open)
+    }
+
+    pub(crate) fn apply_open_details(&mut self, open: &[usize]) -> bool {
+        self.inner.apply_open_details(open)
+    }
+
+    pub(crate) fn set_folded(&mut self, p: &TextPath, folded: bool) -> bool {
+        self.inner.set_folded(p, folded)
+    }
+
+    pub(crate) fn reveal_folds_with(
+        &mut self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> Rc<marklore_core::rawview::RawTexts>,
+    ) -> bool {
+        self.inner.reveal_folds_with(p, read)
+    }
+
+    pub(crate) fn set_open_raw_block(&mut self, path: Option<TextPath>) {
+        self.inner.set_open_raw_block(path);
+        self.touch();
+    }
+
+    pub(crate) fn set_open_raw_block_with(
+        &mut self,
+        path: Option<TextPath>,
+        read: impl FnMut(&TextPath, RawKind, &str) -> Rc<marklore_core::rawview::RawTexts>,
+    ) {
+        self.inner.set_open_raw_block_with(path, read);
+        self.touch();
+    }
+
+    pub(crate) fn set_open_raw_block_id(&mut self, id: Option<marklore_core::BlockId>) {
+        self.inner.set_open_raw_block_id(id);
+        self.touch();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditGate {
+    Editable,
+    EditableIme,
+    Format,
+    FormatPaint,
+}
+
 impl Editor {
-    pub(super) fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+    /// The one way into editing at the current caret or selection: settles any
+    /// pending source pane edit, checks whether editing is allowed, and brings
+    /// `caret` and `anchor` (plus cell selection and gaps) to places that exist.
+    pub(crate) fn enter_edit(&mut self, gate: EditGate, cx: &mut Context<Self>) -> bool {
+        if self.has_l3_modal() {
+            return false;
+        }
+        if !matches!(gate, EditGate::EditableIme) {
+            self.commit_pending_source(cx);
+        }
+        let ok = match gate {
+            EditGate::Editable => self.editable && self.marked.is_none(),
+            EditGate::EditableIme => {
+                self.editable
+                    && self.link_box.is_none()
+                    && self.color_picker.open.is_none()
+                    && self.prop_card.editing.is_none()
+                    && self.math_pop.is_none()
+            }
+            EditGate::Format => {
+                self.can_format()
+                    && self.marked.is_none()
+                    && self.link_box.is_none()
+                    && self.color_picker.open.is_none()
+            }
+            EditGate::FormatPaint => {
+                self.can_format() && self.marked.is_none() && self.link_box.is_none()
+            }
+        };
+        if !ok {
+            return false;
+        }
+        self.bring_selection_to_doc();
+        true
+    }
+
+    pub(crate) fn bring_selection_to_doc(&mut self) {
+        if let Some(a) = self.anchor.take() {
+            if let Some(valid) = self.sanitize_anchor_cached(a) {
+                self.anchor = Some(valid);
+            } else {
+                *self.sel_edge_mut() = Default::default();
+            }
+        }
+        if let Some(f) = self.flat_cached(&self.caret.path) {
+            self.caret.at = f.text.floor_char_boundary(self.caret.at);
+        } else if !(self.caret.path.cell.is_none() && self.doc.node(&self.caret.path).is_some()) {
+            self.active = None;
+            *self.sel_edge_mut() = Default::default();
+            if let Some(a) = self.anchor.take() {
+                self.caret = self.sanitize_caret_cached(a);
+            } else {
+                self.caret = self.sanitize_caret_cached(self.caret.clone());
+                if self.flat_cached(&self.caret.path).is_none()
+                    && self.has_valid_block_gap(&self.caret.path, true)
+                {
+                    self.block_gap = Some((self.caret.path.clone(), true));
+                }
+            }
+        }
+        if self.anchor.as_ref() == Some(&self.caret) && self.sel_edge.collapsed() {
+            self.anchor = None;
+        }
+        let _ = self.valid_cell_sel();
+        self.drop_stray_gap();
+        if self.quote_gap.is_some_and(|(b, _)| {
+            !matches!(self.doc.blocks.get(b).map(|e| &e.block), Some(Block::Quote(_)))
+        }) {
+            self.quote_gap = None;
+        }
+    }
+
+    pub(crate) fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_delete(cx) { return; }
-        self.commit_pending_source(cx);
         self.delete_back(cx)
     }
 
     pub(crate) fn apply_inline_math(&mut self, cx: &mut Context<Self>) {
+        if !self.enter_edit(EditGate::Editable, cx)
+            || self.link_box.is_some()
+            || self.color_picker.open.is_some()
+        {
+            return;
+        }
         // Beside a block, and over the whole note, it does not matter what the caret is on.
         let beside = self.gap_at_caret().is_some();
         let whole = self.node_selection() == Some(None);
-        if !self.editable
-            || self.marked.is_some()
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || self.color_picker.open.is_some()
-            || self.node_selected().is_some()
+        if self.node_selected().is_some()
             || (!beside
                 && !whole
                 && (self.doc.is_code(&self.caret.path)
@@ -39,16 +229,16 @@ impl Editor {
         self.cells.sel = None;
         let (s, e) = over.unwrap_or_else(|| (self.caret.clone(), self.caret.clone()));
         if crate::settings::current().formula_edit.inline_uses_popover() {
-            if let Some(c) = marklore_core::rules::insert_inline_formula(&mut self.doc, &s, &e) {
+            if let Some(c) = self.doc.mutate_opt(|d| marklore_core::rules::insert_inline_formula(d, &s, &e)) {
                 self.edited_span(s.path.block, e.path.block + 1, cx);
                 self.open_math_inline(c.path, c.at, Some(snap), cx);
             }
             return;
         }
-        if let Some((ns, ne)) = marklore_core::rules::wrap_inline_math(&mut self.doc, &s, &e) {
+        if let Some((ns, ne)) = self.doc.mutate_opt(|d| marklore_core::rules::wrap_inline_math(d, &s, &e)) {
             self.undo.isolated(snap);
             if ns.path.cell.is_some() {
-                let len = self.doc.flat(&ns.path).map_or(0, |f| f.text.len());
+                let len = self.flat_cached(&ns.path).map_or(0, |f| f.text.len());
                 self.anchor = None;
                 self.caret = Caret { path: ns.path, at: (s.at + ATOM.len_utf8()).min(len) };
             } else {
@@ -61,7 +251,7 @@ impl Editor {
     }
 
     pub(crate) fn delete_back(&mut self, cx: &mut Context<Self>) {
-        if self.has_l3_modal() || !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
             return;
         }
         self.stored_marks = None;
@@ -79,7 +269,9 @@ impl Editor {
         let block = self.caret.path.block;
         if self.caret.at > 0 {
             let prev = crate::words::grapheme_prev(&self.flat().text, self.caret.at);
-            self.caret = self.doc.delete_range(&self.caret.path, prev, self.caret.at);
+            let path = self.caret.path.clone();
+            let at = self.caret.at;
+            self.caret = self.doc.mutate(|d| d.delete_range(&path, prev, at));
             return self.edited(block, cx);
         }
         self.delete_at_boundary(false, cx);
@@ -89,7 +281,12 @@ impl Editor {
     /// the selection it leaves come together from `delete_at_boundary`.
     fn delete_at_boundary(&mut self, forward: bool, cx: &mut Context<Self>) {
         let block = self.caret.path.block;
-        let Some((landing, changed)) = self.doc.delete_at_boundary(&self.caret, forward) else { return };
+        let cur = self.caret.clone();
+        let Some((landing, changed)) = self.doc.try_mutate(|d| {
+            let out = d.delete_at_boundary(&cur, forward);
+            let changed = out.as_ref().is_some_and(|(_, ch)| *ch);
+            (changed, out)
+        }) else { return };
         let mut node = None;
         let mut closed_math = false;
         match landing {
@@ -178,14 +375,13 @@ impl Editor {
                     || self.touches_raw_html_slot()))
     }
 
-    pub(super) fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_delete(cx) { return; }
-        self.commit_pending_source(cx);
         self.delete_forward(cx)
     }
 
     pub(crate) fn delete_forward(&mut self, cx: &mut Context<Self>) {
-        if self.has_l3_modal() || !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
             return;
         }
         self.stored_marks = None;
@@ -201,7 +397,9 @@ impl Editor {
         let f = self.flat();
         if self.caret.at < f.text.len() {
             let next = crate::words::grapheme_next(&f.text, self.caret.at);
-            self.caret = self.doc.delete_range(&self.caret.path, self.caret.at, next);
+            let path = self.caret.path.clone();
+            let at = self.caret.at;
+            self.caret = self.doc.mutate(|d| d.delete_range(&path, at, next));
             return self.edited(block, cx);
         }
         self.delete_at_boundary(true, cx);
@@ -244,13 +442,15 @@ impl Editor {
                 }
                 _ => Block::empty_paragraph(),
             };
-            let old = std::mem::replace(&mut self.doc.blocks, vec![marklore_core::Entry::new(block, None)]);
+            let old_len = self.doc.mutate(|d| {
+                std::mem::replace(&mut d.blocks, vec![marklore_core::Entry::new(block, None)]).len()
+            });
             self.caret = Caret { path: TextPath::top(0), at: 0 };
-            return Some((0, old.len()));
+            return Some((0, old_len));
         };
         let old_len = self.doc.blocks.len();
         if matches!(mode, NodeEdit::Delete) {
-            match self.doc.delete_node(&here) {
+            match self.doc.mutate_opt(|d| d.delete_node(&here)) {
                 Some(Landing::Caret(c)) => self.caret = c,
                 Some(Landing::Node(np)) => {
                     self.caret = Caret { path: np.clone(), at: 0 };
@@ -261,7 +461,7 @@ impl Editor {
                 }
                 None => {
                     let path = self.doc.text_paths().into_iter().next().unwrap_or(TextPath::top(0));
-                    if self.doc.flat(&path).is_none() {
+                    if self.flat_cached(&path).is_none() {
                         self.block_gap = Some((path.clone(), true));
                     }
                     self.caret = Caret { path, at: 0 };
@@ -269,7 +469,7 @@ impl Editor {
             }
             return Some((here.block.min(self.doc.blocks.len().saturating_sub(1)), old_len));
         }
-        self.caret = self.doc.clear_node(&here);
+        self.caret = self.doc.mutate(|d| d.clear_node(&here));
         Some((here.block, here.block + 1))
     }
 
@@ -292,7 +492,7 @@ impl Editor {
     /// Ctrl+Backspace, Ctrl+Delete: to the word boundary before or after; at
     /// the block's edge, as Backspace or Delete.
     fn delete_word(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if !self.editable || self.marked.is_some() || self.delete_selected_node(cx) || self.delete_cells(cx) {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) {
             return;
         }
         if self.block_gap.is_some() || (self.doc.is_math_display(&self.caret.path) && !self.is_math_open(&self.caret.path)) {
@@ -317,8 +517,7 @@ impl Editor {
 
     pub(crate) fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_enter(OpenDisposition::Default, window, cx) { return; }
-        self.commit_pending_source(cx);
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() {
             return;
         }
         self.stored_marks = None;
@@ -327,7 +526,8 @@ impl Editor {
                 None => {
                     self.checkpoint_isolated();
                     let Some((lo, hi)) = self.take_node_selection(NodeEdit::ReplaceBlock) else { return };
-                    self.caret = self.doc.enter(&self.caret);
+                    let cur = self.caret.clone();
+                    self.caret = self.doc.mutate(|d| d.enter(&cur));
                     return self.edited_span(lo, hi, cx);
                 }
                 Some(path) if self.doc.is_math_display(&path) && !self.is_math_open(&path) => {
@@ -348,7 +548,7 @@ impl Editor {
                     let after = self.doc.sibling_block(&path, false).is_some() || self.doc.sibling_block(&path, true).is_none();
                     self.node_sel = None;
                     self.checkpoint_isolated();
-                    self.caret = self.doc.insert_paragraph_beside_block(&path, after);
+                    self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&path, after));
                     return self.edited_span(path.block, path.block + 1, cx);
                 }
             }
@@ -379,7 +579,8 @@ impl Editor {
             }
             if marklore_core::rules::rule_marker(&self.doc, &self.caret).is_some() {
                 self.checkpoint_isolated();
-                if let Some(rule) = marklore_core::rules::enter_rule(&mut self.doc, &self.caret) {
+                let cur = self.caret.clone();
+                if let Some(rule) = self.doc.mutate_opt(|d| marklore_core::rules::enter_rule(d, &cur)) {
                     self.caret = rule.caret;
                     return self.edited_span(rule.lo, rule.old_hi, cx);
                 }
@@ -391,12 +592,14 @@ impl Editor {
         if let Some(r) = self.source_selection() {
             self.anchor = None;
             *self.sel_edge_mut() = Default::default();
-            self.caret = self.doc.enter_source(&before, r.start, r.end);
+            self.caret = self.doc.mutate(|d| d.enter_source(&before, r.start, r.end));
             return self.edited(block, cx);
         }
         let span = self.take_selection();
-        self.caret = marklore_core::rules::enter_before_heading(&mut self.doc, &self.caret)
-            .unwrap_or_else(|| self.doc.enter(&self.caret));
+        let cur = self.caret.clone();
+        self.caret = self.doc.mutate(|d| {
+            marklore_core::rules::enter_before_heading(d, &cur).unwrap_or_else(|| d.enter(&cur))
+        });
         self.cancel_details_motion_if_summary(&before);
         match span {
             Some((lo, hi)) => self.edited_span(lo, hi, cx),
@@ -414,7 +617,7 @@ impl Editor {
     }
 
     fn modified_enter(&mut self, hard_break: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable || self.marked.is_some() {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() {
             return;
         }
         if let Some(np) = self.node_selection() {
@@ -427,7 +630,8 @@ impl Editor {
             self.checkpoint_isolated();
             let Some((lo, hi)) = self.take_node_selection(NodeEdit::ReplaceBlock) else { return };
             self.stored_marks = None;
-            if let Some(caret) = marklore_core::rules::insert_hard_break(&mut self.doc, &self.caret) {
+            let cur = self.caret.clone();
+            if let Some(caret) = self.doc.mutate_opt(|d| marklore_core::rules::insert_hard_break(d, &cur)) {
                 self.caret = caret;
             }
             return self.edited_span(lo, hi, cx);
@@ -462,7 +666,8 @@ impl Editor {
         self.stored_marks = None;
         let block = self.caret.path.block;
         let (lo, hi) = self.take_selection().unwrap_or((block, block + 1));
-        if let Some(caret) = marklore_core::rules::insert_hard_break(&mut self.doc, &self.caret) {
+        let cur = self.caret.clone();
+        if let Some(caret) = self.doc.mutate_opt(|d| marklore_core::rules::insert_hard_break(d, &cur)) {
             self.caret = caret;
             self.edited_span(lo, hi, cx);
         }
@@ -477,7 +682,7 @@ impl Editor {
             self.enter_prop_card_from_editor(back, window, cx);
             return;
         }
-        if self.node_selection().is_some() {
+        if !self.enter_edit(EditGate::Editable, cx) || self.node_selection().is_some() {
             return;
         }
         self.stored_marks = None;
@@ -514,9 +719,12 @@ impl Editor {
     /// Tab, Shift+Tab: every list item the selection touches one level in or out.
     fn list_level(&mut self, sink: bool, cx: &mut Context<Self>) -> bool {
         let a = self.anchor.clone().unwrap_or_else(|| self.caret.clone());
+        let cur = self.caret.clone();
         let snap = self.snapshot();
         let gap = self.gap_at_caret();
-        let moved = if sink { self.doc.indent_range(&a, &self.caret) } else { self.doc.outdent_range(&a, &self.caret) };
+        let moved = self.doc.mutate_opt(|d| {
+            if sink { d.indent_range(&a, &cur) } else { d.outdent_range(&a, &cur) }
+        });
         if let Some((na, nc)) = moved {
             self.push_undo(snap);
             let block = self.caret.path.block;
@@ -1126,7 +1334,10 @@ impl Editor {
 
     pub(crate) fn finish_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(range) = self.marked.clone() {
-            let text = self.flat().text[range].to_string();
+            if !self.enter_edit(EditGate::EditableIme, cx) {
+                return;
+            }
+            let text = self.flat().text.get(range).unwrap_or("").to_string();
             self.commit_input(None, &text, cx);
         } else {
             self.composition_before = None;
@@ -1165,10 +1376,8 @@ impl Editor {
             }
             self.checkpoint(Kind::Typing);
         }
-        let mut pre_mutated = over_node.is_some() || gap_block.is_some() || self.cells.sel.is_some();
         self.type_over_cells();
-        let (r, (mut lo, mut hi), sel_mutated) = self.input_range(range_utf16);
-        pre_mutated |= sel_mutated;
+        let (r, (mut lo, mut hi)) = self.input_range(range_utf16);
         if let Some((nlo, nhi)) = over_node {
             lo = lo.min(nlo);
             hi = hi.max(nhi);
@@ -1183,42 +1392,39 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
-        let local_raw = if pre_mutated {
-            self.doc.is_local_raw_block(&path)
-        } else {
-            self.is_local_raw_block_cached(&path)
-        };
-        if local_raw || self.doc.is_code(&path) {
+        if self.is_local_raw_block_cached(&path) || self.doc.is_code(&path) {
             let stored = self.stored_marks.take();
-            self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
+            self.caret = self.doc.mutate(|d| {
+                marklore_core::rules::replace_range_with_marks(d, &path, r.start, r.end, text, stored)
+            });
             self.marked = None;
             self.anchor = None;
             self.edited_span(lo, hi, cx);
             return;
         }
-        self.doc.delete_range(&path, r.start, r.end);
+        if r.start != r.end {
+            self.doc.mutate(|d| {
+                d.delete_range(&path, r.start, r.end);
+            });
+        }
         let from = Caret { path, at: r.start };
         let stored = self.stored_marks.take();
         let inside_code = stored
-            .unwrap_or_else(|| {
-                let flat = if pre_mutated || r.start != r.end {
-                    self.doc.flat(&from.path).unwrap_or_else(|| Flat::from_inlines(&[]))
-                } else {
-                    self.flat()
-                };
-                marklore_core::rules::inline_code_sides(&flat, from.at).0
-            })
+            .unwrap_or_else(|| marklore_core::rules::inline_code_sides(&self.flat(), from.at).0)
             .code;
         let typed_markdown = (cfg.type_markdown && !inside_code)
             .then(|| marklore_core::rules::typed_markdown_source(&self.doc, &from, text)).flatten();
-        self.caret = marklore_core::rules::insert_text_with_marks(&mut self.doc, &from, text, stored);
+        self.caret = self.doc.mutate(|d| {
+            marklore_core::rules::insert_text_with_marks(d, &from, text, stored)
+        });
         self.marked = None;
         self.anchor = None;
         let typed_len = self.caret.at.saturating_sub(r.start);
         // A shortcut is part of the input's step (an undo goes back to before it).
         if marklore_core::rules::has_input_rule_match(&self.doc, &self.caret, typed_len) {
             let before_rule = cfg.formula_edit.display_uses_popover().then(|| self.snapshot());
-            if let Some(res) = marklore_core::rules::apply_input_rule(&mut self.doc, &self.caret, typed_len) {
+            let cur = self.caret.clone();
+            if let Some(res) = self.doc.mutate_opt(|d| marklore_core::rules::apply_input_rule(d, &cur, typed_len)) {
                 self.caret = res.caret;
                 self.edited_span(lo.min(res.lo), hi.max(res.old_hi), cx);
                 self.undo.close();
@@ -1228,10 +1434,11 @@ impl Editor {
                 return;
             }
         }
+        let cur = self.caret.clone();
         if let Some((source, before)) = typed_markdown
-            && let Some(caret) = marklore_core::rules::apply_typed_markdown(&mut self.doc, &self.caret, &source, &before)
+            && let Some(caret) = self.doc.mutate_opt(|d| marklore_core::rules::apply_typed_markdown(d, &cur, &source, &before))
         {
-            let flat = self.doc.flat(&caret.path).unwrap_or_else(|| Flat::from_inlines(&[]));
+            let flat = self.flat_cached(&caret.path).unwrap_or_else(|| Flat::from_inlines(&[]));
             self.stored_marks = Some(if caret.at < flat.text.len() { flat.marks_at(flat.next(caret.at)) } else { Default::default() });
             self.caret = caret;
         }
@@ -1240,24 +1447,39 @@ impl Editor {
 
     /// What the input method replaces: its range, else the composition, else
     /// the selection (deleted first: it may span blocks), else nothing at the
-    /// caret. Also the top-level blocks the edit may touch and whether a
-    /// selection was deleted from `self.doc`.
-    fn input_range(&mut self, range_utf16: Option<Range<usize>>) -> (Range<usize>, (usize, usize), bool) {
+    /// caret. Also the top-level blocks the edit may touch.
+    fn input_range(&mut self, range_utf16: Option<Range<usize>>) -> (Range<usize>, (usize, usize)) {
         let block = self.caret.path.block;
         if let Some(r) = range_utf16 {
-            return (range_from_utf16(&self.flat().text, r), (block, block + 1), false);
+            return (range_from_utf16(&self.flat().text, r), (block, block + 1));
         }
         if let Some(m) = self.marked.clone() {
-            return (m, (block, block + 1), false);
+            return (m, (block, block + 1));
         }
         if let Some(r) = self.source_selection() {
             self.anchor = None;
             *self.sel_edge_mut() = Default::default();
-            return (r, (block, block + 1), false);
+            return (r, (block, block + 1));
         }
         let span = self.take_selection();
-        let mutated = span.is_some();
-        (self.caret.at..self.caret.at, span.unwrap_or((block, block + 1)), mutated)
+        (self.caret.at..self.caret.at, span.unwrap_or((block, block + 1)))
+    }
+
+    fn enter_text_input(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.flush_drag_move(cx);
+        let unfocused_in_lib = self.library_root.is_some() && !self.focus.is_focused(window);
+        if self.editable && !unfocused_in_lib {
+            self.commit_pending_source(cx);
+        }
+        if unfocused_in_lib
+            || !self.enter_edit(EditGate::EditableIme, cx)
+            || self.touches_raw_html_slot()
+            || (self.caret_in_closed_block() && self.node_selection().is_none() && self.selection_range().is_none())
+        {
+            return false;
+        }
+        self.finish_drag(cx);
+        true
     }
 }
 
@@ -1289,23 +1511,9 @@ impl EntityInputHandler for Editor {
     }
 
     fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_drag_move(cx);
-        if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
-            self.commit_pending_source(cx);
-        }
-        if !self.editable
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || self.color_picker.open.is_some()
-            || self.prop_card.editing.is_some()
-            || self.math_pop.is_some()
-            || self.touches_raw_html_slot()
-            || (self.caret_in_closed_block() && self.node_selection().is_none() && self.selection_range().is_none())
-            || (self.library_root.is_some() && !self.focus.is_focused(window))
-        {
+        if !self.enter_text_input(window, cx) {
             return;
         }
-        self.finish_drag(cx);
         // Typing `$` in Edit mode (when popover is enabled for inline formulas
         // and not escaped by `\`) opens the inline formula popover immediately.
         // At its place beside a block, whatever that block is, as in an empty paragraph.
@@ -1339,7 +1547,7 @@ impl EntityInputHandler for Editor {
                 let snap = self.snapshot();
                 let gap_block = self.materialize_quote_gap().or_else(|| self.materialize_block_gap());
                 let (s, e) = self.sel().unwrap_or_else(|| (self.caret.clone(), self.caret.clone()));
-                if let Some(c) = marklore_core::rules::insert_inline_formula(&mut self.doc, &s, &e) {
+                if let Some(c) = self.doc.mutate_opt(|d| marklore_core::rules::insert_inline_formula(d, &s, &e)) {
                     let lo = gap_block.map_or(s.path.block, |gb| gb.min(s.path.block));
                     let hi = gap_block.map_or(e.path.block + 1, |gb| (gb + 1).max(e.path.block + 1));
                     self.stored_marks = None;
@@ -1361,23 +1569,9 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.flush_drag_move(cx);
-        if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
-            self.commit_pending_source(cx);
-        }
-        if !self.editable
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || self.color_picker.open.is_some()
-            || self.prop_card.editing.is_some()
-            || self.math_pop.is_some()
-            || self.touches_raw_html_slot()
-            || (self.caret_in_closed_block() && self.node_selection().is_none() && self.selection_range().is_none())
-            || (self.library_root.is_some() && !self.focus.is_focused(window))
-        {
+        if !self.enter_text_input(window, cx) {
             return;
         }
-        self.finish_drag(cx);
         let clean: String = text.chars().filter(|&c| !matches!(c, '\n' | '\r')).collect();
         if clean.is_empty() {
             if let Some(composition) = self.composition_before.take() {
@@ -1395,12 +1589,9 @@ impl EntityInputHandler for Editor {
             // The composition's step holds a block selected whole too.
             over_node = self.take_node_selection(NodeEdit::ReplaceInline);
         }
-        let mut pre_mutated = over_node.is_some() || self.cells.sel.is_some();
         self.type_over_cells();
         let gap_block = self.materialize_quote_gap().or_else(|| self.materialize_block_gap());
-        pre_mutated |= gap_block.is_some();
-        let (r, (mut lo, mut hi), sel_mutated) = self.input_range(range_utf16);
-        pre_mutated |= sel_mutated;
+        let (r, (mut lo, mut hi)) = self.input_range(range_utf16);
         if let Some((nlo, nhi)) = over_node {
             lo = lo.min(nlo);
             hi = hi.max(nhi);
@@ -1411,14 +1602,12 @@ impl EntityInputHandler for Editor {
         }
         let path = self.caret.path.clone();
         if first && self.stored_marks.is_none() {
-            let flat = if pre_mutated {
-                self.doc.flat(&path).unwrap_or_else(|| Flat::from_inlines(&[]))
-            } else {
-                self.flat()
-            };
-            self.stored_marks = Some(marklore_core::rules::inline_code_sides(&flat, r.start).0);
+            self.stored_marks = Some(marklore_core::rules::inline_code_sides(&self.flat(), r.start).0);
         }
-        let end = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, &clean, self.stored_marks).at;
+        let marks = self.stored_marks;
+        let end = self.doc.mutate(|d| {
+            marklore_core::rules::replace_range_with_marks(d, &path, r.start, r.end, &clean, marks)
+        }).at;
         self.marked = Some(r.start..end);
         let caret_at = match &new_selected_utf16 {
             Some(sel) => r.start + utf16_to_byte(&clean, sel.end),

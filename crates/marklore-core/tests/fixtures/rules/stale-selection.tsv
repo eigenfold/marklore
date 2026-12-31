@@ -1,0 +1,14 @@
+# Stale selection endpoints and stale carets across editing entries.
+# Columns: case | markdown | anchor | caret | action | after
+html-stale-anchor-type	Alpha\n\n<!-- note -->\n\n<p>One</p>\n\nTail\n	raw:2:5:0	top:3:4	type:X	Alpha\n\n<!-- note -->\n\n<p>One</p>\n\nTailX\n
+html-comment-anchor-backspace	Alpha\n\n<!-- note -->\n\nTail\n	raw:1:0:0	top:2:4	backspace	Alpha\n\n<!-- note -->\n\nTai\n
+cell-gone-anchor-delete	Alpha\n\n| H |\n| --- |\n| C |\n\nTail\n	cell:1:9:0:0	top:2:0	delete	Alpha\n\n| H |\n| --- |\n| C |\n\nail\n
+item-gone-anchor-enter	Alpha\n\n- First\n\nTail\n	list:1:5:0:0	top:2:2	enter	Alpha\n\n- First\n\nTa\n\nil\n
+html-stale-anchor-paste	Alpha\n\n<p>One</p>\n\nTail\n	raw:1:3:0	top:0:5	paste:!	Alpha!\n\n<p>One</p>\n\nTail\n
+cell-gone-anchor-cut	Alpha\n\n| H |\n| --- |\n| C |\n\nTail\n	cell:1:9:0:0	top:2:2	cut	Alpha\n\n| H |\n| --- |\n| C |\n\nTail\n
+item-gone-anchor-heading	Alpha\n\n- First\n\nTail\n	list:1:5:0:0	top:2:1	heading:2	Alpha\n\n- First\n\n## Tail\n
+html-stale-anchor-bold	Alpha\n\n<p>One</p>\n\nTail\n	raw:1:4:0	top:2:4	bold:B	Alpha\n\n<p>One</p>\n\nTail**B**\n
+valid-anchor-stale-caret-type	Alpha\n\n<p>One</p>\n\nTail\n	top:0:2	raw:1:4:0	type:Z	AlZpha\n\n<p>One</p>\n\nTail\n
+stale-html-caret-alone-type	Alpha\n\n<!-- note -->\n	-	raw:1:0:0	type:X	XAlpha\n\n<!-- note -->\n
+stale-cell-caret-alone-ime	| H |\n| --- |\n| B |\n	-	cell:0:9:0:0	ime:中	| H |\n| --- |\n| 中B |\n
+stale-item-caret-alone-drop	Alpha\n\n- Item\n	raw:0:2:0	list:1:9:0:0	drop:assets/a.png	![pic](assets/a.png)\n\nAlpha\n\n- Item\n

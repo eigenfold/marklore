@@ -26,6 +26,8 @@ mod clipboard;
 pub(crate) use clipboard::*;
 
 mod keys;
+pub use keys::EditorDoc;
+pub(crate) use keys::EditGate;
 
 #[path = "editor_outline_step.rs"]
 mod outline_step;
@@ -164,7 +166,7 @@ struct Composition {
 }
 
 pub struct Editor {
-    pub doc: Document,
+    pub doc: EditorDoc,
     pub(crate) file: PathBuf,
     pub(crate) diff_offsets: Option<crate::diffview::Offsets>,
     pub(crate) ai_marks: crate::aimarks::EditorMarks,
@@ -454,7 +456,8 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let undo = crate::undo::UndoLog::with_doc(&doc, 1);
+        let doc = EditorDoc::new(doc);
+        let undo = crate::undo::UndoLog::with_doc(&doc, doc.edit_rev());
         let mut ed = Editor {
             doc,
             file,
@@ -574,6 +577,7 @@ impl Editor {
         };
         ed.modes.folds.set_owner_id(cx.entity_id());
         ed.modes_opened(cx);
+        ed.modes.height_dirty.set_announced_ref_hash(ed.doc.ref_defs().hash());
         if ed.is_index_view() {
             let hints = ed.estimate_doc_rows(0.0, 0.0, 0..ed.doc.blocks.len(), None, None);
             crate::scrollbar::set_item_height_hints(&ed.list, hints);
@@ -750,7 +754,7 @@ impl Editor {
                 edit
             }
         };
-        self.undo.init_shadow(&self.doc, self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc.edit_rev());
         if self.is_diff() || self.modes.verbatim.is_some() {
             self.refresh_dirty(text);
         } else {
@@ -759,7 +763,7 @@ impl Editor {
         self.active = None;
         self.upstream = false;
         self.sync_list_after_replace(lo, old_hi, new_hi);
-        self.note_heights_if_refs_changed(old.ref_defs().hash());
+        self.sync_heights_for_ref_defs();
         self.settle();
         // In split view the title scan can read the source pane. Publish the patched text first.
         self.modes_text_applied(text, cx);
@@ -1155,7 +1159,7 @@ impl Editor {
         };
         let node_sel = self.node_selection().map(|p| p.cloned());
         Snapshot {
-            blocks: self.undo.snapshot_blocks(&self.doc, self.doc_rev),
+            blocks: self.undo.snapshot_blocks(&self.doc, self.doc.edit_rev()),
             caret: self.caret.clone(),
             anchor: self.anchor.clone(),
             node_sel,
@@ -1194,7 +1198,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         let snap = self.snapshot();
-        if !edit(&mut self.doc) {
+        if !self.doc.mutate_if(edit) {
             return false;
         }
         self.undo.isolated(snap);
@@ -1205,8 +1209,9 @@ impl Editor {
     /// Puts the note back as it was; only the blocks that differ are
     /// measured again, so the view stays where it is.
     pub(crate) fn restore(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
-        let prev_refs = self.doc.ref_defs().hash();
-        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
+        let rev = self.doc.edit_rev();
+        let undo = &self.undo;
+        let (lo, old_hi, new_hi) = self.doc.mutate(|d| undo.apply_restore(d, snap.blocks, snap.ref_defs, rev));
         self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
         if self.composition_before.is_none() {
@@ -1214,7 +1219,6 @@ impl Editor {
         }
         // Keep `raw_block_open` aligned before sanitizing the caret or settling.
         self.blocks_edited(lo, old_hi, new_hi);
-        self.note_heights_if_refs_changed(prev_refs);
         self.picked_inline = false;
         self.marked = None;
         self.composition_before = None;
@@ -1242,7 +1246,7 @@ impl Editor {
             }
         }
         self.caret = self.sanitize_caret_cached(snap.caret);
-        self.anchor = snap.anchor.map(|a| self.sanitize_caret_cached(a));
+        self.anchor = snap.anchor.and_then(|a| self.sanitize_anchor_cached(a));
         self.math_edit.closed_sole = snap
             .node_sel
             .as_ref()
@@ -1321,7 +1325,7 @@ impl Editor {
                 }
                 here.raw_text = Some(cur);
                 self.apply_raw_undo_snapshot(s, raw, &mut here, cx);
-            } else if self.undo.same_blocks(&s.blocks, &self.doc, self.doc_rev) {
+            } else if self.undo.same_blocks(&s.blocks, &self.doc, self.doc.edit_rev()) {
                 continue;
             } else {
                 self.finish_travel_restore(s, &mut here, cx);
@@ -1358,7 +1362,11 @@ impl Editor {
                 continue;
             }
             for p in self.doc.text_paths_in(k).into_iter().chain(cells) {
-                let ch = self.doc.close_formulas(&p, if p == self.caret.path { keep.clone() } else { None });
+                let keep_here = if p == self.caret.path { keep.clone() } else { None };
+                let ch = self.doc.try_mutate(|d| {
+                    let ch = d.close_formulas(&p, keep_here);
+                    (!ch.is_empty(), ch)
+                });
                 if ch.is_empty() {
                     continue;
                 }
@@ -1375,7 +1383,7 @@ impl Editor {
                 }
                 self.note_height_row(k, true);
                 self.active = None;
-                self.undo.sync_block(&self.doc, k, self.doc_rev);
+                self.undo.sync_block(&self.doc, k, self.doc.edit_rev());
             }
             if self.doc.blocks.get(k).is_some_and(|e| has_source(&e.block)) || !self.doc.open_cells(k).is_empty() {
                 still = Some(k);
@@ -1473,7 +1481,10 @@ impl Editor {
         }
         let mut any_closed = false;
         for p in self.doc.text_paths_in(k).into_iter().chain(cells) {
-            let ch = self.doc.close_formulas(&p, None);
+            let ch = self.doc.try_mutate(|d| {
+                let ch = d.close_formulas(&p, None);
+                (!ch.is_empty(), ch)
+            });
             if ch.is_empty() {
                 continue;
             }
@@ -1496,7 +1507,7 @@ impl Editor {
             self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
             self.bump_rev();
             self.footnotes_rev = self.doc_rev;
-            self.undo.sync_block(&self.doc, k, self.doc_rev);
+            self.undo.sync_block(&self.doc, k, self.doc.edit_rev());
         }
     }
 
@@ -1508,7 +1519,8 @@ impl Editor {
         self.anchor = None;
         self.caret = Caret { path, at };
         self.settle();
-        let Some(r) = self.doc.open_raw_inline(&self.caret.path, self.caret.at) else { return false };
+        let cur = self.caret.clone();
+        let Some(r) = self.doc.mutate_opt(|d| d.open_raw_inline(&cur.path, cur.at)) else { return false };
         let block = self.caret.path.block;
         self.open_block = Some(block);
         self.caret.at = (r.end - 1).max(r.start + 1).min(r.end);
@@ -1533,7 +1545,8 @@ impl Editor {
         self.anchor = None;
         self.caret = Caret { path, at };
         self.settle();
-        let Some(r) = self.doc.open_formula(&self.caret.path, self.caret.at) else { return false };
+        let cur = self.caret.clone();
+        let Some(r) = self.doc.mutate_opt(|d| d.open_formula(&cur.path, cur.at)) else { return false };
         let block = self.caret.path.block;
         self.undo.close();
         self.open_block = Some(block);
@@ -1576,11 +1589,17 @@ pub(crate) fn sanitize_caret_with(doc: &Document, mut caret: Caret, flat: impl F
         caret.at = flat.text.floor_char_boundary(caret.at);
         return caret;
     }
-    if doc.node(&caret.path).is_some() {
+    if caret.path.cell.is_none() && doc.node(&caret.path).is_some() {
         caret.at = 0;
         return caret;
     }
-    let path = doc.text_paths().into_iter().next().unwrap_or(TextPath::top(0));
+    if let Some((r, c)) = caret.path.cell {
+        let table = TextPath { cell: None, ..caret.path.clone() };
+        if let Some((rows, cols)) = doc.table_cells(&table) && rows > 0 && cols > 0 {
+            return Caret { path: TextPath { cell: Some((r.min(rows - 1), c.min(cols - 1))), ..table }, at: 0 };
+        }
+    }
+    let path = doc.first_text_path().or_else(|| (0..doc.blocks.len()).find_map(|b| doc.places_in(b).into_iter().next())).unwrap_or(TextPath::top(0));
     Caret { path, at: 0 }
 }
 
@@ -2043,9 +2062,7 @@ impl Editor {
     }
 
     pub(crate) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_l3_modal() { return; }
-        self.commit_pending_source(cx);
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || (self.selection_range().is_none() && self.cells.sel.is_none() && self.node_selection().is_none()) {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() || (self.selection_range().is_none() && self.cells.sel.is_none() && self.node_selection().is_none()) {
             return;
         }
         self.stored_marks = None;
@@ -2095,9 +2112,7 @@ impl Editor {
     }
 
     pub(crate) fn paste_text_with_mode(&mut self, text: &str, markdown: bool, cx: &mut Context<Self>) {
-        if self.has_l3_modal() { return; }
-        self.commit_pending_source(cx);
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
+        if !self.enter_edit(EditGate::Editable, cx) || self.touches_raw_html_slot() {
             return;
         }
         if self.paste_source_selection(Some(text), cx) {
@@ -2117,11 +2132,8 @@ impl Editor {
             self.checkpoint_isolated();
             let Some((lo, hi)) = self.take_node_selection(NodeEdit::ReplaceBlock) else { return };
             if !self.commit_prepared_table_paste(&mut prepared) {
-                self.caret = if markdown {
-                    self.doc.paste(&self.caret, text)
-                } else {
-                    self.doc.paste_plain(&self.caret, text)
-                };
+                let cur = self.caret.clone();
+                self.caret = self.doc.mutate(|d| if markdown { d.paste(&cur, text) } else { d.paste_plain(&cur, text) });
             }
             self.edited_span(lo, hi, cx);
             return;
@@ -2135,7 +2147,7 @@ impl Editor {
                 && marklore_core::clipboard::is_paste_link_url(text)
             {
                 self.checkpoint(Kind::Other);
-                if self.doc.set_link(&s.path, s.at, e.at, text.trim(), "") {
+                if self.doc.mutate_if(|d| d.set_link(&s.path, s.at, e.at, text.trim(), "")) {
                     self.edited(s.path.block, cx);
                     return;
                 }
@@ -2158,11 +2170,8 @@ impl Editor {
             hi = hi.max(gb + 1);
         }
         if !self.commit_prepared_table_paste(&mut prepared) {
-            self.caret = if markdown {
-                self.doc.paste(&self.caret, text)
-            } else {
-                self.doc.paste_plain(&self.caret, text)
-            };
+            let cur = self.caret.clone();
+            self.caret = self.doc.mutate(|d| if markdown { d.paste(&cur, text) } else { d.paste_plain(&cur, text) });
         }
         self.edited_span(lo, hi, cx);
     }
@@ -2274,8 +2283,8 @@ impl Editor {
         self.table_sorts.follow(&self.doc);
         let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
     }
-    /// `bump_rev` with the undo shadow following the new revision.
-    pub(crate) fn bump_rev_follow_shadow(&mut self) { let prev = self.bump_rev(); self.undo.follow_shadow_rev(prev, self.doc_rev); }
+    /// `bump_rev` while keeping the live-edit undo shadow valid.
+    pub(crate) fn bump_rev_follow_shadow(&mut self) { let _ = self.bump_rev(); }
     /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the written text.
     pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.written_text()); }
     /// Backlink repair (tree-op queue) rewrote the file under unsaved edits: new baseline, file id cleared.
@@ -2297,7 +2306,7 @@ impl Editor {
     /// Only a generated folder index: in any other editor it would drop the draft, so it does nothing.
     pub(crate) fn swap_generated_index_document(&mut self, doc: Document, saved: String) {
         if !self.is_generated_index() { return; }
-        self.doc = doc; self.baseline.rebase_keep_id(saved); self.bump_rev();
+        let _ = self.doc.replace(doc, false); self.baseline.rebase_keep_id(saved); self.bump_rev();
     }
 
     pub(crate) fn apply_proposal_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2404,7 +2413,7 @@ impl Editor {
         }
         self.set_dirty(dirty);
         self.bump_rev();
-        self.undo.init_shadow(&self.doc, self.doc_rev);
+        self.undo.init_shadow(&self.doc, self.doc.edit_rev());
         self.active = None;
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
@@ -2444,6 +2453,7 @@ impl Editor {
         self.places = places;
         self.places_rev = self.doc_rev;
         self.modes.height_dirty.clear_last_visible();
+        self.modes.height_dirty.set_announced_ref_hash(self.doc.ref_defs().hash());
         if let Some(owner_id) = self.modes.folds.owner_id() {
             crate::diagram_view::clear_editor_host_widths(owner_id);
         }
@@ -2628,7 +2638,6 @@ impl Editor {
     pub(crate) fn bump_rev_keep_redo(&mut self) {
         let prev = self.bump_rev();
         self.undo.follow_rev(prev, self.doc_rev);
-        self.undo.follow_shadow_rev(prev, self.doc_rev);
         if let Some((_, _, rev)) = &mut self.node_sel && *rev == prev {
             *rev = self.doc_rev;
         }
@@ -2657,8 +2666,9 @@ impl Editor {
                 .doc
                 .frontmatter_source(&TextPath::top(0))
                 .map(str::to_string);
-            self.doc.set_frontmatter_source(&TextPath::top(0), new_fm.clone());
-            self.undo.sync_block(&self.doc, 0, self.doc_rev);
+            let fm_set = new_fm.clone();
+            self.doc.mutate_if(|d| d.set_frontmatter_source(&TextPath::top(0), fm_set));
+            self.undo.sync_block(&self.doc, 0, self.doc.edit_rev());
             if let Some(old) = old_fm.as_deref() {
                 self.undo.update_frontmatter_snapshots(&self.doc, old, &new_fm);
             }

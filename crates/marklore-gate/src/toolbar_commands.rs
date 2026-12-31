@@ -316,7 +316,7 @@ impl Editor {
         })
     }
 
-    pub(super) fn set_toolbar_heading(
+    pub(crate) fn set_toolbar_heading(
         &mut self,
         level: u8,
         window: &mut Window,
@@ -338,6 +338,9 @@ impl Editor {
                 })
             });
         } else {
+            if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+                return;
+            }
             let (a, b) = self.toolbar_range();
             self.edit_blocks_isolated(
                 a.path.block,
@@ -462,9 +465,12 @@ impl Editor {
     }
 
     fn toggle_toolbar_structure(&mut self, kind: Structure, cx: &mut Context<Self>) {
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return;
+        }
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
-        let Some((start, end)) = self.doc.toggle_structure(&a, &b, kind) else {
+        let Some((start, end)) = self.doc.mutate_opt(|d| d.toggle_structure(&a, &b, kind)) else {
             return;
         };
         let reversed = self.anchor.as_ref().is_some_and(|anchor| anchor == &b);
@@ -489,10 +495,13 @@ impl Editor {
     }
 
     pub(crate) fn insert_toolbar_footnote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return;
+        }
         let target = self.sel().map_or_else(|| self.caret.clone(), |(_, end)| end);
         let snap = self.snapshot();
         let old_len = self.doc.blocks.len();
-        let Some((_, def_ix)) = marklore_core::footnotes::insert_footnote(&mut self.doc, &target) else {
+        let Some((_, def_ix)) = self.doc.mutate_opt(|d| marklore_core::footnotes::insert_footnote(d, &target)) else {
             return;
         };
         self.anchor = None;
@@ -504,9 +513,12 @@ impl Editor {
     }
 
     pub(crate) fn toggle_toolbar_details(&mut self, cx: &mut Context<Self>) {
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return;
+        }
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
-        let Some((caret, lo, old_hi)) = self.doc.wrap_or_lift_details(&a, &b) else {
+        let Some((caret, lo, old_hi)) = self.doc.mutate_opt(|d| d.wrap_or_lift_details(&a, &b)) else {
             return;
         };
         self.anchor = None;
@@ -533,7 +545,7 @@ impl Editor {
             return false;
         };
         self.block_gap = None;
-        self.caret = self.doc.insert_paragraph_beside_block(&beside, after);
+        self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&beside, after));
         self.anchor = None;
         self.active = None;
         true
@@ -547,6 +559,9 @@ impl Editor {
         undo_step: bool,
         cx: &mut Context<Self>,
     ) -> Option<TextPath> {
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return None;
+        }
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
         let (mut lo, mut hi) = (a.path.block, b.path.block + 1);
@@ -562,17 +577,20 @@ impl Editor {
             }
         );
         let placed = if over_note {
-            self.doc.place_over_blocks(a.path.block..b.path.block + 1, block)
+            self.doc.mutate_opt(|d| d.place_over_blocks(a.path.block..b.path.block + 1, block))
         } else {
             let replaced = self.take_selection();
             // The whole note goes with its blocks without text, too.
             if let Some((from, to)) = replaced {
                 (lo, hi) = (lo.min(from), hi.max(to));
             }
-            self.doc.place_toolbar_block(&self.caret, block, split || replaced.is_some())
+            let cur = self.caret.clone();
+            self.doc.mutate_opt(|d| d.place_toolbar_block(&cur, block, split || replaced.is_some()))
         };
         let Some(path) = placed else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
+            let rev = self.doc.edit_rev();
+            let undo = &self.undo;
+            self.doc.mutate(|d| undo.apply_restore_live(d, snap.blocks, snap.ref_defs, rev));
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;
@@ -651,13 +669,16 @@ impl Editor {
     }
 
     pub(super) fn insert_toolbar_link(&mut self, label: &str, dest: &str, cx: &mut Context<Self>) {
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return;
+        }
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
         // Over several blocks, or the whole note, the link goes on the text
         // there and no text is replaced.
         let whole = self.node_selection() == Some(None);
         if whole || a.path != b.path {
-            if marklore_core::rules::set_link_selection(&mut self.doc, &a, &b, dest) {
+            if self.doc.mutate_if(|d| marklore_core::rules::set_link_selection(d, &a, &b, dest)) {
                 self.stored_marks = None;
                 self.push_undo(snap);
                 self.edited_span(a.path.block, b.path.block + 1, cx);
@@ -670,16 +691,19 @@ impl Editor {
         self.fill_block_gap();
         self.take_selection();
         let start = self.caret.clone();
-        self.caret = self.doc.insert_text(&start, label);
+        self.caret = self.doc.mutate(|d| d.insert_text(&start, label));
+        let end_at = self.caret.at;
         if self
             .doc
-            .set_link(&start.path, start.at, self.caret.at, dest, "")
+            .mutate_if(|d| d.set_link(&start.path, start.at, end_at, dest, ""))
         {
             self.reset_toolbar_edit();
             self.push_undo(snap);
             self.edited_span(a.path.block, b.path.block + 1, cx);
         } else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
+            let rev = self.doc.edit_rev();
+            let undo = &self.undo;
+            self.doc.mutate(|d| undo.apply_restore_live(d, snap.blocks, snap.ref_defs, rev));
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;
@@ -697,16 +721,10 @@ impl Editor {
         if self.is_index_view() && !self.is_split_shown() && self.index_row_focused() {
             return;
         }
-        let whole = self.node_selection() == Some(None);
-        if !self.can_format()
-            || self.marked.is_some()
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || self.color_picker.open.is_some()
-            || !self.takes_format(FormatMark::Code)
-        {
+        if !self.enter_edit(crate::editor::EditGate::Format, cx) || !self.takes_format(FormatMark::Code) {
             return;
         }
+        let whole = self.node_selection() == Some(None);
         if self.toggle_format_in_cells(FormatMark::Code, cx) {
             return;
         }
@@ -724,7 +742,7 @@ impl Editor {
             .as_ref()
             .is_none_or(|a| (&a.path, a.at) <= (&self.caret.path, self.caret.at));
         let snap = self.snapshot();
-        if let Some((ns, ne)) = marklore_core::rules::toggle_code_selection(&mut self.doc, &s, &e) {
+        if let Some((ns, ne)) = self.doc.mutate_opt(|d| marklore_core::rules::toggle_code_selection(d, &s, &e)) {
             self.undo.isolated(snap);
             if whole {
                 self.edited_span(s.path.block, e.path.block + 1, cx);

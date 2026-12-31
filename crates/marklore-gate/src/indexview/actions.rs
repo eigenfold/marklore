@@ -58,20 +58,22 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
     cx: &mut Context<Editor>,
 ) {
     let before_len = this_ed.undo.shadow_len();
-    let (lo, old_hi) = this_ed.doc.sync_index_runs_from_text(&next_text);
+    let (lo, old_hi) = this_ed.doc.mutate(|d| d.sync_index_runs_from_text(&next_text));
     this_ed.modes_text_applied(&next_text, cx);
     this_ed.bump_rev();
     let new_len = this_ed.doc.blocks.len();
     let lo = lo.min(before_len).min(new_len);
     let old_hi = old_hi.clamp(lo, before_len);
+    let edit_rev = this_ed.doc.edit_rev();
     if let Some(new_hi) = (old_hi + new_len).checked_sub(before_len).filter(|&nh| nh >= lo && nh <= new_len) {
-        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, this_ed.doc_rev());
+        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, edit_rev);
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
-        this_ed.undo.sync_span(&this_ed.doc, 0, before_len, new_len, this_ed.doc_rev());
-        this_ed.undo.init_shadow(&this_ed.doc, this_ed.doc_rev());
+        this_ed.undo.sync_span(&this_ed.doc, 0, before_len, new_len, edit_rev);
+        this_ed.undo.init_shadow(&this_ed.doc, edit_rev);
         this_ed.note_outline_touch(0, before_len, new_len);
     }
+    this_ed.sync_heights_for_ref_defs();
     this_ed.refresh_dirty(&next_text);
     this_ed.active = None;
     this_ed.places.clear();
