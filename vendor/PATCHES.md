@@ -159,6 +159,11 @@ gpui-fast crates goes with them.
 
 ## gpui-fast 0.1.24 (Apache-2.0, longbridge/gpui-fast)
 
+- `src/fast/layout.rs`, `src/fast/taffy.rs` (marklore): detach a retained
+  child measured as an independent root before a bounds lookup can cache
+  its old ancestors' positions. In-place relayout keeps the parent link.
+  Regression test in `src/fast/tests/layout.rs`.
+
 - `src/elements/list.rs` (`quiet.md` 0007 `list-scroll-estimates`): adds
   `ListState::estimated_scroll_metrics`, `ListState::scroll_to_estimated_offset`,
   and `StateInner::average_item_height` so a scrollbar can size and drag its
