@@ -209,7 +209,7 @@ impl TaffyLayoutEngine {
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
-    pub fn compute_layout(
+    pub(crate) fn compute_subtree_layout(
         &mut self,
         id: LayoutId,
         available_space: Size<AvailableSpace>,
