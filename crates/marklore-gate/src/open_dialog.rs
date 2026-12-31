@@ -261,6 +261,7 @@ pub(crate) fn choose_open(
     let Some(_guard) = OpenDialogGuard::try_acquire() else {
         return Ok(None);
     };
+    assert!(!cfg!(test), "a test opened the system file dialog: {:?}", req.kind);
     std::thread::spawn(move || choose_open_on_sta(owner, &req))
         .join()
         .map_err(|_| t("打开对话框线程异常").to_string())?

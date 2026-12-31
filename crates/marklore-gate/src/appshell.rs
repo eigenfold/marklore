@@ -4472,7 +4472,9 @@ mod tests {
 
         if case == "toolbar-form" {
             let form_b = vcx.update(|_, cx| ed.read(cx).toolbar_form_bounds()).expect("toolbar form bounds");
-            let outside = gpui::point(px(12.0), px(12.0));
+            // On the page: a press on a button beside it would also do what the button does.
+            let page = vcx.update(|_, cx| ed.read(cx).list.viewport_bounds());
+            let outside = gpui::point(page.center().x, page.bottom() - px(20.0));
             assert!(!form_b.contains(&outside), "{case}: outside point");
             vcx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
             vcx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
