@@ -603,6 +603,10 @@ impl Tree {
         Some(path.clone())
     }
 
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     pub(crate) fn is_dragging_or_resizing(&self) -> bool {
         self.drag.is_some() || self.resize.is_some()
     }
@@ -1748,8 +1752,9 @@ impl Shell {
     }
 
     pub(crate) fn tree_drag_end(&mut self, position: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let position = position.filter(|_| !self.has_l3_modal(cx));
         let Some(tree) = self.tree.as_mut() else { return false };
-        let drop = (!self.has_l3_modal(cx)).then(|| position.and_then(|p| tree.drop_at(p))).flatten();
+        let drop = position.and_then(|p| tree.drop_at(p));
         let Some(drag) = tree.end_drag(cx) else { return false };
         self.set_tree_drag_fast(false, cx);
         cx.stop_active_drag(window);
@@ -2702,10 +2707,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
                 && owner
                     .upgrade()
                     .is_some_and(|s| s.read(cx).tree.as_ref().is_some_and(|t| t.drag.is_some()))
-                && owner.update(cx, |s, cx| {
-                    let pos = (!s.has_l3_modal(cx)).then_some(ev.position);
-                    s.tree_drag_end(pos, window, cx)
-                }).unwrap_or(false)
+                && owner.update(cx, |s, cx| s.tree_drag_end(Some(ev.position), window, cx)).unwrap_or(false)
             {
                 cx.stop_propagation();
             }

@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, WeakEntity, Window, actions, div, px};
+use gpui::{AnyElement, App, Bounds, Context, Entity, Focusable, KeyBinding, MouseButton, Pixels, WeakEntity, Window, actions, div, px};
 #[cfg(feature = "shot")]
 use gpui::canvas;
 #[cfg(not(windows))]
@@ -548,7 +548,7 @@ impl Shell {
 
     /// Ends any in-progress tree, tab, split, library-width, or editor drag without committing.
     pub(crate) fn cancel_active_drags_for_modal(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.tree.as_ref().is_some_and(|t| t.drag.is_some()) {
+        if self.tree.as_ref().is_some_and(|t| t.is_dragging()) {
             if let Some(w) = window.as_deref_mut() {
                 self.tree_drag_end(None, w, cx);
             } else if let Some(tree) = self.tree.as_mut() {
@@ -2393,7 +2393,7 @@ impl Shell {
             let w_toast = weak_peek.clone();
             let w_info = weak_peek.clone();
             let w_insert = weak_peek.clone();
-            let w_guides = weak_peek;
+            let w_guides = weak_peek.clone();
             crate::linkpreview::NotePeek::new(
                 style,
                 crate::linkpreview::NotePeekHost {
@@ -4535,7 +4535,7 @@ mod tests {
     #[test]
     fn modal_stack_closing_order_and_focus_restoration() {
         use crate::modes::Mode;
-        use gpui::{Focusable as _, TestAppContext};
+        use gpui::TestAppContext;
 
         let mut cx = TestAppContext::single();
         let (dir, lib, shell, vcx) = make_modal_test_window("stack-focus", &mut cx, |_, lib| {
@@ -4801,14 +4801,14 @@ mod tests {
         vcx.simulate_mouse_down(b_pos, MouseButton::Left, Modifiers::none());
         vcx.simulate_mouse_move(sub_pos, Some(MouseButton::Left), Modifiers::none());
         vcx.run_until_parked();
-        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().drag.is_some()), "drag started before Settings");
+        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().is_dragging()), "drag started before Settings");
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(None, w, cx)));
         vcx.run_until_parked();
         vcx.simulate_mouse_up(sub_pos, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let s = shell.read(cx);
-            assert!(s.tree.as_ref().unwrap().drag.is_none(), "drag cleared");
+            assert!(!s.tree.as_ref().unwrap().is_dragging(), "drag cleared");
             assert!(s.tree_dialog.is_none(), "no move dialog committed");
             assert!(lib.join("b.md").exists(), "file not moved");
         });

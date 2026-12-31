@@ -1713,6 +1713,7 @@ mod render_io {
     #[cfg(feature = "shot")]
     #[test]
     fn settings_modal_blocks_backlinks_hover_preview() {
+        use gpui::{point, px, size};
         let dir = marklore_core::paths::canonical_temp_dir()
             .join(format!("marklore-backlinks-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

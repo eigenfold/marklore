@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Window};
 use marklore_core::i18n::{t, t_plural, tf};
 use marklore_core::treeops::{self, FolderOption, LinkScope, MovePlan, RenamePlan};
 
