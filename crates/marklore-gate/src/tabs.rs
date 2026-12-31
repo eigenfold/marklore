@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EntityId, FocusHandle,
+use gpui::{AnyElement, App, Bounds, Context, Element, ElementId, Entity, EntityId, FocusHandle,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, Pixels, ScrollHandle, SharedString,
     StyleRefinement, Subscription, WeakEntity, Window, canvas, container_query, div, linear_color_stop,
     linear_gradient, point, px};
@@ -18,8 +18,7 @@ use crate::{ctxmenu::OpenContextMenu, editor::Editor, history::NavTarget, icons:
     tabbar_ext::{
         DragSubject, MoveGroupLeft, MoveGroupRight, MoveTabLeft, MoveTabRight, TabActivate,
         TabNavEnd, TabNavHome, TabNavLeft, TabNavRight, TabStripGlide, TabStripNext,
-        TabStripPrev, TabWheelAction, ToggleGroupChip, TopbarActivate, TopbarEscape,
-        classify_tab_wheel, tab_display_name,
+        TabStripPrev, ToggleGroupChip, TopbarActivate, TopbarEscape, tab_display_name,
     }};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1481,48 +1480,23 @@ fn tab_element(
     }.into_any_element()
 }
 
-fn tab_strip_wheel(scroll: ScrollHandle, glide: TabStripGlide, shell_id: EntityId) -> impl IntoElement {
-    let scroll_bounds = scroll.clone();
-    canvas(
-        move |_, window, _| window.insert_hitbox(scroll_bounds.bounds(), gpui::HitboxBehavior::Normal),
-        move |_, hitbox, window, _| {
-            let scroll = scroll;
-            let glide = glide;
-            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
-                    return;
-                }
-                if crate::smooth_scroll::ctrl_wheel_action_at(ev, cx.background_executor().now())
-                    != crate::smooth_scroll::CtrlWheel::Pass
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                let outcome = match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
-                    Some(TabWheelAction::Browse { delta, smooth }) => {
-                        glide.browse(delta, smooth, &scroll, shell_id, window, cx)
-                    }
-                    Some(TabWheelAction::HorizontalDirect { delta }) => {
-                        glide.direct_horizontal(delta, &scroll, shell_id, cx)
-                    }
-                    None => crate::smooth_scroll::WheelOutcome::IGNORED,
-                };
-                if outcome.used {
-                    cx.stop_propagation();
-                }
-            });
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_0()
+/// What the strip's tabs have open over it stays where it was opened, so it
+/// closes when the strip really moves.
+fn tab_strip_moved(shell: &Entity<Shell>) -> crate::smooth_scroll::OnScrollHook {
+    let shell = shell.downgrade();
+    Rc::new(move |window, cx| {
+        let _ = shell.update(cx, |s, cx| {
+            s.hide_tab_preview(None, cx);
+            s.close_tab_menu(true, window, cx);
+        });
+    })
 }
 
 fn browse_button(
     scroll: ScrollHandle,
     glide: TabStripGlide,
-    shell_id: EntityId,
+    strip_id: EntityId,
+    moved: crate::smooth_scroll::OnScrollHook,
     back: bool,
     width: f32,
 ) -> AnyElement {
@@ -1534,6 +1508,7 @@ fn browse_button(
         let enabled = if back { left >= epsilon } else { scroll.max_offset().x - left > epsilon };
         let scroll = scroll.clone();
         let glide = glide.clone();
+        let moved = moved.clone();
         div().id(if back { "tabs-back" } else { "tabs-forward" })
             .size_full().flex().items_center().justify_center().rounded(px(css::BUTTON_RADIUS))
             .child(icons::icon(if back { Icon::ChevronLeft } else { Icon::ChevronRight }, css::NAV_ICON, p.ink))
@@ -1542,7 +1517,7 @@ fn browse_button(
                 .on_click(move |_, window, cx| {
                     let step = f32::from(scroll.bounds().size.width) * css::BROWSE_FRACTION;
                     let delta = if back { -step } else { step };
-                    glide.browse(delta, true, &scroll, shell_id, window, cx);
+                    crate::smooth_scroll::browse_strip(&scroll, &glide, delta, strip_id, &moved, window, cx);
                 }))
     }).w(px(width)).h(px(crate::shell_style::ui_scale().row_h)).flex_none().into_any_element()
 }
@@ -2034,6 +2009,7 @@ impl Render for TabStripView {
         let new_fh = get_topbar_focus(&shell_ent, "new-note", true, cx);
 
         let sh_leave = shell_ent.clone();
+        let moved = tab_strip_moved(&shell_ent);
         let tabs = div().id("note-tabs").flex_initial().min_w_0().h_full().flex().items_center()
             .gap(px(css::GAP)).overflow_hidden().overflow_x_scroll().track_scroll(&tab_scroll)
             .on_hover(move |on: &bool, _, cx| {
@@ -2043,7 +2019,7 @@ impl Render for TabStripView {
                 }
             })
             .children(children)
-            .child(tab_strip_wheel(tab_scroll.clone(), glide.clone(), strip_id));
+            .child(crate::smooth_scroll::wheel_for_strip("tab-strip-wheel", tab_scroll.clone(), glide.clone(), moved.clone()));
         let group_lines_el = (!group_lines.is_empty()).then(|| {
             let tab_scroll = tab_scroll.clone();
             let lines = canvas(
@@ -2115,7 +2091,7 @@ impl Render for TabStripView {
                     .child(crate::winchrome::track_bounds(slot_strip.clone(), |b, bounds| {
                         b.tabs_strip = Some(bounds);
                     })))
-                .when(overflow, |d| d.child(browse_button(tab_scroll.clone(), glide.clone(), strip_id, false, nav)))
+                .when(overflow, |d| d.child(browse_button(tab_scroll.clone(), glide.clone(), strip_id, moved.clone(), false, nav)))
                 .child(div().flex_none().when(visible_count > 0, |d| d.ml(px(css::GAP))).child(new_btn))
                 .child(
                     div()
@@ -2141,7 +2117,7 @@ impl Render for TabStripView {
                         })),
                 )
                 .when(overflow, |d| d.child(div().absolute().left_0().top_0().h_full().flex().items_center()
-                    .child(browse_button(tab_scroll, glide, strip_id, true, nav))))
+                    .child(browse_button(tab_scroll, glide, strip_id, moved, true, nav))))
         })
         .size_full()
         .into_any_element()

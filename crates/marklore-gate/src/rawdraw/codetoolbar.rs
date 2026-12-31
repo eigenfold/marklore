@@ -33,6 +33,7 @@ use crate::quoteedit::CodeClip;
 use crate::rawdraw::hscroll::{BarSizes, HScrollbar, ScrollBox, bar_sizes};
 use crate::settings::ReadingStyle;
 use crate::shell_style::{elevation, mono_font, space, ui_font};
+use crate::smooth_scroll::scroll_sideways;
 use crate::textblock::{
     CodeSpan, Formulas, Line, TextBlock, TextStyle, UNWRAPPED_W, layout_read_only_at,
 };
@@ -1681,17 +1682,8 @@ fn fold_unwrapped_body_anim(
     code_ink: Hsla,
     bar: BarSizes,
 ) -> AnyElement {
-    let scroll_el = div()
-        .id((state_id.clone(), "scroll"))
-        .w_full()
-        .flex()
-        .flex_row()
-        .overflow_hidden()
-        .overflow_x_scroll()
-        .restrict_scroll_to_axis()
-        .track_scroll(&hscroll)
-        .child(inner)
-        .into_any_element();
+    let scroll_el = div().id((state_id.clone(), "scroll")).w_full().flex().flex_row();
+    let scroll_el = scroll_sideways(scroll_el, &hscroll).child(inner).into_any_element();
     let clip = crate::motion::FoldClip::new_opaque(owner, key, frame, scroll_el);
     div()
         .relative()
@@ -1752,16 +1744,8 @@ fn fold_unwrapped_body(
         .relative()
         .w_full()
         .child(
-            div()
-                .id((state_id.clone(), "scroll"))
-                .w_full()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
+            scroll_sideways(div().id((state_id.clone(), "scroll")).w_full().flex().flex_row(), &hscroll)
                 .when(is_collapsed, |d| d.max_h(px(max_fold_h)))
-                .track_scroll(&hscroll)
                 .child(inner),
         )
         .when(is_collapsed, |d| d.child(fold_fade_overlay(fold_fade_h, code_paper)))
@@ -2252,16 +2236,8 @@ pub(crate) fn diagram_hscroll_frame(
         .w_full()
         .min_w_0()
         .child(
-            div()
-                .id(scroll_id.clone())
-                .w_full()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
+            scroll_sideways(div().id(scroll_id.clone()).w_full().flex().flex_row(), &hscroll)
                 .pb(px(bar.lane))
-                .track_scroll(&hscroll)
                 .child(child),
         )
         .child(

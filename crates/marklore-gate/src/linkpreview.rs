@@ -166,7 +166,7 @@ pub struct PreviewLoaded {
     pub(super) estimated_inner_w: Cell<f32>,
     pub(super) estimated_viewport_h: Cell<f32>,
     pub(super) last_estimated_visible: Cell<Option<usize>>,
-    pub(super) height_dirty: RefCell<self::folds::PreviewHeightDirty>,
+    height_dirty: RefCell<self::folds::PreviewHeightDirty>,
     pub prop_unfolded: bool,
     pub prop_more_open: bool,
     pub target_block: Option<usize>,
@@ -2075,22 +2075,32 @@ impl NotePeek {
         self.focus_card(window, cx)
     }
 
-    pub(crate) fn end_selection_drag(&mut self) -> bool {
+    /// The one end of a drag over the card's text; whether there was one.
+    /// `released` is where the button was let go, `None` when something else
+    /// ended the drag. The last place of the pointer counts although no frame
+    /// has shown it yet. A link pressed waits on for the card to open it only
+    /// when let go on the card's text.
+    pub(crate) fn end_selection_drag(&mut self, released: Option<Point<Pixels>>) -> bool {
         let Some(loaded) = &self.loaded else {
             return false;
         };
-        let had_frames = loaded.drag_frames.replace(0) > 0;
-        let had_drag = loaded
-            .selection
-            .borrow_mut()
-            .as_mut()
-            .is_some_and(|s| std::mem::replace(&mut s.dragging, false));
-        if had_frames || had_drag {
-            *loaded.pending_link_click.borrow_mut() = None;
-            true
-        } else {
-            false
+        let on_text = released.filter(|at| self.body_bounds.get().is_some_and(|b| b.contains(at)));
+        let unseen = loaded.drag_frames.replace(0) > 0;
+        let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+        if !unseen && !dragging {
+            return false;
         }
+        let last = on_text.unwrap_or_else(|| loaded.drag_pos.get());
+        if unseen || last != loaded.drag_pos.get() {
+            loaded.drag_selection_to(last);
+        }
+        if let Some(s) = loaded.selection.borrow_mut().as_mut() {
+            s.dragging = false;
+        }
+        if on_text.is_none() {
+            *loaded.pending_link_click.borrow_mut() = None;
+        }
+        true
     }
 
     pub(super) fn ensure_drag_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2101,7 +2111,7 @@ impl NotePeek {
                 window,
                 cx,
                 |pk, _, cx| {
-                    let stopped = pk.end_selection_drag();
+                    let stopped = pk.end_selection_drag(None);
                     if stopped {
                         pk.notify_card_view(cx);
                     }
@@ -2123,7 +2133,7 @@ impl NotePeek {
             return;
         }
         self.close_ctx_menu(cx);
-        crate::smooth_scroll::note_view_scroll(self.card_view_id());
+        crate::smooth_scroll::note_view_scroll(self.card_view_id(), cx);
         if let Err(e) = crate::settings::save_preview_size(&self.host.settings_path, next) {
             (self.host.on_toast)(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }
