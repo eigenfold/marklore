@@ -572,21 +572,11 @@ pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
                 && !pk.read(cx).contains_pointer(ev.position)
             {
                 let (hovered_list, active_list) = pk.read(cx).contents_list_ids();
-                if hovered_list.is_some() || active_list.is_some() {
-                    let h_snap = hovered_list.map(|id| (id, crate::smooth_scroll::view_scroll_epoch(id)));
-                    let a_snap = active_list
-                        .filter(|id| Some(*id) != hovered_list)
-                        .map(|id| (id, crate::smooth_scroll::view_scroll_epoch(id)));
+                let active_list = active_list.filter(|id| Some(*id) != hovered_list);
+                for id in [hovered_list, active_list].into_iter().flatten() {
                     let pk = pk.downgrade();
-                    window.defer(cx, move |_, cx| {
-                        let Some(pk) = pk.upgrade() else {
-                            return;
-                        };
-                        for (id, before) in [h_snap, a_snap].into_iter().flatten() {
-                            if crate::smooth_scroll::view_scroll_epoch(id) != before {
-                                pk.update(cx, |p, cx| p.close_contents(Some(id), cx));
-                            }
-                        }
+                    crate::smooth_scroll::after_own_move(id, window, cx, move |_, cx| {
+                        let _ = pk.update(cx, |p, cx| p.close_contents(Some(id), cx));
                     });
                 }
             }

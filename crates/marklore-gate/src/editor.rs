@@ -1843,7 +1843,7 @@ impl Editor {
     /// let go, or the note ends.
     pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
-            if self.stop_drag() {
+            if self.finish_drag(cx) {
                 cx.notify();
             }
             return;
@@ -2760,16 +2760,14 @@ impl Editor {
     }
 
     /// Scrolled by hand: an outline entry clicked is no longer kept marked
-    /// (Electron `outline.release`), and the place read decides again.
+    /// (Electron `outline.release`), and the place read decides again. Comes
+    /// after the movement; what would pull the page back ended before it
+    /// (`end_navigation_before_scroll`).
     pub(crate) fn note_manual_scroll(&mut self, cx: &mut Context<Self>) {
         self.pending_index_scroll = None;
         self.last_spy_sent = None;
         self.zoom_pin = None;
         self.clear_reading_pin();
-        let had_reveal = self.drag_state_mut().reveal.cancel();
-        if had_reveal || self.smooth_scroll.has_reveal_id() {
-            self.smooth_scroll.cancel();
-        }
         self.drag.pending_pin = None;
         if self.dragging {
             self.drag.pending_drag_sample = self.drag.last_pos;

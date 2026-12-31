@@ -2772,6 +2772,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(body(vcx).is_some(), "the diagram is drawn again");
         ed.update(vcx, |e, cx| {
+            e.end_navigation_before_scroll();
             e.note_manual_scroll(cx);
             e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
             cx.notify();

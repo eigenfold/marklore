@@ -396,14 +396,14 @@ impl gpui::Render for ScrollbarView {
                         // As a move back to this point will count it.
                         let thumb = g.under(ev.position.y, bounds);
                         if on_thumb {
-                            smooth.note_editor_manual_scroll(cx);
+                            smooth.taken_by_hand(cx);
                             smooth.hold_thumb(thumb);
                             sb.held.set(Some(Grab { glide: smooth.generation(), ..g }));
                             cx.notify(view_id);
                         } else {
                             // The press names a place in the whole page, so the
                             // page counts from where it is in the whole.
-                            smooth.note_editor_manual_scroll(cx);
+                            smooth.taken_by_hand(cx);
                             let (offset, content, view) = estimated_metrics(&list);
                             smooth.hold_track(
                                 thumb,
@@ -538,17 +538,19 @@ fn thumb_step(
         f32::from(content),
         f32::from(view),
     );
-    let h_target = (track * (view / content)).max(px(MIN_H)).min(track);
+    // A track shorter than the least thumb is all thumb.
+    let min_h = px(MIN_H).min(track);
+    let h_target = (track * (view / content)).max(min_h);
     let h = match prev {
         Some((_, prev_y, prev_h, prev_track))
             if (f32::from(prev_track) - f32::from(track)).abs() <= 0.5 =>
         {
             if delta > px(0.0) && f > 0.0 && (track - h_target) * f < prev_y {
-                (track - prev_y / f).clamp(px(MIN_H), h_target)
+                (track - prev_y / f).clamp(min_h, h_target)
             } else if delta < px(0.0) && f > 0.0 && (track - h_target) * f > prev_y {
                 (track - prev_y / f).clamp(h_target, track)
             } else if delta == px(0.0) {
-                prev_h.clamp(px(MIN_H), track)
+                prev_h.clamp(min_h, track)
             } else {
                 h_target
             }
@@ -788,6 +790,21 @@ mod tests {
         let (y, _, f) = thumb_step(prev, -offset, px(0.0), content, view, track, None).unwrap();
         assert_eq!(f, 0.0);
         assert_eq!(y, px(0.0));
+    }
+
+    #[test]
+    fn a_track_lower_than_the_least_thumb_is_all_thumb() {
+        let (view, track) = (px(24.0), px(20.0));
+        let mut prev = None;
+        for offset in [px(0.0), px(300.0), px(150.0), px(976.0), px(0.0)] {
+            let (y, h, f) = thumb_step(prev, -offset, px(976.0), px(1_000.0), view, track, None).unwrap();
+            assert_eq!((y, h), (px(0.0), track));
+            prev = Some((f, y, h, track));
+        }
+        // And one that was drawn on a longer track.
+        let tall = Some((0.5, px(100.0), px(40.0), px(240.0)));
+        let (y, h, _) = thumb_step(tall, px(-500.0), px(976.0), px(1_000.0), view, track, None).unwrap();
+        assert_eq!((y, h), (px(0.0), track));
     }
 
     #[test]

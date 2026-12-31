@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, KeyBinding,
-    MouseButton, Pixels, Point, ScrollDelta, ScrollHandle, SharedString, Size, StyleRefinement,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding,
+    MouseButton, Pixels, Point, ScrollDelta, SharedString, Size, StyleRefinement,
     Subscription, Window, actions, div, point, px, size,
 };
 use marklore_core::i18n::{t, tf};
@@ -461,7 +461,6 @@ const TAB_GLIDE_TAU_MS: f64 = 65.0;
 const TAB_GLIDE_NOTCH_PX: f32 = 40.0;
 const TAB_GLIDE_SNAP_PX: f64 = 1.0;
 const TAB_GLIDE_MIN_STEP_PX: f64 = 1.0;
-const TAB_GLIDE_LINE_PX: f32 = 100.0 / 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TabWheelAction {
@@ -475,7 +474,7 @@ pub(crate) enum TabWheelAction {
 /// stops any active glide and moves directly. A notch of a whole screen moves
 /// by `strip_w`.
 pub(crate) fn classify_tab_wheel(delta: ScrollDelta, strip_w: Pixels) -> Option<TabWheelAction> {
-    let pd = crate::smooth_scroll::wheel_px(delta, px(TAB_GLIDE_LINE_PX), gpui::size(strip_w, strip_w));
+    let pd = crate::smooth_scroll::wheel_px(delta, px(crate::smooth_scroll::WHEEL_LINE_PX), gpui::size(strip_w, strip_w));
     let (dx, dy) = (f32::from(pd.x), f32::from(pd.y));
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return None;
@@ -510,6 +509,10 @@ struct TabGlideStepper {
     scheduled: bool,
     last_placed: Option<f32>,
     last_active_tab: Option<TabId>,
+    /// Counts the glide among the touchpad's while it runs.
+    touchpad: Option<crate::smooth_scroll::TouchpadGlideGuard>,
+    /// `smooth_scroll::glides_ended` when the glide was last aimed.
+    born: u64,
 }
 
 impl TabGlideStepper {
@@ -517,6 +520,7 @@ impl TabGlideStepper {
         self.target = None;
         self.last = None;
         self.last_placed = None;
+        self.touchpad = None;
     }
 
     fn retarget(&mut self, cur_left: f64, max_x: f64, delta: f64) -> f64 {
@@ -550,7 +554,9 @@ impl TabGlideStepper {
     }
 }
 
-/// Frame-driven tab strip scroll glide owned by `TabExtraState`.
+/// The tab strip's glide, owned by `TabExtraState`: how it goes, a frame at a
+/// time. What scrolls the strip by it, and who hears of that, is
+/// `smooth_scroll.rs`'s, as for every other surface.
 #[derive(Clone, Default)]
 pub struct TabStripGlide {
     inner: Rc<RefCell<TabGlideStepper>>,
@@ -574,144 +580,69 @@ impl TabStripGlide {
         }
     }
 
-    pub(crate) fn browse(
-        &self,
-        delta: f32,
-        smooth: bool,
-        scroll: &ScrollHandle,
-        view_id: EntityId,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> crate::smooth_scroll::WheelOutcome {
-        if !delta.is_finite() || delta == 0.0 {
-            return crate::smooth_scroll::WheelOutcome::IGNORED;
-        }
-        let cur = scroll.offset();
-        let max_x = f32::from(scroll.max_offset().x).max(0.0);
-        let cur_left = (-f32::from(cur.x)).clamp(0.0, max_x);
-        let instant = !smooth || tab_glide_instant(cx);
+    /// Whether a glide is under way with the strip at `left` of `max_x`. One ends
+    /// when something else moved the strip, or the window was hidden meanwhile.
+    pub(crate) fn follow(&self, left: f32, max_x: f32) -> bool {
         let mut s = self.inner.borrow_mut();
-        if s.target.is_some()
-            && s.last_placed.is_some_and(|placed| {
-                crate::smooth_scroll::external_scroll_changed(cur_left, placed.clamp(0.0, max_x))
-            })
-        {
+        let moved_away = s.last_placed.is_some_and(|placed| {
+            crate::smooth_scroll::external_scroll_changed(left, placed.clamp(0.0, max_x))
+        });
+        if s.target.is_some() && (moved_away || s.born != crate::smooth_scroll::glides_ended()) {
             s.stop();
         }
-        let was_active = s.target.is_some();
-        let target = s.retarget(f64::from(cur_left), f64::from(max_x), f64::from(delta)) as f32;
+        s.target.is_some()
+    }
+
+    /// Ends the glide and gives where `delta` px more bring the strip at once.
+    pub(crate) fn place(&self, left: f32, max_x: f32, delta: f32) -> f32 {
+        let mut s = self.inner.borrow_mut();
+        let next = s.retarget(f64::from(left), f64::from(max_x), f64::from(delta)) as f32;
+        s.stop();
+        next
+    }
+
+    /// Starts a glide, or sends the one under way `delta` px further; false when
+    /// there is nowhere to go. `touchpad` counts it among the touchpad's glides.
+    pub(crate) fn aim(&self, left: f32, max_x: f32, delta: f32, touchpad: bool) -> bool {
+        let mut s = self.inner.borrow_mut();
+        let target = s.retarget(f64::from(left), f64::from(max_x), f64::from(delta)) as f32;
+        if (target - left).abs() < 1e-4 {
+            s.stop();
+            return false;
+        }
+        s.last_placed = Some(left);
+        s.born = crate::smooth_scroll::glides_ended();
+        s.touchpad = touchpad.then(crate::smooth_scroll::TouchpadGlideGuard::acquire);
+        true
+    }
+
+    /// Whether the caller has to ask for the next frame; it is asked for once.
+    pub(crate) fn wants_frame(&self) -> bool {
+        !std::mem::replace(&mut self.inner.borrow_mut().scheduled, true)
+    }
+
+    /// The asked frame has come: where it puts the strip, and whether the glide
+    /// goes on. `None`: no glide is under way any more.
+    pub(crate) fn frame(&self, left: f32, max_x: f32, instant: bool) -> Option<(f32, bool)> {
+        self.inner.borrow_mut().scheduled = false;
+        if !self.follow(left, max_x) {
+            return None;
+        }
         if instant {
-            s.stop();
-            drop(s);
-            if (target - cur_left).abs() > 1e-4 {
-                scroll.set_offset(point(px(-target), cur.y));
-                crate::smooth_scroll::note_view_scroll(view_id);
-                cx.notify(view_id);
-                return crate::smooth_scroll::WheelOutcome::MOVED;
-            }
-            return if was_active {
-                crate::smooth_scroll::WheelOutcome::USED_ONLY
-            } else {
-                crate::smooth_scroll::WheelOutcome::IGNORED
-            };
+            return Some((self.place(left, max_x, 0.0), false));
         }
-        if (target - cur_left).abs() < 1e-4 {
-            s.stop();
-            return if was_active {
-                crate::smooth_scroll::WheelOutcome::USED_ONLY
-            } else {
-                crate::smooth_scroll::WheelOutcome::IGNORED
-            };
-        }
-        s.last_placed = Some(cur_left);
-        if !s.scheduled {
-            s.scheduled = true;
-            drop(s);
-            let me = self.clone();
-            let scroll = scroll.clone();
-            window.on_next_frame(move |window, cx| me.tick(scroll, view_id, window, cx));
-        }
-        crate::smooth_scroll::note_view_scroll(view_id);
-        crate::smooth_scroll::WheelOutcome::MOVED
-    }
-
-    pub(crate) fn direct_horizontal(
-        &self,
-        delta: f32,
-        scroll: &ScrollHandle,
-        view_id: EntityId,
-        cx: &mut App,
-    ) -> crate::smooth_scroll::WheelOutcome {
-        let was_active = self.inner.borrow().target.is_some();
-        self.stop();
-        if !delta.is_finite() || delta == 0.0 {
-            return if was_active {
-                crate::smooth_scroll::WheelOutcome::USED_ONLY
-            } else {
-                crate::smooth_scroll::WheelOutcome::IGNORED
-            };
-        }
-        let cur = scroll.offset();
-        let max_x = f32::from(scroll.max_offset().x).max(0.0);
-        let cur_left = (-f32::from(cur.x)).clamp(0.0, max_x);
-        let next_left = (cur_left + delta).clamp(0.0, max_x);
-        if (next_left - cur_left).abs() > 1e-4 {
-            scroll.set_offset(point(px(-next_left), cur.y));
-            crate::smooth_scroll::note_view_scroll(view_id);
-            cx.notify(view_id);
-            crate::smooth_scroll::WheelOutcome::MOVED
-        } else if was_active {
-            crate::smooth_scroll::WheelOutcome::USED_ONLY
-        } else {
-            crate::smooth_scroll::WheelOutcome::IGNORED
-        }
-    }
-
-    fn tick(&self, scroll: ScrollHandle, view_id: EntityId, window: &mut Window, cx: &mut App) {
-        let cur = scroll.offset();
-        let max_x = f32::from(scroll.max_offset().x).max(0.0);
-        let cur_left = (-f32::from(cur.x)).clamp(0.0, max_x);
         let mut s = self.inner.borrow_mut();
-        s.scheduled = false;
-        if s.target.is_none() {
-            return;
+        let dt = crate::smooth_scroll::frame_step_dt(
+            &mut s.last,
+            Instant::now(),
+            crate::smooth_scroll::refresh_period_ms(),
+        );
+        let (next, more) = s.step(f64::from(left), f64::from(max_x), dt);
+        let next = (next as f32).clamp(0.0, max_x);
+        if more {
+            s.last_placed = Some(next);
         }
-        if s.last_placed.is_some_and(|placed| {
-            crate::smooth_scroll::external_scroll_changed(cur_left, placed.clamp(0.0, max_x))
-        }) {
-            s.stop();
-            return;
-        }
-        let (next_left, schedule) = if tab_glide_instant(cx) {
-            let target = s
-                .target
-                .unwrap_or(f64::from(cur_left))
-                .clamp(0.0, f64::from(max_x)) as f32;
-            s.stop();
-            (target, false)
-        } else {
-            let dt = crate::smooth_scroll::frame_step_dt(
-                &mut s.last,
-                Instant::now(),
-                crate::smooth_scroll::refresh_period_ms(),
-            );
-            let (next, anim) = s.step(f64::from(cur_left), f64::from(max_x), dt);
-            let next_f32 = (next as f32).clamp(0.0, max_x);
-            if anim {
-                s.last_placed = Some(next_f32);
-                s.scheduled = true;
-            }
-            (next_f32, anim)
-        };
-        drop(s);
-        if (next_left - cur_left).abs() > 1e-4 {
-            scroll.set_offset(point(px(-next_left), cur.y));
-            cx.notify(view_id);
-        }
-        if schedule {
-            let me = self.clone();
-            window.on_next_frame(move |window, cx| me.tick(scroll, view_id, window, cx));
-        }
+        Some((next, more))
     }
 }
 

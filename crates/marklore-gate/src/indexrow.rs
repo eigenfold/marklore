@@ -467,6 +467,7 @@ impl HierarchyList {
         &self,
         el: Stateful<Div>,
         smooth_id: &'static str,
+        on_scroll: Option<crate::smooth_scroll::OnScrollHook>,
         mut render_row: impl FnMut(usize, &HierarchyRow) -> AnyElement,
         tail: impl IntoIterator<Item = AnyElement>,
     ) -> Stateful<Div> {
@@ -478,7 +479,7 @@ impl HierarchyList {
             .track_scroll(&scroll)
             .children(self.rows.iter().enumerate().map(|(ix, row)| render_row(ix, row)))
             .children(tail)
-            .child(crate::smooth_scroll::wheel_for_handle(smooth_id, scroll, None))
+            .child(crate::smooth_scroll::wheel_for_handle(smooth_id, scroll, on_scroll))
     }
 
     pub(crate) fn render_fixed_well(
@@ -494,6 +495,7 @@ impl HierarchyList {
         self.mount_fixed(
             well,
             smooth_id,
+            None,
             |ix, row| {
                 let body = render_row(ix, row);
                 if row.depth == 0 { body } else { div().w_full().pl(px(indent_px(row.depth))).child(body).into_any_element() }

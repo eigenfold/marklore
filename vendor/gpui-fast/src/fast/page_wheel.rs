@@ -1,5 +1,36 @@
 // Modified by Longbridge for gpui-fast.
-use crate::{Overflow, PathHash, Pixels, Point, ScrollDelta, Size, Window, point, px};
+use crate::{
+    App, Overflow, PathHash, Pixels, Point, ScrollDelta, ScrollEvent, Size, Window, point, px,
+};
+use std::rc::Rc;
+
+type WheelHandler = dyn Fn(&ScrollEvent, &mut Window, &mut App);
+
+/// marklore: who moves an element on a wheel in place of the element itself
+/// (`ScrollHandle::own_wheel`, `ListState::own_wheel`).
+#[derive(Clone, Default)]
+pub(crate) struct WheelOwner(Option<Rc<WheelHandler>>);
+
+impl WheelOwner {
+    pub(crate) fn new(handler: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static) -> Self {
+        Self(Some(Rc::new(handler)))
+    }
+
+    /// Hands `event` to the owner; false when the element has none.
+    pub(crate) fn take(&self, event: &ScrollEvent, window: &mut Window, cx: &mut App) -> bool {
+        let Some(handler) = &self.0 else {
+            return false;
+        };
+        handler(event, window, cx);
+        true
+    }
+}
+
+impl std::fmt::Debug for WheelOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WheelOwner").field(&self.0.is_some()).finish()
+    }
+}
 
 impl ScrollDelta {
     /// Converts this scroll delta into pixels for the target scroll viewport.

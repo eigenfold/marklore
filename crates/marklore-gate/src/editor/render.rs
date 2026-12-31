@@ -1017,8 +1017,9 @@ impl Editor {
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
     }
-    /// Ends older navigation before a new manual wheel scroll starts, so
-    /// `note_manual_scroll` afterwards never cancels the new glide.
+    /// Ends every older jump, waiting or already gliding, before a hand moves
+    /// the page. The wheel and the scroll bar come here through
+    /// [`crate::smooth_scroll::SmoothScroller::end_jumps`].
     pub(crate) fn end_navigation_before_scroll(&mut self) -> bool {
         let had_pending = self.pending_index_scroll.take().is_some();
         self.zoom_pin = None;
@@ -1160,12 +1161,12 @@ impl Editor {
         match kind {
             ViewportChange::PageScroll => {}
             ViewportChange::PageLayout => {
-                crate::smooth_scroll::note_view_scroll(cx.entity_id());
+                crate::smooth_scroll::note_view_scroll(cx.entity_id(), cx);
             }
             ViewportChange::SharedTextSize => {
-                crate::smooth_scroll::note_view_scroll(cx.entity_id());
-                if let Some(src) = &self.modes.source {
-                    crate::smooth_scroll::note_view_scroll(src.entity_id());
+                crate::smooth_scroll::note_view_scroll(cx.entity_id(), cx);
+                if let Some(src) = self.modes.source.as_ref().map(|s| s.entity_id()) {
+                    crate::smooth_scroll::note_view_scroll(src, cx);
                 }
             }
         }
@@ -1275,7 +1276,7 @@ impl Render for Editor {
                 window,
                 cx,
                 |e, _, cx| {
-                    let stopped = e.stop_drag();
+                    let stopped = e.finish_drag(cx);
                     if stopped {
                         cx.notify();
                     }
@@ -1721,6 +1722,7 @@ impl Render for Editor {
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
                                     if !e.paint_is_stale(e.doc_rev()) {
+                                        e.end_navigation_before_scroll();
                                         e.note_manual_scroll(cx);
                                     }
                                 });
@@ -1836,18 +1838,23 @@ impl Render for Editor {
                                     // Wheel notches glide on the spring; touchpad
                                     // input is smoothed to an even pace per frame
                                     // (Electron's setting 触控板、滚轮与滚动条).
-                                    if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
+                                    let smooth = zoomer.read(cx).smooth_scroll.clone();
+                                    if let Some(outcome) = smooth.wheel(ev.delta, view.size, window, cx) {
                                         cx.stop_propagation();
-                                        zoomer.update(cx, |e, _| {
-                                            e.end_navigation_before_scroll();
-                                        });
-                                        let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                        if smooth.scroll_wheel(delta, motion, window, cx).moved {
+                                        if outcome.moved {
                                             zoomer.update(cx, |e, cx| {
                                                 e.note_manual_scroll(cx);
                                                 e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
                                             });
                                         }
+                                    } else {
+                                        // Sideways: for a wide table or code block under the pointer.
+                                        let page = zoomer.downgrade();
+                                        crate::smooth_scroll::after_own_move(zoomer.entity_id(), window, cx, move |window, cx| {
+                                            let _ = page.update(cx, |e, cx| {
+                                                e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
+                                            });
+                                        });
                                     }
                                 }
                             }

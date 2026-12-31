@@ -1961,6 +1961,15 @@ impl Editor {
         }
     }
 
+    /// The list really moved: the card of the row that was under the pointer
+    /// goes, unless it is pinned.
+    fn on_backlinks_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.stop_backlinks_wait();
+        if let Some(pk) = self.note_peek().cloned() {
+            pk.update(cx, |p, cx| p.is_backlink_active() && p.dismiss(false, None, cx));
+        }
+    }
+
     pub(crate) fn on_backlinks_pointer_move(
         &mut self,
         pos: Point<Pixels>,
@@ -2316,7 +2325,7 @@ impl Editor {
         }
         let bl_wait_ed = cx.weak_entity();
         let on_bl_scroll: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |_, cx| {
-            let _ = bl_wait_ed.update(cx, |e, _| e.stop_backlinks_wait());
+            let _ = bl_wait_ed.update(cx, |e, cx| e.on_backlinks_scrolled(cx));
         });
         list = list.child(crate::smooth_scroll::wheel_for_handle(
             "backlinks-list-smooth",

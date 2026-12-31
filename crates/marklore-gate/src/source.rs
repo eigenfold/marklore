@@ -532,6 +532,8 @@ pub struct SourceView {
     edge_drag: Option<Point<Pixels>>,
     edge_frame: bool,
     edge_track: crate::find::input_drag::ListEdgeTrack,
+    /// The caret, or `find_reveal`, is still to be brought into view, or with
+    /// `reveal_center` into the middle.
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -569,7 +571,12 @@ impl SourceView {
     pub fn new(editor: WeakEntity<Editor>, text: String, shared: Rc<RefCell<String>>, style: TextStyle, read_only: bool, plain_text: bool, cx: &mut Context<Self>) -> SourceView {
         let buf = Buffer::with_shared(text, shared.clone());
         let list = ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW));
-        let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(list.clone(), cx.entity_id()));
+        let this = cx.weak_entity();
+        let smooth = Rc::new(
+            crate::smooth_scroll::SmoothScroller::for_view(list.clone(), cx.entity_id()).ending_jumps_with(move |cx| {
+                let _ = this.update(cx, |v, _| v.forget_reveal());
+            }),
+        );
         SourceView {
             editor,
             read_only,
@@ -1428,18 +1435,14 @@ impl SourceView {
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
-            self.flush_drag(cx);
-            self.end_drag();
+            self.finish_drag(cx);
             return;
         }
         if ev.position == self.drag_pos {
             return;
         }
         self.drag_pos = ev.position;
-        self.reveal = false;
-        self.reveal_center = false;
-        self.reveal_tries = 0;
-        self.find_reveal = None;
+        self.forget_reveal();
         let before_keys = self.pending_drag.take().map(|(_, _, keys)| keys)
             .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag, window, cx));
         self.pending_drag = Some((self.rev, ev.position, before_keys));
@@ -1538,6 +1541,21 @@ impl SourceView {
         self.end_drag();
     }
 
+    /// What was to be brought into view no longer is.
+    fn forget_reveal(&mut self) {
+        self.reveal = false;
+        self.reveal_center = false;
+        self.reveal_tries = 0;
+        self.find_reveal = None;
+    }
+
+    /// Ends a held selection without a release (`Editor::finish_drag`): the last
+    /// place of the pointer counts although no frame has shown it yet.
+    pub(crate) fn finish_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_drag(cx);
+        self.end_drag()
+    }
+
     /// Lets go of a held selection and its edge scroll; what is selected stays.
     pub(crate) fn end_drag(&mut self) -> bool {
         let was = self.dragging || self.pending_drag.is_some() || self.edge_drag.is_some();
@@ -1606,10 +1624,7 @@ impl SourceView {
     /// The selection's end to the pointer; past the top or bottom edge, to the
     /// line shown there. While the page scrolls at an edge, only that moves it.
     fn drag_to(&mut self, mut pos: Point<Pixels>, cx: &mut Context<Self>) {
-        self.reveal = false;
-        self.reveal_center = false;
-        self.reveal_tries = 0;
-        self.find_reveal = None;
+        self.forget_reveal();
         let view = self.list.viewport_bounds();
         if view.size.height > px(0.0) {
             let top = (view.top() + self.toolbar_cover).min(view.bottom());
@@ -1916,16 +1931,11 @@ impl SourceView {
                             window.request_animation_frame();
                             return;
                         }
-                        self.reveal = false;
-                        self.reveal_center = false;
-                        self.reveal_tries = 0;
-                        self.find_reveal = None;
+                        self.forget_reveal();
                     } else {
-                        self.reveal = false;
-                        self.reveal_center = false;
-                        self.reveal_tries = 0;
                         // A match stepped to stays in view: a glide would carry it out.
-                        let found = self.find_reveal.take().is_some();
+                        let found = self.find_reveal.is_some();
+                        self.forget_reveal();
                         let margin = look.line_h * MARGIN_LINES;
                         let shift = crate::smooth_scroll::bring_into_view_shift(
                             word_top,
@@ -1949,17 +1959,12 @@ impl SourceView {
                     self.list.scroll_to_reveal_item(line);
                     window.request_animation_frame();
                 }
-                None => {
-                    self.reveal = false;
-                    self.reveal_center = false;
-                    self.reveal_tries = 0;
-                    self.find_reveal = None;
-                }
+                None => self.forget_reveal(),
             }
         }
         if self.dragging
             && self.edge_drag.is_none()
-            && let Some(pos) = self.edge_track.resume_if_grown(&self.list, self.drag_viewport())
+            && let Some(pos) = self.edge_track.resume_if_room(&self.list, self.drag_viewport())
         {
             self.edge_drag = Some(pos);
             self.edge_scroll(0.0, window, cx);
@@ -2095,7 +2100,7 @@ impl Render for SourceView {
                 window,
                 cx,
                 |v, _, cx| {
-                    let stopped = v.end_drag();
+                    let stopped = v.finish_drag(cx);
                     if stopped {
                         cx.notify();
                     }

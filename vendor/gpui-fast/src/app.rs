@@ -2995,6 +2995,17 @@ impl App {
         )
     }
 
+    /// marklore: `observe_release` for a caller that knows the entity by its id
+    /// alone, as a paint or event closure knows its view.
+    pub fn on_entity_release(
+        &self,
+        entity_id: EntityId,
+        on_release: impl FnOnce(&mut App) + 'static,
+    ) -> Subscription {
+        self.release_listeners
+            .insert(entity_id, Box::new(move |_, cx| on_release(cx)))
+    }
+
     /// Observe the release of a entity. The callback is invoked after the entity
     /// has no more strong references but before it has been dropped.
     pub fn observe_release_in<T>(
