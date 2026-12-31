@@ -1081,7 +1081,7 @@ mod suite {
                     stream.reported_bytes(),
                     raw_len + 60 * std::mem::size_of::<std::time::Duration>() + 640 * 360 * 4
                 );
-                assert_eq!(stream.working_bytes(), 640 * 360 * 4);
+                assert_eq!(stream.working_bytes(), 0, "no placement, no canvas");
                 assert!(stream.reported_bytes() <= DECODED_BUDGET_BYTES);
             }
             _ => panic!("expected streaming animated gif"),
@@ -1399,7 +1399,6 @@ mod suite {
         assert!(!store.set_defer_svg_raster(false));
     }
 
-    #[cfg(feature = "shot")]
     const DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     #[cfg(feature = "shot")]
@@ -1425,7 +1424,7 @@ mod suite {
     }
 
     fn check_later_frame(stream: &Arc<GifAnimStream>, index: usize, w: i32, h: i32) {
-        let image = stream.decode_frame_for_test(index, w as u32, h as u32);
+        let image = stream.frame_for_test(index, size(DevicePixels(w), DevicePixels(h)), DECODE_TIMEOUT);
         assert_eq!(image.size(0), size(DevicePixels(w), DevicePixels(h)));
         assert!(
             image
@@ -1511,32 +1510,10 @@ mod suite {
         max_dim: u32,
         pool: crate::imganim::DecoderPool,
     ) -> Arc<crate::imganim::GifAnimStream> {
-        let (budget, anim_budget) = store.update(cx, |s, _| {
-            let c = s.cache.borrow();
-            (c.decoded_budget(), Arc::clone(&c.anim_budget))
-        });
-        let header = crate::imganim::parse_gif_header(&gif_bytes).expect("gif header");
-        let (nat_w, nat_h) = (header.width, header.height);
-        let (out_w, out_h, decoded_max_dim) =
-            crate::imgdecode::scaled_dimensions(nat_w, nat_h, max_dim);
-        let max_alloc = u64::from(nat_w)
-            .saturating_mul(u64::from(nat_h))
-            .saturating_mul(4)
-            .saturating_mul(3)
-            .max(budget as u64)
-            .min(marklore_core::images::MAX_IMAGE_PIXELS * 4);
-        let gif = futures_lite::future::block_on(crate::imganim::DecodedGif::open_with_pool(
-            gif_bytes.into(),
-            out_w,
-            out_h,
-            max_alloc,
-            header,
-            anim_budget,
-            pool,
-        ))
-        .expect("decode gif");
-        let meta = ImageMeta::Raster { nat_w, nat_h, density: 1.0 };
-        let decoded = (DecodedImage::Animated(gif), meta, decoded_max_dim);
+        let budget = store.update(cx, |s, _| Arc::clone(&s.cache.borrow().anim_budget));
+        let decoded = futures_lite::future::block_on(crate::imgdecode::decode_gif_initial(
+            gif_bytes, DecodeTarget::DeviceDim(max_dim), budget, pool,
+        )).expect("decode gif");
         let key = ImageKey::DataHash(key_id);
         store.update(cx, |s, cx| {
             s.cache.borrow_mut().entries.insert(
@@ -1639,6 +1616,7 @@ mod suite {
         assert!(!stream.has_cpu_pixels());
         let decoded_after_r1 = stream.decoded_frame_count();
         let uploads_after_r1 = window.update(&mut cx, |_, w, _| w.anim_atlas_upload_count()).unwrap();
+        assert_eq!((decoded_after_r1, uploads_after_r1), (5, 4));
 
         // Play full second round: zero extra decodes, zero extra atlas uploads.
         for expected in [1usize, 2, 3, 0] {
@@ -1722,7 +1700,7 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
-    fn multiple_over_budget_gifs_play_together_without_optional_frames() {
+    fn multiple_over_budget_gifs_play_together_with_one_prefetch_each() {
         use std::time::Duration;
         let mut cx = gpui::TestAppContext::single();
         let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
@@ -1779,6 +1757,8 @@ mod suite {
             .unwrap();
         assert_eq!((count, timer_armed), (0, false));
         assert_eq!(stream.decoded_frame_count(), 1);
+        assert_eq!(stream.working_bytes(), 0);
+        assert!(stream.only_current());
         cx.executor().advance_clock(Duration::from_millis(500));
         drain_anim_tasks(&mut cx);
         assert_eq!(stream.decoded_frame_count(), 1);
@@ -1812,6 +1792,8 @@ mod suite {
             .unwrap();
         assert_eq!((frames_shown.as_slice(), timer_armed), (&[0][..], false));
         assert_eq!(stream.decoded_frame_count(), 1);
+        assert!(stream.only_current());
+        assert_eq!(stream.working_bytes(), 0);
 
         cx.executor().advance_clock(Duration::from_millis(500));
         drain_anim_tasks(&mut cx);
@@ -1827,6 +1809,8 @@ mod suite {
         assert_eq!(stream.current_frame_index(), 1);
         cx.update(|cx| cx.set_reduce_motion(true));
         assert_eq!(stream.current_frame_index(), 0);
+        assert!(stream.only_current());
+        assert_eq!(stream.working_bytes(), 0);
         let (_, frames_shown, _, timer_armed) = window
             .update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx))
             .unwrap();
@@ -1859,6 +1843,9 @@ mod suite {
             .unwrap();
         assert_eq!((frames_shown.as_slice(), next_delay, timer_armed), (&[2][..], None, false));
         assert!(stream.only_current());
+        assert_eq!(stream.working_bytes(), 0);
+        assert_eq!(stream.decoded_frame_count(), 4);
+        assert_eq!(window.update(&mut cx, |_, w, _| w.anim_atlas_upload_count()).unwrap(), 3);
         for index in [0, 1] {
             assert!(!window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(stream.image_id(), index)).unwrap());
         }
@@ -1980,6 +1967,11 @@ mod suite {
                     release.send(()).unwrap();
                 }
                 drain_anim_tasks(&mut cx);
+                // Resume with the first missing frame even after two deadlines.
+                assert_eq!(stream.current_frame_index(), 1);
+                assert_eq!(window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![1]);
+                cx.executor().advance_clock(Duration::from_millis(100));
+                drain_anim_tasks(&mut cx);
                 assert_eq!(stream.current_frame_index(), 2);
                 assert_eq!(window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![2]);
                 cx.executor().advance_clock(Duration::from_millis(100));
@@ -2053,10 +2045,10 @@ mod suite {
             assert_eq!(w.image_animation_debug_state(cx).1, vec![1, 1]);
         }).unwrap();
         drain_anim_tasks(&mut cx);
-        assert_eq!(stream.decoded_frame_count(), 3);
+        assert_eq!(stream.decoded_frame_count(), 4);
         assert_eq!(stream.current_size(), (400, 100));
         // Test windows have two device pixels to a pixel.
-        for (large, width) in [(false, 160), (true, 400)] {
+        for (large, width, held, shown) in [(false, 160, 2, 3), (true, 400, 0, 1)] {
             let old_version = stream.current_version();
             let old_size = stream.current_size();
             let (started, release) = hold_decode(&stream);
@@ -2065,17 +2057,24 @@ mod suite {
                 cx.notify();
             }).unwrap();
             gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+            // The prepared frame still belongs to the old size.
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.executor().run_until_parked();
+            assert_eq!(stream.current_frame_index(), held);
             started.recv_timeout(DECODE_TIMEOUT).unwrap();
             assert_eq!(stream.current_version(), old_version);
             assert_eq!(stream.current_size(), old_size);
             release.send(()).unwrap();
             drain_anim_tasks(&mut cx);
-            assert_eq!(stream.current_frame_index(), 1);
+            assert_eq!(stream.current_frame_index(), held);
+            cx.executor().advance_clock(Duration::from_millis(100));
+            drain_anim_tasks(&mut cx);
+            assert_eq!(stream.current_frame_index(), shown);
             assert_eq!(stream.current_size(), (width, width / 4));
             assert_ne!(stream.current_version(), old_version);
             assert_eq!(stream.shown_sample(), Some(((width, width / 4), [255; 4])));
             assert!(!stream.has_cpu_pixels());
-            assert!(window.update(&mut cx, |_, w, _| w.image_sprite_matches_atlas(stream.image_id(), 1)).unwrap());
+            assert!(window.update(&mut cx, |_, w, _| w.image_sprite_matches_atlas(stream.image_id(), shown)).unwrap());
         }
     }
 
@@ -2111,8 +2110,8 @@ mod suite {
                 assert_eq!(window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(),
                     vec![expected; count]);
                 let used = store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes());
-                // 1x atlas + 1x prefetched next frame (no CPU duplicate, decoder canvas in working_bytes).
-                assert_eq!(used, count * (gif.len() + 3 * std::mem::size_of::<Duration>() + 2 * frame));
+                // Current pixels alone exhaust the budget. No optional lookahead.
+                assert_eq!(used, count * (gif.len() + 3 * std::mem::size_of::<Duration>() + frame));
                 for stream in &streams {
                     assert!(!stream.has_kept_frames());
                     assert!(!stream.has_cpu_pixels());
@@ -2174,7 +2173,7 @@ mod suite {
         assert!(!second.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).3).unwrap());
         release.send(()).unwrap();
         drain_anim_tasks(&mut cx);
-        assert_eq!(stream.decoded_frame_count(), 2);
+        assert_eq!(stream.decoded_frame_count(), 3);
         assert!(stream.only_current());
         assert_eq!(second.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![1]);
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
@@ -2371,9 +2370,11 @@ mod suite {
             let window = cx.add_window(|_, _| GifSizedView(vec![(paint, size(px(340.0), px(159.5)))]));
             gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
             drain_anim_tasks(&mut cx);
-            for &(d, _) in &delays {
+            for (i, &(d, _)) in delays.iter().enumerate() {
                 cx.executor().advance_clock(Duration::from_millis(u64::from(d) * 10));
                 drain_anim_tasks(&mut cx);
+                let frames = window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap();
+                assert_eq!(frames, vec![(i + 1) % delays.len(); 1]);
             }
             assert_eq!(stream.kept_frame_count(), 12);
             assert_eq!(stream.working_bytes(), 0);
@@ -2382,9 +2383,12 @@ mod suite {
             assert!(used <= DECODED_BUDGET_BYTES, "full.gif used={used}");
             let decodes_r1 = stream.decoded_frame_count();
             let uploads_r1 = window.update(&mut cx, |_, w, _| w.anim_atlas_upload_count()).unwrap();
-            for &(d, _) in &delays {
+            assert_eq!((decodes_r1, uploads_r1), (13, 12));
+            for (i, &(d, _)) in delays.iter().enumerate() {
                 cx.executor().advance_clock(Duration::from_millis(u64::from(d) * 10));
                 drain_anim_tasks(&mut cx);
+                let frames = window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap();
+                assert_eq!(frames, vec![(i + 1) % delays.len(); 1]);
             }
             assert_eq!(stream.decoded_frame_count(), decodes_r1);
             assert_eq!(window.update(&mut cx, |_, w, _| w.anim_atlas_upload_count()).unwrap(), uploads_r1);
@@ -2422,9 +2426,11 @@ mod suite {
             let window = cx.add_window(|_, _| GifSizedView(items));
             gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
             drain_anim_tasks(&mut cx);
-            for &(d, _) in &delays {
+            for (i, &(d, _)) in delays.iter().enumerate() {
                 cx.executor().advance_clock(Duration::from_millis(u64::from(d) * 10));
                 drain_anim_tasks(&mut cx);
+                let frames = window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap();
+                assert_eq!(frames, vec![(i + 1) % delays.len(); 3]);
             }
             let used = store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes());
             assert!(used <= DECODED_BUDGET_BYTES, "three.md used={used}");
@@ -2438,9 +2444,13 @@ mod suite {
                 })
                 .collect();
             let uploads_r1 = window.update(&mut cx, |_, w, _| w.anim_atlas_upload_count()).unwrap();
-            for &(d, _) in &delays {
+            assert_eq!(decodes_r1, vec![37; 3]);
+            assert_eq!(uploads_r1, 108);
+            for (i, &(d, _)) in delays.iter().enumerate() {
                 cx.executor().advance_clock(Duration::from_millis(u64::from(d) * 10));
                 drain_anim_tasks(&mut cx);
+                let frames = window.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap();
+                assert_eq!(frames, vec![(i + 1) % delays.len(); 3]);
             }
             for (s, before) in streams.iter().zip(decodes_r1) {
                 assert_eq!(s.decoded_frame_count(), before);
@@ -2488,12 +2498,7 @@ mod suite {
             s.forget_files(vec![ImageKey::DataHash(2500)], |img| dropped.push(img));
             dropped
         });
-        // The decoding thread reports its turn as done a moment before it lets
-        // go of the stream; the row would hold it for good.
-        let end = std::time::Instant::now() + DECODE_TIMEOUT;
-        while weak.strong_count() > 0 && std::time::Instant::now() < end {
-            std::thread::yield_now();
-        }
+        // drain_anim_tasks has acknowledged a queue barrier after the last turn.
         assert_eq!(weak.strong_count(), 0, "kept row must not keep stream alive");
         cx.update(|cx| defer_drop_images(dropped, cx));
         cx.executor().run_until_parked();
@@ -2564,8 +2569,7 @@ mod suite {
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
         gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         started.recv_timeout(DECODE_TIMEOUT).unwrap();
-        // Cancel gen 1 (frame 1) via reduced motion, advance to frame 2's slot,
-        // and immediately re-enable (gen 2 targets frame 2) while worker is busy.
+        // Cancel the first request and resume while the worker is still busy.
         cx.update(|cx| cx.set_reduce_motion(true));
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.update(|cx| cx.set_reduce_motion(false));
@@ -2575,8 +2579,13 @@ mod suite {
         let before_release = stream.decoded_frame_count();
         release.send(()).unwrap();
         drain_anim_tasks(&mut cx);
-        // The held frame 1 is finished and discarded. Cancelling let the decoder
-        // go, so frame 2 is reached once from the start: frames 0, 1 and 2.
+        assert_eq!(stream.current_frame_index(), 0);
+        for expected in [1, 2] {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            drain_anim_tasks(&mut cx);
+            assert_eq!(stream.current_frame_index(), expected);
+        }
+        // One cancelled raw decode, then a single pass through 0, 1 and 2.
         assert_eq!(stream.decoded_frame_count(), before_release + 1 + 3);
         assert_eq!(stream.current_frame_index(), 2);
         assert_eq!(stream.shown_sample(), Some(((32, 32), [0, 0, 0, 255])));
@@ -2586,12 +2595,18 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn two_large_rounds_do_not_collect_and_thrash_each_other() {
+        check_round_pair(640, 360, 11);
+        check_round_pair(896, 512, 8);
+    }
+
+    #[cfg(feature = "shot")]
+    fn check_round_pair(width: u16, height: u16, count: usize) {
         use std::time::Duration;
         let mut cx = gpui::TestAppContext::single();
         let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
-        // Each 11-frame 640x360 GIF has finished round ~10.14 MiB: one fits in 16 MiB, two do not.
-        let frames: Vec<(u16, u8)> = (0..11).map(|i| (10, (i & 1) as u8)).collect();
-        let gif = make_compact_solid_gif(640, 360, &frames, Some(0), 0, b'k');
+        // The 896x512 pair has space for one round and one current frame only.
+        let frames: Vec<(u16, u8)> = (0..count).map(|i| (10, (i & 1) as u8)).collect();
+        let gif = make_compact_solid_gif(width, height, &frames, Some(0), 0, b'k');
         let a = load_gif_into_store(&mut cx, &store, 2530, gif.clone());
         let b = load_gif_into_store(&mut cx, &store, 2531, gif);
         TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![
@@ -2603,12 +2618,15 @@ mod suite {
         let kept_flags = (a.kept_frame_count() > 0, b.kept_frame_count() > 0);
         assert_eq!(usize::from(kept_flags.0) + usize::from(kept_flags.1), 1);
         let (keeper, streamer) = if kept_flags.0 { (a, b) } else { (b, a) };
-        for _ in 0..12 {
+        for step in 1..=2 * count {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
             assert_eq!(streamer.kept_frame_count(), 0, "second round must not collect and discard");
+            assert_eq!(keeper.kept_frame_count(), (step + 1).min(count));
+            assert_eq!(keeper.current_frame_index(), step % count);
+            assert_eq!(streamer.current_frame_index(), step % count);
         }
-        assert_eq!(keeper.kept_frame_count(), 11);
+        assert_eq!(keeper.kept_frame_count(), count);
         assert_eq!(keeper.working_bytes(), 0);
         assert!(store.update(&mut cx, |s, _| s.cache.borrow().decoded_bytes()) <= DECODED_BUDGET_BYTES);
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
@@ -2681,8 +2699,8 @@ mod suite {
             if done_hook.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = arrived_tx.lock().unwrap().send(());
-            let _ = release_rx.lock().unwrap().recv_timeout(DECODE_TIMEOUT);
+            arrived_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(DECODE_TIMEOUT).expect("release frame");
         });
         TEST_GIF_PAINTS.with(|slot| *slot.borrow_mut() = vec![make_gif_paint(&store, 2550)]);
         let window = cx.add_window(|_, _| GifPaintTestView { visible: true });
@@ -2694,15 +2712,9 @@ mod suite {
             // Simulate decoder taking 40 ms (> 20 ms frame delay).
             cx.executor().advance_clock(Duration::from_millis(40));
             release_tx.send(()).unwrap();
-            let deadline = std::time::Instant::now() + DECODE_TIMEOUT;
-            while stream.current_frame_index() != expected {
-                assert!(std::time::Instant::now() < deadline, "did not advance to frame {expected}");
-                cx.executor().run_until_parked();
-                let _ = cx.executor().tick();
-                if stream.current_frame_index() != expected {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+            stream.wait_for_decode(DECODE_TIMEOUT);
+            cx.executor().run_until_parked();
+            assert_eq!(stream.current_frame_index(), expected);
             shown.push(stream.current_frame_index());
         }
         // The first picture and one per step; the frame after them still waits at the gate.
@@ -2712,7 +2724,7 @@ mod suite {
         let _ = release_tx.send(());
         drain_anim_tasks(&mut cx);
         assert_eq!(shown, expected_seq);
-        assert_eq!(decoded, 10);
+        assert_eq!(decoded, 11); // poster, replayed frame zero, nine advances
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
     }
 
@@ -2817,6 +2829,7 @@ mod suite {
         drain_anim_tasks(&mut cx);
         assert_eq!(stream.current_size(), (400, 100));
         let decodes_after_fail = stream.decoded_frame_count();
+        assert_eq!(decodes_after_fail, 3);
         gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         drain_anim_tasks(&mut cx);
         assert_eq!(stream.decoded_frame_count(), decodes_after_fail, "must not retry failed resize forever");
@@ -2830,10 +2843,14 @@ mod suite {
         let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
         let gif = make_test_gif(400, 100, &[(10, 0), (10, 1), (10, 0)], Some(0));
         let stream = load_gif_into_store(&mut cx, &store, 2590, gif);
+        let (started, release) = hold_decode(&stream);
         let w_large = cx.add_window(|_, _| GifSizedView(vec![(make_gif_paint(&store, 2590), size(px(200.0), px(50.0)))]));
+        gpui::AnyWindowHandle::from(w_large).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        started.recv_timeout(DECODE_TIMEOUT).unwrap();
         let w_small = cx.add_window(|_, _| GifSizedView(vec![(make_gif_paint(&store, 2590), size(px(80.0), px(20.0)))]));
         gpui::AnyWindowHandle::from(w_large).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
         gpui::AnyWindowHandle::from(w_small).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+        release.send(()).unwrap();
         drain_anim_tasks(&mut cx);
         assert_eq!(stream.current_size(), (400, 100));
         assert!(!stream.has_cpu_pixels());
@@ -2842,6 +2859,13 @@ mod suite {
         assert_eq!(stream.current_size(), (400, 100));
         assert_eq!(w_large.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![1]);
         assert_eq!(w_small.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![1]);
+        cx.simulate_window_visibility_change(w_large.into(), gpui::WindowVisibility::Hidden);
+        for expected in [2, 0] {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            drain_anim_tasks(&mut cx);
+            assert_eq!(w_small.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(), vec![expected]);
+        }
+        assert_eq!(stream.current_size(), (160, 40));
     }
 
     #[cfg(feature = "shot")]
@@ -2866,12 +2890,121 @@ mod suite {
             // Simulate GPU device loss clearing the atlas entry behind AnimAtlasState's back.
             window.update(&mut cx, |_, w, _| w.clear_anim_atlas_for_test(id)).unwrap();
             assert!(!window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(id, 0)).unwrap());
+            if reduced {
+                window.update(&mut cx, |_, w, _| w.fail_next_anim_upload()).unwrap();
+            }
             gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
             drain_anim_tasks(&mut cx);
+            if reduced {
+                assert!(!window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(id, 0)).unwrap());
+                cx.executor().advance_clock(std::time::Duration::from_millis(250));
+                drain_anim_tasks(&mut cx);
+            }
             assert!(stream.decoded_frame_count() > before_decodes, "must re-decode after atlas loss");
             assert!(window.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(id, 0)).unwrap());
             assert!(!stream.has_cpu_pixels());
             TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_evicted_overscan_row_reenters_image_lookup_when_scrolled_back() {
+        struct Rows(Rc<ImagePaint>, gpui::UniformListScrollHandle);
+        impl gpui::Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let picture = self.0.clone();
+                div().size_full().bg(gpui::white()).child(
+                    gpui::uniform_list("pictures", 32, move |range, _, _| {
+                        range.map(|i| {
+                            let picture = picture.clone();
+                            gpui::canvas(|_, _, _| (), move |bounds, _, w, cx| {
+                                if i == 0 {
+                                    picture.paint(bounds, w, cx);
+                                }
+                            }).size(px(32.0))
+                        }).collect()
+                    }).track_scroll(&self.1).w(px(32.0)).h(px(64.0))
+                )
+            }
+        }
+        for animated in [true, false] {
+            let mut cx = gpui::TestAppContext::single();
+            let store = cx.update(|cx| ImageStore::new(WeakEntity::new_invalid(), cx));
+            let key = ImageKey::DataHash(2620);
+            let load = |cx: &mut gpui::TestAppContext| {
+                if animated {
+                    let gif = make_test_gif(64, 64, &[(10, 0), (10, 1)], Some(0));
+                    return load_gif_into_store(cx, &store, 2620, gif).image_id();
+                }
+                store.update(cx, |s, cx| {
+                    let img = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(64, 64))]));
+                    let id = img.id;
+                    s.cache.borrow_mut().entries.insert(key.clone(), Entry::Loading {
+                        meta: None, waiters: HashSet::from([0]), _task: Task::ready(()),
+                    });
+                    s.finish_load(key.clone(), Ok((DecodedImage::Raster(img),
+                        ImageMeta::Raster { nat_w: 64, nat_h: 64, density: 1.0 }, 64)), cx);
+                    id
+                })
+            };
+            let id = load(&mut cx);
+            let window = cx.add_window(|w, _| {
+                w.activate_window();
+                w.set_view_retention(true);
+                w.set_scroll_layers(true);
+                w.record_picture_rows_for_test(false);
+                Rows(make_gif_paint(&store, 2620), gpui::UniformListScrollHandle::new())
+            });
+            let draw = |cx: &mut gpui::TestAppContext| {
+                gpui::AnyWindowHandle::from(window).update(cx, |_, w, cx| w.draw(cx).clear(cx)).unwrap();
+                drain_anim_tasks(cx);
+            };
+            window.update(&mut cx, |_, _, cx| cx.notify()).unwrap();
+            draw(&mut cx);
+            assert!(window.update(&mut cx, |_, w, _| w.has_picture_row(id)).unwrap(), "initial {animated}");
+            window.update(&mut cx, |rows, w, cx| {
+                w.record_picture_rows_for_test(true);
+                rows.1.scroll_to_item(1, gpui::ScrollStrategy::Top);
+                cx.notify();
+            }).unwrap();
+            draw(&mut cx);
+            assert!(window.update(&mut cx, |_, w, _| w.has_picture_row(id)).unwrap(), "recorded {animated}");
+            store.update(&mut cx, |s, cx| {
+                let mut dropped = Vec::new();
+                let mut cache = s.cache.borrow_mut();
+                let held = match cache.entries.get(&key) {
+                    Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) => Some(stream.clone()),
+                    _ => None,
+                };
+                cache.begin_paint_frame(1);
+                cache.begin_paint_frame(1);
+                cache.add_static_bytes(DECODED_BUDGET_BYTES);
+                cache.evict_over_budget_with(None, &s.raster_queue, |img| dropped.push(img));
+                cache.sub_static_bytes(DECODED_BUDGET_BYTES);
+                assert!(matches!(cache.entries.get(&key), Some(Entry::Evicted { .. })));
+                if let Some(old) = held {
+                    assert!(!gpui::AnimatedImageSource::is_valid(old.as_ref()));
+                }
+                drop(cache);
+                defer_drop_images(dropped, cx);
+            });
+            cx.run_until_parked();
+            assert!(!window.update(&mut cx, |_, w, _| w.has_picture_row(id)).unwrap());
+            window.update(&mut cx, |rows, w, cx| {
+                w.record_picture_rows_for_test(true);
+                rows.1.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                cx.notify();
+            }).unwrap();
+            draw(&mut cx);
+            assert!(store.update(&mut cx, |s, _| !matches!(s.peek(&key), ImageLookup::Unloaded(_))));
+            let replacement = load(&mut cx);
+            window.update(&mut cx, |_, w, cx| {
+                w.record_picture_rows_for_test(false);
+                cx.notify();
+            }).unwrap();
+            draw(&mut cx);
+            assert!(window.update(&mut cx, |_, w, _| w.has_picture_row(replacement)).unwrap());
         }
     }
 }
