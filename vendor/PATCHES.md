@@ -326,15 +326,20 @@ gpui-fast crates goes with them.
   elements and their live bounds/masks directly from the presented frame's
   hitboxes.
 - `src/platform.rs`, `src/window.rs`, `src/app.rs`, `src/scene.rs`,
-  `src/fast/dynamic_textures.rs`, `src/fast/layers/overlay.rs`,
-  `src/fast/layers/scene.rs`, `src/fast/layers/tiles.rs`,
+  `src/fast/dynamic_textures.rs`, `src/fast/layers/lists.rs`,
+  `src/fast/layers/overlay.rs`, `src/fast/layers/paint.rs`,
+  `src/fast/layers/record.rs`, `src/fast/layers/scene.rs`,
+  `src/fast/layers/tiles.rs`, `src/fast/retained.rs`,
   `src/fast/rounded_clip_scene.rs` (marklore): animated image scheduling
   (`paint_animated_image`, `next_animated_image_frame`, `should_reduce_motion`,
   `on_reduce_motion_changed`, dynamic texture animation flags), plus the
   demand-driven `AnimatedImageSource` / `AnimatedImageFrame` /
   `AnimatedImageStep` interface (`Window::paint_animated_image_source`,
   `App`/`Window::{drop_animated_image, prune_animated_image_frames}`,
-  explicitly invalidatable weak sources and shared still/animated row invalidation,
+  `AnimatedImageStep::retain`, explicit `shown` flag on `frame_uploaded`,
+  explicitly invalidatable weak sources, shared still/animated invalidation
+  for list rows (per-row, rebuilding `record.content` to keep untouched rows),
+  plain scrolling layer records, and retained subtrees,
   per-window versioned atlas confirmations and incremental byte totals
   (`frame_uploaded`, `frame_removed`, `atlas_bytes_changed`, `request_pixels`),
   `retention_epoch`-gated sweeping,
@@ -342,7 +347,8 @@ gpui-fast crates goes with them.
   `image_decode_waiters` for per-window subscriptions, per-picture deadlines
   and placement sizes, cumulative `ImageTimeline` lookup, and atlas resolution
   after scene/row/composition/popup replay (`Scene::resolved_primitive`). The
-  `test-support` row capture uses the list recorder and compositor.
+  `test-support` row capture uses the list recorder and compositor, and
+  `has_picture_row` covers both list rows and plain scrolling layer records.
   Also exposes `test-support` `Window::anim_atlas_upload_count` and
   `Window::clear_anim_atlas_for_test`).
 - `src/platform.rs`, `src/window.rs`, `src/text_system.rs`,

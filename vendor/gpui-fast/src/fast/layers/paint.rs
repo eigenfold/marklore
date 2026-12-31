@@ -951,6 +951,11 @@ fn repaint(
         Some(old) if old.background == background => dirty_tiles(&old.tile_hashes, &hashes),
         _ => all_tiles(&hashes),
     };
+    let pictures = crate::fast::layers::lists::collect_pictures(
+        &window.next_frame.painted_images
+            [paint_start.painted_images_index..paint_end.painted_images_index],
+        &content.image_animations,
+    );
     layer.record = Some(LayerRecord {
         content: LayerContent::from(content),
         generation,
@@ -971,6 +976,7 @@ fn repaint(
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
+        pictures,
     });
     let dirtied = layer
         .record
