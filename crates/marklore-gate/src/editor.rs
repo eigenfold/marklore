@@ -692,6 +692,7 @@ impl Editor {
         from: NewText<'_>,
         cx: &mut Context<Self>,
     ) {
+        self.finish_drag(cx);
         if !self.modes.sync_echo_guard.get() {
             self.commit_pending_source(cx);
         }
@@ -731,7 +732,6 @@ impl Editor {
             self.caret.path = new_open;
         }
         self.caret = self.sanitize_caret_cached(self.caret.clone());
-        self.stop_drag();
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
@@ -771,6 +771,7 @@ impl Editor {
     pub(crate) fn set_note_peek(&mut self, peek: Entity<crate::linkpreview::NotePeek>) { self.note_peek = Some(peek); }
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(cx);
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.end_source_composition(cx);
@@ -805,7 +806,6 @@ impl Editor {
             window.focus(&self.focus, cx);
         }
         self.bubble.clear_shown();
-        self.stop_drag();
         self.clear_pressed_mark();
         self.cancel_reveal();
         self.outline_dirty = true;
@@ -843,10 +843,10 @@ impl Editor {
 
     /// Ends the glide, the thumb drag and a held selection of the source pane.
     /// Before the pane is dropped too: its glide would go on asking for frames.
-    pub(crate) fn stop_source_scrolling(&self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_source_scrolling(&mut self, cx: &mut Context<Self>) {
+        self.finish_source_drag(cx);
         if let Some(src) = &self.modes.source {
             src.update(cx, |s, cx| {
-                s.end_drag();
                 if s.stop_scrolling() {
                     cx.notify();
                 }
@@ -1931,9 +1931,7 @@ impl Editor {
         }
         self.flush_drag_move(cx);
         self.autoscroll = Some(ev.position);
-        if self.drag.pending_drag_sample.is_some() {
-            self.drag.pending_drag_sample = Some(ev.position);
-        }
+        self.drag.pending_drag_sample = Some(ev.position);
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
         }
@@ -2388,6 +2386,7 @@ impl Editor {
     }
 
     fn apply_new_text(&mut self, text: String, edit: PageEdit<'_>, dirty: bool, cx: &mut Context<Self>) {
+        self.finish_drag(cx);
         let keep_unlisted = self.has_unfinished_index_title();
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();

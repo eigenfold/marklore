@@ -2747,7 +2747,7 @@ mod suite {
             // caret's block at the top of the page, and with it near the middle, where an
             // ordinary step leaves it on screen.
             for (row, top_ix) in rows.iter().flat_map(|row| [(row, 40), (row, 35)]) {
-                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                crate::smooth_scroll::forget_glides_for_test();
                 vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
                 // The new size holds the caret's line when it is drawn; only then the page goes elsewhere.
                 vcx.update(|w, cx| w.draw(cx).clear(cx));
@@ -3303,7 +3303,7 @@ mod suite {
                 )
             });
             for row in &rows {
-                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                crate::smooth_scroll::forget_glides_for_test();
                 vcx.update(|w, cx| {
                     peek.update(cx, |pk, cx| {
                         let st = crate::initial_text_style(&crate::settings::current());

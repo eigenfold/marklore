@@ -1765,13 +1765,6 @@ impl Render for Editor {
                         });
                         let zoomer = zoomer.clone();
                         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
-                            if !crate::smooth_scroll::is_capture(phase) {
-                                return;
-                            }
-                            let wheel = crate::smooth_scroll::ctrl_wheel_action_at(
-                                ev,
-                                cx.background_executor().now(),
-                            );
                             // The diagram viewer takes the wheel itself (zoom).
                             if zoomer.read(cx).diagram_viewer.is_some() {
                                 return;
@@ -1786,7 +1779,9 @@ impl Render for Editor {
                                 return;
                             }
                             if zoomer.read(cx).has_l3_modal() {
-                                cx.stop_propagation();
+                                if crate::smooth_scroll::is_capture(phase) {
+                                    cx.stop_propagation();
+                                }
                                 return;
                             }
                             if zoomer.read(cx).backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
@@ -1797,65 +1792,88 @@ impl Render for Editor {
                             {
                                 return;
                             }
-                            if wheel != crate::smooth_scroll::CtrlWheel::Pass
-                                && zoomer.update(cx, |e, _| {
-                                    e.sync_cached_hit_positions();
-                                    let bodies = e.drag_state().diagram_bodies.borrow();
-                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, true)
-                                })
+                            if crate::smooth_scroll::is_capture(phase) {
+                                let wheel = crate::smooth_scroll::ctrl_wheel_action_at(
+                                    ev,
+                                    cx.background_executor().now(),
+                                );
+                                if wheel != crate::smooth_scroll::CtrlWheel::Pass
+                                    && zoomer.update(cx, |e, _| {
+                                        e.sync_cached_hit_positions();
+                                        let bodies = e.drag_state().diagram_bodies.borrow();
+                                        crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, true)
+                                    })
+                                {
+                                    return;
+                                }
+                                match wheel {
+                                    crate::smooth_scroll::CtrlWheel::Swallow => {
+                                        // The narrow library overlays this editor. Its wheel must reach the tree.
+                                        if editor_hit.should_handle_scroll(window) {
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                                        if !editor_hit.should_handle_scroll(window) {
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        zoomer.update(cx, |e, cx| {
+                                            let before = e.body_size;
+                                            e.step_body_size(step, cx);
+                                            if e.body_size != before {
+                                                e.dismiss_floating_on_viewport_change(ViewportChange::SharedTextSize, window, cx);
+                                            }
+                                        });
+                                    }
+                                    crate::smooth_scroll::CtrlWheel::Pass => {
+                                        // Let an inner wide box decide first in Bubble; if it moves sideways,
+                                        // dismiss floats after the event finishes.
+                                        if editor_hit.should_handle_scroll(window)
+                                            && zoomer.read(cx).list.viewport_bounds().contains(&ev.position)
+                                        {
+                                            let page = zoomer.downgrade();
+                                            crate::smooth_scroll::after_own_move(zoomer.entity_id(), window, cx, move |window, cx| {
+                                                let _ = page.update(cx, |e, cx| {
+                                                    e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
+                                                });
+                                            });
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            if crate::smooth_scroll::ctrl_wheel_action_at(
+                                ev,
+                                cx.background_executor().now(),
+                            ) != crate::smooth_scroll::CtrlWheel::Pass
                             {
                                 return;
                             }
-                            match wheel {
-                                crate::smooth_scroll::CtrlWheel::Swallow => {
-                                    // The narrow library overlays this editor. Its wheel must reach the tree.
-                                    if editor_hit.should_handle_scroll(window) {
-                                        cx.stop_propagation();
-                                    }
-                                }
-                                crate::smooth_scroll::CtrlWheel::Zoom(step) => {
-                                    if !editor_hit.should_handle_scroll(window) {
-                                        return;
-                                    }
+                            // The narrow library overlays this editor. Its wheel must reach the tree.
+                            if !editor_hit.should_handle_scroll(window) {
+                                return;
+                            }
+                            let view = zoomer.read(cx).list.viewport_bounds();
+                            if !view.contains(&ev.position) {
+                                return;
+                            }
+                            // Wheel notches glide on the spring; touchpad
+                            // input is smoothed to an even pace per frame
+                            // (Electron's setting 触控板、滚轮与滚动条).
+                            let smooth = zoomer.read(cx).smooth_scroll.clone();
+                            if let Some(outcome) = smooth.wheel(ev, view.size, window, cx) {
+                                if outcome.used {
                                     cx.stop_propagation();
-                                    zoomer.update(cx, |e, cx| {
-                                        let before = e.body_size;
-                                        e.step_body_size(step, cx);
-                                        if e.body_size != before {
-                                            e.dismiss_floating_on_viewport_change(ViewportChange::SharedTextSize, window, cx);
-                                        }
-                                    });
                                 }
-                                crate::smooth_scroll::CtrlWheel::Pass => {
-                                    // The narrow library overlays this editor. Its wheel must reach the tree.
-                                    if !editor_hit.should_handle_scroll(window) {
-                                        return;
-                                    }
-                                    let view = zoomer.read(cx).list.viewport_bounds();
-                                    if !view.contains(&ev.position) {
-                                        return;
-                                    }
-                                    // Wheel notches glide on the spring; touchpad
-                                    // input is smoothed to an even pace per frame
-                                    // (Electron's setting 触控板、滚轮与滚动条).
-                                    let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                    if let Some(outcome) = smooth.wheel(ev.delta, view.size, window, cx) {
-                                        cx.stop_propagation();
-                                        if outcome.moved {
-                                            zoomer.update(cx, |e, cx| {
-                                                e.note_manual_scroll(cx);
-                                                e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
-                                            });
-                                        }
-                                    } else {
-                                        // Sideways: for a wide table or code block under the pointer.
-                                        let page = zoomer.downgrade();
-                                        crate::smooth_scroll::after_own_move(zoomer.entity_id(), window, cx, move |window, cx| {
-                                            let _ = page.update(cx, |e, cx| {
-                                                e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
-                                            });
-                                        });
-                                    }
+                                if outcome.moved {
+                                    zoomer.update(cx, |e, cx| {
+                                        e.note_manual_scroll(cx);
+                                        e.dismiss_floating_on_viewport_change(ViewportChange::PageScroll, window, cx);
+                                    });
                                 }
                             }
                         });

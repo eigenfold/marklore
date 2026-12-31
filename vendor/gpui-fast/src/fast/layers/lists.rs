@@ -198,6 +198,7 @@ pub(crate) struct LayerRows {
 }
 
 impl LayerRows {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn holds_picture(&self, id: crate::ImageId) -> bool {
         self.rows.values().any(|row| row.pictures.contains(&id))
     }
@@ -3187,15 +3188,61 @@ fn note_suspect(row: &mut Row, ix: usize, rerendered: bool, frame: &RowsFrame) {
     }
 }
 
-/// A row cannot be carried after its image has left the store. Its tiles and
-/// recorded paint ranges belong to the same generation as that row.
-pub(crate) fn forget_picture(window: &mut Window, id: crate::ImageId) {
-    for layer in window.fast_layers.layers.values_mut() {
-        if layer.rows.holds_picture(id) {
-            layer.record = None;
-            layer.rows.clear();
+/// Collects unique still and animated picture IDs referenced by a painted span.
+pub(crate) fn collect_pictures(
+    painted: &[crate::RenderImageParams],
+    animations: &[ImageAnimation],
+) -> Vec<crate::ImageId> {
+    if painted.is_empty() && animations.is_empty() {
+        return Vec::new();
+    }
+    let mut pictures = Vec::new();
+    for id in painted
+        .iter()
+        .map(|p| p.image_id)
+        .chain(animations.iter().map(ImageAnimation::image_id))
+    {
+        if !pictures.contains(&id) {
+            pictures.push(id);
         }
     }
+    pictures
+}
+
+/// Drops kept drawings that reference `id`: in list layers only the rows that
+/// show `id` (rebuilding `record.content` from the remaining rows so they stay
+/// kept), in plain scrolling layers the whole record, and any retained subtree
+/// that painted `id` or composited a dropped layer.
+pub(crate) fn forget_picture(window: &mut Window, id: crate::ImageId) {
+    let mut dropped_layers = SmallVec::<[crate::LayerKey; 4]>::new();
+    for layer in window.fast_layers.layers.values_mut() {
+        if layer.rows.list {
+            let before = layer.rows.rows.len();
+            layer.rows.rows.retain(|_, row| !row.pictures.contains(&id));
+            if layer.rows.rows.len() != before {
+                dropped_layers.push(layer.key);
+                if layer.rows.rows.is_empty() {
+                    layer.record = None;
+                } else if let Some(mut record) = layer.record.take() {
+                    // Drop old LayerContent first so single-row Rc::make_mut moves without cloning.
+                    record.content = LayerContent::default();
+                    record.content = LayerContent::from_parts(
+                        layer.rows.rows.values_mut().map(|row| &mut row.part),
+                    );
+                    record.generation = layer.next_generation();
+                    layer.record = Some(record);
+                }
+            }
+        } else if layer
+            .record
+            .as_ref()
+            .is_some_and(|record| record.pictures.contains(&id))
+        {
+            dropped_layers.push(layer.key);
+            layer.record = None;
+        }
+    }
+    crate::fast::retained::forget_picture(window, id, &dropped_layers);
 }
 
 /// Takes from `painted`, the image animations of all the rows a frame painted,
@@ -3464,11 +3511,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         rows.rows.insert(
             span.row,
             Row {
-                pictures: window.next_frame.painted_images
-                    [span.paint.start.painted_images_index..span.paint.end.painted_images_index]
-                    .iter().map(|p| p.image_id)
-                    .chain(animations.iter().map(ImageAnimation::image_id))
-                    .collect(),
+                pictures: collect_pictures(
+                    &window.next_frame.painted_images
+                        [span.paint.start.painted_images_index..span.paint.end.painted_images_index],
+                    &animations,
+                ),
                 slot,
                 part: LayerPart::Row {
                     bounds: reach,
@@ -3589,6 +3636,7 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         overlay: Rc::from([]),
         view_layouts: Rc::default(),
         a11y: None,
+        pictures: Vec::new(),
     });
     finish_records(window, id, &frame, records);
     if frame.mode == Mode::Repaint {

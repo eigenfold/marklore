@@ -1988,18 +1988,18 @@ mod tests {
         cx.simulate_mouse_up(near_bottom, Left, m);
     }
 
+    /// Where the selection's end is: block and offset, or the offset in the source.
+    fn head(cx: &mut VisualTestContext, ed: &Entity<crate::editor::Editor>, mode: crate::modes::Mode) -> (usize, usize) {
+        ed.read_with(cx, |e, cx| match mode {
+            crate::modes::Mode::Source => (0, e.modes.source.as_ref().unwrap().read(cx).buf.head),
+            _ => (e.caret.path.block, e.caret.at),
+        })
+    }
+
     /// Rare 2: a move the window has not drawn yet belongs to the drag that ends there.
     #[test]
     fn a_move_not_drawn_yet_counts_when_escape_ends_the_drag() {
         use crate::modes::Mode;
-
-        /// Where the selection's end is: block and offset, or the offset in the source.
-        fn head(cx: &mut VisualTestContext, ed: &Entity<crate::editor::Editor>, mode: Mode) -> (usize, usize) {
-            ed.read_with(cx, |e, cx| match mode {
-                Mode::Source => (0, e.modes.source.as_ref().unwrap().read(cx).buf.head),
-                _ => (e.caret.path.block, e.caret.at),
-            })
-        }
 
         fn dragged(mode: Mode, drawn: bool) -> ((usize, usize), (usize, usize)) {
             let mut app = TestAppContext::single();
@@ -2027,8 +2027,10 @@ mod tests {
                 cx.update(|w, cx| {
                     w.dispatch_event(moved, cx);
                 });
-                cx.run_until_parked();
+                // The selection follows the pointer once a frame.
+                frame(cx, 16);
                 cx.update(|w, cx| w.draw(cx).clear(cx));
+                assert!(head(cx, &ed, mode) < pressed, "{mode:?}: drawn move applied before Esc");
                 cx.update(|w, cx| {
                     w.dispatch_keystroke(escape, cx);
                 });
@@ -2048,6 +2050,103 @@ mod tests {
             let (pressed, end) = dragged(mode, true);
             assert!(end < pressed, "{mode:?}: the drag selects upwards ({pressed:?} -> {end:?})");
             assert_eq!(dragged(mode, false), (pressed, end), "{mode:?}: the last move counts, drawn or not");
+        }
+
+        // Point 2: first step over the edge ended before the next frame still counts.
+        for via_esc in [true, false] {
+            let mut app = TestAppContext::single();
+            let text: String = (0..60).map(|i| format!("paragraph number {i} with several words.\n\n")).collect();
+            let (ed, cx) = open_note(&mut app, text, Mode::Edit);
+            let view = pane_list(cx, &ed, Mode::Edit).viewport_bounds();
+            let from = ed.read_with(cx, |e, _| middle_text(e, false).2);
+            let over_top = point(from.x, view.top() - px(40.0));
+            let m = Modifiers::default();
+            cx.simulate_mouse_move(from, None, m);
+            cx.simulate_mouse_down(from, Left, m);
+            cx.run_until_parked();
+            let pressed = head(cx, &ed, Mode::Edit);
+            let escape = gpui::Keystroke::parse("escape").unwrap();
+            cx.update(|w, cx| {
+                w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: over_top, pressed_button: Some(Left), modifiers: m,
+                }), cx);
+                if via_esc {
+                    w.dispatch_keystroke(escape, cx);
+                } else {
+                    w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: over_top, pressed_button: None, modifiers: m,
+                    }), cx);
+                }
+            });
+            cx.run_until_parked();
+            assert!(!pane_drag(cx, &ed, Mode::Edit).0, "edge drag ended (via_esc={via_esc})");
+            let end = head(cx, &ed, Mode::Edit);
+            assert!(end < pressed, "first step over edge counted (via_esc={via_esc}): {pressed:?} -> {end:?}");
+        }
+    }
+
+    #[test]
+    fn source_right_click_and_mode_tab_text_changes_finish_pending_drag() {
+        use crate::modes::Mode;
+        use gpui::MouseButton::{Left, Right};
+        let text: String = (0..60).map(|i| format!("paragraph number {i} with several words.\n\n")).collect();
+        let m = Modifiers::default();
+
+        // Rare 1: right-click or opening Source ctx menu while a Source drag has an undrawn move
+        // must not re-enter Editor::update.
+        for direct_menu in [false, true] {
+            let mut app = TestAppContext::single();
+            let (ed, cx) = open_note(&mut app, text.clone(), Mode::Source);
+            let view = pane_list(cx, &ed, Mode::Source).viewport_bounds();
+            let from = point(view.left() + px(120.0), view.center().y);
+            let to = point(from.x, view.top() + px(120.0));
+            cx.simulate_mouse_move(from, None, m);
+            cx.simulate_mouse_down(from, Left, m);
+            cx.run_until_parked();
+            let pressed = head(cx, &ed, Mode::Source);
+            cx.update(|w, cx| {
+                w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: to, pressed_button: Some(Left), modifiers: m,
+                }), cx);
+                if direct_menu {
+                    ed.update(cx, |e, cx| e.open_source_ctx_menu(to, w, cx));
+                } else {
+                    w.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: Right, position: to, modifiers: m, click_count: 1, first_mouse: false,
+                    }), cx);
+                }
+            });
+            cx.run_until_parked();
+            assert!(!pane_drag(cx, &ed, Mode::Source).0, "Rare 1: Source drag ended (direct={direct_menu})");
+            assert!(head(cx, &ed, Mode::Source) < pressed, "Rare 1: pending move kept (direct={direct_menu})");
+        }
+
+        // Point 4: Read->Edit mode switch, leave_tab, and apply_document_text finish pending drag.
+        for case in 0..3 {
+            let mut app = TestAppContext::single();
+            let start_mode = if case == 0 { Mode::Read } else { Mode::Edit };
+            let (ed, cx) = open_note(&mut app, text.clone(), start_mode);
+            let view = pane_list(cx, &ed, start_mode).viewport_bounds();
+            let from = ed.read_with(cx, |e, _| middle_text(e, false).2);
+            let to = point(from.x, view.top() + px(120.0));
+            cx.simulate_mouse_move(from, None, m);
+            cx.simulate_mouse_down(from, Left, m);
+            cx.run_until_parked();
+            let pressed = head(cx, &ed, start_mode);
+            let reload = text.clone();
+            cx.update(|w, cx| {
+                w.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: to, pressed_button: Some(Left), modifiers: m,
+                }), cx);
+                ed.update(cx, |e, cx| match case {
+                    0 => e.set_mode(Mode::Edit, w, cx),
+                    1 => e.leave_tab(w, cx),
+                    _ => e.apply_document_text(reload, false, cx),
+                });
+            });
+            cx.run_until_parked();
+            assert!(!pane_drag(cx, &ed, Mode::Edit).0, "Point 4 case {case}: drag ended");
+            assert!(head(cx, &ed, Mode::Edit) < pressed, "Point 4 case {case}: pending move applied");
         }
     }
 
@@ -2189,12 +2288,13 @@ mod tests {
             drag(cx, from, out);
             let last = park(cx, &ed, "first");
             let small = ed.read_with(cx, |e, _| e.body_size);
-            letters(cx, &ed, small + 20);
+            let large = crate::settings::BODY_SIZE_MAX;
+            letters(cx, &ed, large);
             goes_on(cx, &ed, out, last, "the page grew");
             // Rare 1: smaller and then as high as it was when the drag stopped.
             letters(cx, &ed, small);
             assert_eq!(park(cx, &ed, "the page shrank"), last);
-            letters(cx, &ed, small + 20);
+            letters(cx, &ed, large);
             goes_on(cx, &ed, out, last, "the page grew back");
             // Rare 1: as much page as before in less of a view.
             cx.simulate_resize(size(px(1000.0), px(200.0)));

@@ -976,7 +976,7 @@ pub(crate) fn prescan_note(
     Ok(prescan_note_text(note, note_ix, markdown))
 }
 
-pub(crate) fn prescan_note_text(
+fn prescan_note_text(
     note: &PlannedNote,
     note_ix: usize,
     markdown: String,

@@ -1643,6 +1643,80 @@ pub(crate) fn finish_deferred(
     }
 }
 
+/// Marks any retained subtree that rendered `id` (still or animated) or
+/// composited a scroll layer dropped by `id`, so the next frame paints it anew.
+pub(crate) fn forget_picture(
+    window: &mut Window,
+    id: crate::ImageId,
+    dropped_layers: &[crate::LayerKey],
+) {
+    let rendered = &window.rendered_frame;
+    let has_still = rendered.painted_images.iter().any(|p| p.image_id == id);
+    let has_anim = rendered
+        .scene
+        .image_animations
+        .iter()
+        .any(|a| a.image_id() == id);
+    if !has_still && !has_anim && dropped_layers.is_empty() {
+        return;
+    }
+    let mid_draw = !window.invalidator.not_drawing();
+    let painted_images = &rendered.painted_images;
+    let ops = &rendered.scene.paint_operations;
+    let anims = &rendered.scene.image_animations;
+    for record in &rendered.retained.records {
+        if !matches!(record.paint, PaintStatus::Painted { .. }) {
+            continue;
+        }
+        let range = &record.paint_range;
+        let hit_still = has_still
+            && painted_images
+                .get(range.start.painted_images_index..range.end.painted_images_index)
+                .is_some_and(|slice| slice.iter().any(|p| p.image_id == id));
+        let hit_scene = (has_anim || !dropped_layers.is_empty())
+            && ops
+                .get(range.start.scene_index..range.end.scene_index)
+                .is_some_and(|slice| {
+                    slice.iter().any(|op| {
+                        let crate::scene::PaintOperation::Primitive(
+                            crate::scene::Primitive::PolychromeSprite(sprite),
+                        ) = op
+                        else {
+                            return false;
+                        };
+                        if has_anim
+                            && let Some(ix) = crate::scene::image_animation_index(sprite.pad)
+                            && anims.get(ix).is_some_and(|a| a.image_id() == id)
+                        {
+                            return true;
+                        }
+                        if !dropped_layers.is_empty()
+                            && let Some((key, _)) = crate::fast::layers::scene::decode_layer_tile(
+                                sprite.tile.texture_id,
+                                sprite.tile.tile_id,
+                            )
+                            && dropped_layers.contains(&key)
+                        {
+                            return true;
+                        }
+                        false
+                    })
+                });
+        if hit_still || hit_scene {
+            window
+                .retained_state
+                .dirty_subtrees
+                .insert(record.id.clone());
+            if mid_draw {
+                window
+                    .retained_state
+                    .subtrees_dirty_next_frame
+                    .insert(record.id.clone());
+            }
+        }
+    }
+}
+
 /// Ends the retained bookkeeping of the frame being drawn, before it
 /// becomes the rendered frame.
 #[inline]

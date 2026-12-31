@@ -86,10 +86,11 @@ impl AnimBudget {
 
     pub(crate) fn set_static_bytes(&self, bytes: usize) {
         let mut s = self.inner.lock().unwrap();
-        let fits = s.fits(self.budget, s.static_bytes, bytes);
+        let grew = bytes > s.static_bytes;
         s.static_bytes = bytes;
+        let over = grew && s.committed() > self.budget;
         drop(s);
-        self.notify_pressure(!fits);
+        self.notify_pressure(over);
     }
 
     pub(crate) fn committed(&self) -> usize {
@@ -123,7 +124,6 @@ impl AnimBudget {
             s.in_transfer = s.in_transfer.saturating_sub(transfer.0).saturating_add(transfer.1);
             let old = old_kept.saturating_add(old_headroom);
             let new = new_kept.saturating_add(new_headroom);
-            let over = !s.fits(self.budget, old, new);
             s.kept_bytes = s.kept_bytes.saturating_sub(old_kept).saturating_add(new_kept);
             s.round_headroom_bytes = s
                 .round_headroom_bytes
@@ -133,7 +133,7 @@ impl AnimBudget {
                 .working_bytes
                 .saturating_sub(old_working)
                 .saturating_add(new_working);
-            new > old && over
+            new > old && s.committed() > self.budget
         };
         self.notify_pressure(notify);
     }
@@ -692,28 +692,75 @@ enum Outcome {
     Stopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    index: usize,
+    version: u64,
+    serial: u64,
+}
+
+struct Delivery {
+    serial: u64,
+    size: Dimensions,
+    frame: AnimatedImageFrame,
+}
+
 #[derive(Default)]
 struct Resident {
     bytes: usize,
     // Only confirmations from this window for the current size generation.
     frames: HashSet<usize>,
     collecting: bool,
-    shown: Option<u64>,
-    delivery: Option<(u64, AnimatedImageFrame)>,
+    shown: Option<Shown>,
+    delivery: Option<Delivery>,
 }
 
 impl Resident {
-    fn deliver(&mut self, serial: u64, frame: AnimatedImageFrame) {
-        if self.shown.is_none_or(|seen| seen <= serial) {
-            self.delivery = Some((serial, frame));
+    fn is_newer(&self, serial: u64, version: u64) -> bool {
+        self.shown.is_none_or(|s| s.version != version || serial > s.serial)
+    }
+
+    fn note_shown(&mut self, index: usize, version: u64, serial: u64) {
+        if self.shown.is_none_or(|s| s.index != index || s.version != version) {
+            self.shown = Some(Shown { index, version, serial });
         }
     }
 
-    fn choose(&mut self, current: AnimatedImageFrame) -> AnimatedImageFrame {
-        if current.image.is_some() || self.frames.contains(&current.frame_index) {
+    fn deliver(&mut self, serial: u64, size: Dimensions, frame: AnimatedImageFrame) {
+        let for_round = self.collecting && !self.frames.contains(&frame.frame_index);
+        if for_round || self.is_newer(serial, frame.version) {
+            self.delivery = Some(Delivery { serial, size, frame });
+        }
+    }
+
+    /// Returns `(frame_to_show, optional_frame_to_retain_only)`.
+    fn choose(
+        &mut self,
+        current: AnimatedImageFrame,
+        current_size: Dimensions,
+    ) -> (AnimatedImageFrame, Option<AnimatedImageFrame>) {
+        let valid = self
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.frame.version == current.version && d.size == current_size);
+        if !valid {
             self.delivery = None;
         }
-        self.delivery.as_ref().map_or(current, |(_, frame)| frame.clone())
+        let current_ready = current.image.is_some() || self.frames.contains(&current.frame_index);
+        let same_as_shown = self
+            .shown
+            .is_some_and(|s| s.index == current.frame_index && s.version == current.version);
+        let Some(d) = self.delivery.as_ref() else {
+            return (current, None);
+        };
+        if self.is_newer(d.serial, d.frame.version) && (!current_ready || same_as_shown) {
+            (d.frame.clone(), None)
+        } else if self.collecting && !self.frames.contains(&d.frame.frame_index) {
+            (current, Some(d.frame.clone()))
+        } else {
+            self.delivery = None;
+            (current, None)
+        }
     }
 }
 
@@ -828,12 +875,16 @@ impl Playback {
 
     fn remove_invisible(&mut self) -> bool {
         self.placements.retain(|pl| pl.size.upgrade().is_some());
-        for (&id, w) in &mut self.windows {
-            if !self.placements.iter().any(|pl| pl.window_id == id) {
+        let placements = &self.placements;
+        self.windows.retain(|&id, w| {
+            if placements.iter().any(|pl| pl.window_id == id) {
+                true
+            } else {
                 w.delivery = None;
                 w.collecting = false;
+                w.bytes != 0
             }
-        }
+        });
         if self.placements.is_empty() {
             self.set_demand(None);
             self.request = None;
@@ -858,14 +909,17 @@ impl Playback {
         }
     }
 
-    fn frame(&mut self, window: WindowId) -> AnimatedImageFrame {
+    fn frame(&mut self, window: WindowId) -> (AnimatedImageFrame, Option<AnimatedImageFrame>) {
         let current = AnimatedImageFrame {
             frame_index: self.current.key.index,
             version: self.current.version,
             image: self.current.pixels.clone(),
             image_frame_index: 0,
         };
-        self.windows.entry(window).or_default().choose(current)
+        self.windows
+            .entry(window)
+            .or_default()
+            .choose(current, self.current.key.size)
     }
 
     fn show(&mut self, now: Duration, target: Target, image: Option<Arc<RenderImage>>) {
@@ -875,6 +929,7 @@ impl Playback {
             self.current.version = self.current.version.wrapping_add(1);
             for w in self.windows.values_mut() {
                 w.frames.clear();
+                w.delivery = None;
             }
         }
         #[cfg(all(test, feature = "shot"))]
@@ -987,7 +1042,7 @@ impl GifAnimStream {
     // Each collecting window owns its own claim. Another window can play
     // without one, but cannot spend the first window's promise.
     fn finished_bytes(&self, p: &Playback) -> usize {
-        let round = self.count.saturating_mul(pixels(p.current.key.size)).saturating_add(self.count);
+        let round = self.count.saturating_mul(pixels(p.current.key.size));
         p.windows.values().fold(self.fixed_bytes(), |sum, w| {
             sum.saturating_add(if w.collecting { round.max(w.bytes) } else { w.bytes })
         })
@@ -1013,40 +1068,63 @@ impl GifAnimStream {
     }
 
     fn account(&self, p: &mut Playback) {
-        let mut kept = self.fixed_bytes();
-        for w in p.windows.values() {
-            kept = kept.saturating_add(w.bytes);
-            if w.collecting {
-                kept = kept.saturating_add(self.count);
+        let mut base_kept = self.fixed_bytes();
+        let mut incoming = 0usize;
+        let mut has_visible_atlas = false;
+        for (&id, w) in &p.windows {
+            base_kept = base_kept.saturating_add(w.bytes);
+            if w.bytes > 0 && p.placements.iter().any(|pl| pl.window_id == id) {
+                has_visible_atlas = true;
             }
-            if let Some((_, frame)) = &w.delivery
-                && let Some(image) = &frame.image
+            if let Some(d) = &w.delivery
+                && let Some(image) = &d.frame.image
             {
                 let sz = image.size(0);
-                kept = kept.saturating_add(pixels((sz.width.0 as u32, sz.height.0 as u32)));
+                incoming = incoming.saturating_add(pixels((sz.width.0 as u32, sz.height.0 as u32)));
             }
         }
         if p.current.pixels.is_some() {
-            kept = kept.saturating_add(pixels(p.current.key.size));
-        }
-        // The due replacement can overlap the outgoing tile until the window
-        // consumes the notification. Report both without evicting a promised
-        // round for the temporary overlap.
-        let mut transfer = 0;
-        if let Some(n) = &p.next {
-            if n.optional {
-                kept = kept.saturating_add(pixels(n.key.size));
+            let px = pixels(p.current.key.size);
+            if has_visible_atlas {
+                incoming = incoming.saturating_add(px);
             } else {
-                transfer = pixels(n.key.size);
+                base_kept = base_kept.saturating_add(px);
             }
         }
-        let ahead = p.request.as_ref().filter(|r| r.optional).map_or(0, |r| pixels(r.target.size));
-        let headroom = self.finished_bytes(p).saturating_sub(kept).max(ahead);
-        let working = usize::from(p.decoder_live).saturating_mul(pixels(self.natural))
+        if let Some(n) = &p.next {
+            let px = pixels(n.key.size);
+            if n.optional {
+                base_kept = base_kept.saturating_add(px);
+            } else {
+                incoming = incoming.saturating_add(px);
+            }
+        }
+        let mut ahead = 0usize;
+        if let Some(r) = &p.request {
+            let px = pixels(r.target.size);
+            if r.optional {
+                ahead = px;
+            } else {
+                incoming = incoming.saturating_add(px);
+            }
+        }
+        let finished = self.finished_bytes(p);
+        let unfilled = finished.saturating_sub(base_kept);
+        let covered = incoming.min(unfilled);
+        let kept = base_kept.saturating_add(covered);
+        let transfer = incoming.saturating_sub(covered);
+        let headroom = finished.saturating_sub(kept).max(ahead);
+        let working = usize::from(p.decoder_live)
+            .saturating_mul(pixels(self.natural))
             .saturating_add(p.working_scratch);
         self.budget.update_stream(
-            p.kept_bytes, kept, p.round_headroom, headroom,
-            p.working_bytes, working, (p.in_transfer, transfer),
+            p.kept_bytes,
+            kept,
+            p.round_headroom,
+            headroom,
+            p.working_bytes,
+            working,
+            (p.in_transfer, transfer),
         );
         p.in_transfer = transfer;
         p.kept_bytes = kept;
@@ -1183,13 +1261,20 @@ impl GifAnimStream {
                         });
                     }
                     Purpose::Repair { window, serial, version } => {
-                        if let Some(w) = p.windows.get_mut(&window) {
-                            w.deliver(serial, AnimatedImageFrame {
-                                frame_index: key.index,
-                                version,
-                                image: Some(image),
-                                image_frame_index: 0,
-                            });
+                        if version == p.current.version
+                            && key.size == p.current.key.size
+                            && let Some(w) = p.windows.get_mut(&window)
+                        {
+                            w.deliver(
+                                serial,
+                                key.size,
+                                AnimatedImageFrame {
+                                    frame_index: key.index,
+                                    version,
+                                    image: Some(image),
+                                    image_frame_index: 0,
+                                },
+                            );
                         }
                         p.decoder_live = false;
                     }
@@ -1246,7 +1331,7 @@ impl GifAnimStream {
                 && target.size == p.current.key.size && p.resident(target.index));
         let final_frame = target.index == 0 && matches!(p.repeat, ImageRepeat::Finite(n) if p.play.round.saturating_add(1) >= n);
         let blocked = final_frame || p.failed.contains(&target);
-        if p.play.reduced && p.current.key.index != 0 && !p.failed.contains(&target) {
+        if p.play.reduced && p.current.key != target && !p.failed.contains(&target) {
             return if ready { Order::Show } else if p.request.is_some() {
                 Order::Wait(None)
             } else {
@@ -1310,7 +1395,7 @@ impl GifAnimStream {
     }
 
     fn take_step(&self, p: &mut Playback, window: WindowId, now: Duration, reduced: bool)
-        -> (AnimatedImageFrame, Option<Duration>, Option<async_channel::Receiver<()>>)
+        -> (AnimatedImageFrame, Option<AnimatedImageFrame>, Option<Duration>, Option<async_channel::Receiver<()>>)
     {
         let wanted = self.wanted_size(p);
         p.set_demand(Some(wanted));
@@ -1359,7 +1444,7 @@ impl GifAnimStream {
             let target = self.upcoming(p);
             self.request(p, purpose, target, optional, now);
         }
-        let frame = p.frame(window);
+        let (frame, retain) = p.frame(window);
         let ready = if advancing && p.play.deferred && p.windows[&window].bytes != 0 {
             // The outgoing tile overlaps its replacement until the window
             // finishes uploading and pruning. Recheck once after that turn.
@@ -1372,7 +1457,7 @@ impl GifAnimStream {
             Self::subscribe(p)
         };
         self.account(p);
-        (frame, self.delay(p, now), ready)
+        (frame, retain, self.delay(p, now), ready)
     }
 
     #[cfg(test)]
@@ -1418,18 +1503,20 @@ impl AnimatedImageSource for GifAnimStream {
         let mut p = self.state.lock().unwrap();
         if let Some(executor) = executor && p.valid && p.visible(window) {
             let elapsed = now.saturating_duration_since(*p.origin.get_or_insert(now));
-            let (frame, next_delay, ready) = self.take_step(&mut p, window, elapsed, reduced);
+            let (frame, retain, next_delay, ready) = self.take_step(&mut p, window, elapsed, reduced);
             AnimatedImageStep {
                 frame,
+                retain,
                 next_delay,
                 decode_ready: ready.map(|rx| executor.spawn(async move { let _ = rx.recv().await; })),
             }
         } else {
-            AnimatedImageStep { frame: p.frame(window), next_delay: None, decode_ready: None }
+            let (frame, retain) = p.frame(window);
+            AnimatedImageStep { frame, retain, next_delay: None, decode_ready: None }
         }
     }
 
-    fn frame_uploaded(&self, window: WindowId, index: usize, version: u64, bytes: usize) {
+    fn frame_uploaded(&self, window: WindowId, index: usize, version: u64, bytes: usize, shown: bool) {
         let mut p = self.state.lock().unwrap();
         let current = p.current.key.index == index && p.current.version == version;
         let serial = p.play.serial;
@@ -1439,11 +1526,17 @@ impl AnimatedImageSource for GifAnimStream {
         if same_version {
             w.frames.insert(index);
         }
-        if current {
-            w.shown = Some(serial);
-            w.delivery = None;
-        } else if let Some((sent, _)) = w.delivery.take() {
-            w.shown = Some(sent);
+        let delivered = w
+            .delivery
+            .as_ref()
+            .is_some_and(|d| d.frame.frame_index == index && d.frame.version == version)
+            .then(|| w.delivery.take().unwrap().serial);
+        if shown {
+            if let Some(sent) = delivered {
+                w.note_shown(index, version, sent);
+            } else if current {
+                w.note_shown(index, version, serial);
+            }
         }
         let complete = w.collecting && w.frames.len() == self.count;
         p.release_uploaded();
@@ -1457,6 +1550,9 @@ impl AnimatedImageSource for GifAnimStream {
         let mut p = self.state.lock().unwrap();
         if let Some(w) = p.windows.get_mut(&window) {
             w.frames.remove(&index);
+            if w.shown.is_some_and(|s| s.index == index) {
+                w.shown = None;
+            }
         }
     }
 
@@ -1466,6 +1562,7 @@ impl AnimatedImageSource for GifAnimStream {
             w.bytes = bytes;
             if bytes == 0 {
                 w.frames.clear();
+                w.shown = None;
             }
         }
         if bytes == 0 && !p.visible(window) {
@@ -1613,7 +1710,7 @@ impl GifAnimStream {
         for i in 0..=index {
             let now = self.timeline.frame_start(i);
             loop {
-                let (frame, _, ready) = self.take_step(&mut self.state.lock().unwrap(), window, now, false);
+                let (frame, _, _, ready) = self.take_step(&mut self.state.lock().unwrap(), window, now, false);
                 if frame.frame_index == i {
                     image = frame.image;
                     break;

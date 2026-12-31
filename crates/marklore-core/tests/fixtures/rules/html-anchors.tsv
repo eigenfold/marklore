@@ -9,7 +9,7 @@ single quotes	<a id='k'></a>x	1	k	-	yes	-
 no quotes	<a id=k></a>x	1	k	-	yes	-
 blanks around the sign	<a id = "k"></a>x	1	k	-	yes	-
 capitals	<A ID="k"></A>x	1	k	-	yes	-
-character reference	<a id="&#107;1"></a>x	1	k1	-	yes	&#107;1
+character reference	<a id="&#107;1"></a>x	1	k1	-	yes	&#107;1>k1
 end of a tag in another value	<a title="a>b" id="k"></a>x	1	k	-	yes	-
 an id in another value	<a title='x id="no"' id="k"></a>x	1	k	no	yes	-
 empty id	<a id="" name="k"></a>x	1	k	-	yes	-
@@ -38,3 +38,6 @@ code in table before target	| a |␊| --- |␊| `<a id="k"></a>` |␊| <a id="k"
 fake target in footnote code	A[^n]␊␊[^n]: `<a id="no"></a>`	1	-	no	-	-
 unreferenced footnote target	Body␊␊[^n]: <a id="no"></a>	1	-	no	-	-
 multiline tag in quote	> a␊> <a␊> id="k"></a>b	2	k	-	full	-
+html in image alt	![<a id="no"></a>](p.png)	1	-	no	-	-
+html in multiline image alt	![alt␊<a id="no"></a>](p.png)	1	-	no	-	-
+nested named definition	A[^a]␊␊[^a]: [^b]: <a id="no"></a>	1	-	no	-	-

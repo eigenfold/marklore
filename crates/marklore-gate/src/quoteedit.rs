@@ -2873,7 +2873,7 @@ impl Editor {
     /// although no frame has shown it yet.
     pub(crate) fn finish_drag(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush_drag_move(cx);
-        if let Some(pos) = self.drag_state_mut().pending_drag_sample.take() {
+        if let Some(pos) = self.drag_state_mut().pending_drag_sample.take().or_else(|| self.autoscroll.take()) {
             self.apply_pointer_drag_at(pos, false, cx);
         }
         self.stop_drag()

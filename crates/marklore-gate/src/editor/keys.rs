@@ -1305,7 +1305,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
-        self.stop_drag();
+        self.finish_drag(cx);
         // Typing `$` in Edit mode (when popover is enabled for inline formulas
         // and not escaped by `\`) opens the inline formula popover immediately.
         // At its place beside a block, whatever that block is, as in an empty paragraph.
@@ -1377,7 +1377,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
-        self.stop_drag();
+        self.finish_drag(cx);
         let clean: String = text.chars().filter(|&c| !matches!(c, '\n' | '\r')).collect();
         if clean.is_empty() {
             if let Some(composition) = self.composition_before.take() {

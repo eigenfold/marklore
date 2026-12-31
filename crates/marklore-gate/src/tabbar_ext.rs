@@ -511,8 +511,10 @@ struct TabGlideStepper {
     last_active_tab: Option<TabId>,
     /// Counts the glide among the touchpad's while it runs.
     touchpad: Option<crate::smooth_scroll::TouchpadGlideGuard>,
+    /// Window whose glide this stepper belongs to.
+    window: Option<gpui::WindowId>,
     /// `smooth_scroll::glides_ended` when the glide was last aimed.
-    born: u64,
+    born: crate::smooth_scroll::GlideEpoch,
 }
 
 impl TabGlideStepper {
@@ -587,7 +589,7 @@ impl TabStripGlide {
         let moved_away = s.last_placed.is_some_and(|placed| {
             crate::smooth_scroll::external_scroll_changed(left, placed.clamp(0.0, max_x))
         });
-        if s.target.is_some() && (moved_away || s.born != crate::smooth_scroll::glides_ended()) {
+        if s.target.is_some() && (moved_away || s.born != crate::smooth_scroll::glides_ended(s.window)) {
             s.stop();
         }
         s.target.is_some()
@@ -603,7 +605,14 @@ impl TabStripGlide {
 
     /// Starts a glide, or sends the one under way `delta` px further; false when
     /// there is nowhere to go. `touchpad` counts it among the touchpad's glides.
-    pub(crate) fn aim(&self, left: f32, max_x: f32, delta: f32, touchpad: bool) -> bool {
+    pub(crate) fn aim(
+        &self,
+        left: f32,
+        max_x: f32,
+        delta: f32,
+        touchpad: bool,
+        window: gpui::WindowId,
+    ) -> bool {
         let mut s = self.inner.borrow_mut();
         let target = s.retarget(f64::from(left), f64::from(max_x), f64::from(delta)) as f32;
         if (target - left).abs() < 1e-4 {
@@ -611,8 +620,9 @@ impl TabStripGlide {
             return false;
         }
         s.last_placed = Some(left);
-        s.born = crate::smooth_scroll::glides_ended();
-        s.touchpad = touchpad.then(crate::smooth_scroll::TouchpadGlideGuard::acquire);
+        s.window = Some(window);
+        s.born = crate::smooth_scroll::glides_ended(Some(window));
+        s.touchpad = touchpad.then(|| crate::smooth_scroll::TouchpadGlideGuard::acquire(Some(window)));
         true
     }
 

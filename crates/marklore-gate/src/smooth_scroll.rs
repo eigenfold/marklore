@@ -93,60 +93,101 @@ const TOUCHPAD_STICKY_MS: u64 = 80;
 /// Upper bound on one frame's elapsed time (ms) for frame-stepped scroll and drag motion.
 pub(crate) const MAX_FRAME_DT_MS: f64 = 64.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GlideEpoch {
+    global: u64,
+    window: u64,
+}
+
+#[derive(Default)]
+struct WindowGlides {
+    ended: u64,
+    active_touchpad: usize,
+}
+
+#[derive(Default)]
+struct GestureAxis {
+    scroll: gpui::OngoingScroll,
+    /// What the event being dispatched came to; forgotten when it is done.
+    this_event: Option<gpui::Point<Pixels>>,
+}
+
 thread_local! {
     static LAST_TOUCHPAD_PIXELS: Cell<Option<Instant>> = const { Cell::new(None) };
-    static ACTIVE_TOUCHPAD_GLIDES: Cell<usize> = const { Cell::new(0) };
-    /// Counts how often the glides of a wheel or touchpad were ended all at once.
-    static GLIDES_ENDED: Cell<u64> = const { Cell::new(0) };
+    static GLOBAL_GLIDES_RESET: Cell<u64> = const { Cell::new(0) };
+    static WINDOW_GLIDES: RefCell<std::collections::HashMap<Option<gpui::WindowId>, WindowGlides>> =
+        RefCell::new(std::collections::HashMap::new());
+    static WINDOW_GESTURE_AXIS: RefCell<std::collections::HashMap<gpui::WindowId, GestureAxis>> =
+        RefCell::new(std::collections::HashMap::new());
     static VIEW_SCROLL_EPOCHS: RefCell<std::collections::HashMap<EntityId, u64>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// One running touchpad glide among those of the thread.
+/// One running touchpad glide in `window`.
 pub(crate) struct TouchpadGlideGuard {
-    born: u64,
+    window: Option<gpui::WindowId>,
+    born: GlideEpoch,
 }
 
 impl TouchpadGlideGuard {
-    pub(crate) fn acquire() -> Self {
-        ACTIVE_TOUCHPAD_GLIDES.with(|n| n.set(n.get().saturating_add(1)));
-        Self { born: glides_ended() }
+    pub(crate) fn acquire(window: Option<gpui::WindowId>) -> Self {
+        let born = glides_ended(window);
+        WINDOW_GLIDES.with(|m| {
+            let mut m = m.borrow_mut();
+            let g = m.entry(window).or_default();
+            g.active_touchpad = g.active_touchpad.saturating_add(1);
+        });
+        Self { window, born }
     }
 }
 
 impl Drop for TouchpadGlideGuard {
     fn drop(&mut self) {
-        if self.born == glides_ended() {
-            ACTIVE_TOUCHPAD_GLIDES.with(|n| n.set(n.get().saturating_sub(1)));
+        if self.born == glides_ended(self.window) {
+            WINDOW_GLIDES.with(|m| {
+                if let Some(g) = m.borrow_mut().get_mut(&self.window) {
+                    g.active_touchpad = g.active_touchpad.saturating_sub(1);
+                }
+            });
         }
     }
 }
 
-/// A glide started by hand belongs to the value this had then, and is over
-/// once it has another.
-pub(crate) fn glides_ended() -> u64 {
-    GLIDES_ENDED.with(Cell::get)
+/// A glide started by hand in `window` belongs to the value this had then, and
+/// is over once it has another.
+pub(crate) fn glides_ended(window: Option<gpui::WindowId>) -> GlideEpoch {
+    let global = GLOBAL_GLIDES_RESET.with(Cell::get);
+    let win = WINDOW_GLIDES.with(|m| m.borrow().get(&window).map_or(0, |g| g.ended));
+    GlideEpoch { global, window: win }
 }
 
 /// A window hidden or minimised draws no frames: no glide in it goes on, and
-/// none counts as a running touchpad glide any more.
+/// none in it counts as a running touchpad glide any more. Other windows keep theirs.
 pub(crate) fn end_glides_when_hidden(window: &Window) {
+    let wid = window.window_handle().window_id();
     window
-        .observe_window_visibility(|visibility, _, _| {
+        .observe_window_visibility(move |visibility, _, _| {
             if !visibility.is_visible() {
-                end_hand_glides();
+                end_hand_glides_for(wid);
             }
         })
         .detach();
 }
 
-fn end_hand_glides() {
-    GLIDES_ENDED.with(|n| n.set(n.get().wrapping_add(1)));
-    ACTIVE_TOUCHPAD_GLIDES.with(|n| n.set(0));
+fn end_hand_glides_for(window: gpui::WindowId) {
+    WINDOW_GLIDES.with(|m| {
+        let mut m = m.borrow_mut();
+        let g = m.entry(Some(window)).or_default();
+        g.ended = g.ended.wrapping_add(1);
+        g.active_touchpad = 0;
+    });
+    WINDOW_GESTURE_AXIS.with(|m| {
+        m.borrow_mut().remove(&window);
+    });
 }
 
 fn is_touchpad_gliding() -> bool {
-    ACTIVE_TOUCHPAD_GLIDES.with(|n| n.get() > 0)
+    WINDOW_GLIDES.with(|m| m.borrow().values().any(|g| g.active_touchpad > 0))
 }
 
 fn record_touchpad_pixels(now: Instant) {
@@ -248,7 +289,14 @@ pub(crate) fn clear_touchpad_memory_for_test() {
 #[cfg(all(test, feature = "shot"))]
 pub(crate) fn forget_glides_for_test() {
     clear_touchpad_memory_for_test();
-    end_hand_glides();
+    GLOBAL_GLIDES_RESET.with(|n| n.set(n.get().wrapping_add(1)));
+    WINDOW_GLIDES.with(|m| {
+        for g in m.borrow_mut().values_mut() {
+            g.ended = g.ended.wrapping_add(1);
+            g.active_touchpad = 0;
+        }
+    });
+    WINDOW_GESTURE_AXIS.with(|m| m.borrow_mut().clear());
 }
 
 /// Minimal shift along the vertical axis to bring `[target_top, target_bottom]`
@@ -530,10 +578,12 @@ struct State {
     last: Option<Instant>,
     /// When each frame of the current glide ran, for the log line at its end.
     frames: Vec<Instant>,
-    /// Holds the thread-wide active touchpad glide count while this state glides on `Motion::Touchpad`.
+    /// Holds the active touchpad glide count of `window` while this state glides on `Motion::Touchpad`.
     touchpad_glide: Option<TouchpadGlideGuard>,
+    /// Window whose glide this state belongs to (`None` in headless unit tests).
+    window: Option<gpui::WindowId>,
     /// [`glides_ended`] when this glide was last aimed.
-    born: u64,
+    born: GlideEpoch,
     /// Detailed per-frame records kept in memory when `MARKLORE_FRAME_LOG=1`.
     frame_log: Vec<FrameRecord>,
     /// How many refreshes each frame stepped (frame clock), for the log.
@@ -565,7 +615,8 @@ impl State {
             last: None,
             frames: Vec::new(),
             touchpad_glide: None,
-            born: 0,
+            window: None,
+            born: GlideEpoch::default(),
             frame_log: Vec::new(),
             steps: [0; 3],
         }
@@ -598,9 +649,9 @@ impl State {
         self.outline || self.reveal_id.is_some() || self.motion == Motion::Caret
     }
 
-    /// The window was hidden while a hand's glide ran ([`end_hand_glides`]).
+    /// The window was hidden while a hand's glide ran ([`end_hand_glides_for`]).
     fn outlived(&self) -> bool {
-        self.active && !self.is_jump() && self.born != glides_ended()
+        self.active && !self.is_jump() && self.born != glides_ended(self.window)
     }
 
     fn stop_outlived(&mut self) -> bool {
@@ -614,7 +665,7 @@ impl State {
     fn sync_touchpad_glide(&mut self) {
         let want = self.active && self.motion == Motion::Touchpad;
         if want && self.touchpad_glide.is_none() {
-            self.touchpad_glide = Some(TouchpadGlideGuard::acquire());
+            self.touchpad_glide = Some(TouchpadGlideGuard::acquire(self.window));
         } else if !want {
             self.touchpad_glide = None;
         }
@@ -667,11 +718,20 @@ impl State {
         self.pending_inputs.record(tag);
     }
 
+    #[cfg(test)]
+    fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
+        self.by_in(delta, motion, min_delta, max_delta, None);
+    }
+
     /// Moves the target by `delta` (`min_delta..=max_delta` from where the
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
-    fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
+    fn by_in(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64, window: Option<gpui::WindowId>) {
         let prev_motion = self.motion;
-        self.born = glides_ended();
+        if self.window != window {
+            self.touchpad_glide = None;
+        }
+        self.window = window;
+        self.born = glides_ended(window);
         self.drag = None;
         self.before = None;
         // Another motion takes over from a dragged thumb where the page is:
@@ -1143,12 +1203,14 @@ impl SmoothScroller {
     /// not the page's.
     pub(crate) fn wheel(
         self: &Rc<Self>,
-        delta: gpui::ScrollDelta,
+        ev: &gpui::ScrollEvent,
         page: Size<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<WheelOutcome> {
-        let (delta, motion) = wheel_dy(delta, page)?;
+        let Some(WheelStep::Vertical { delta, motion }) = resolve_wheel_step(ev, page, window, cx) else {
+            return None;
+        };
         Some(self.scroll_wheel(delta, motion, window, cx))
     }
 
@@ -1344,7 +1406,7 @@ impl SmoothScroller {
         s.outline_dir = if outline { f64::from(delta.signum()) } else { 0.0 };
         s.reveal_id = reveal_id;
         // Bounds are from where the list is now, which `current - carry` stands for.
-        s.by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+        s.by_in(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta), Some(window.window_handle().window_id()));
         if !s.active {
             drop(s);
             self.list.pause_idle_measure(false);
@@ -1610,11 +1672,59 @@ pub(crate) const WHEEL_LINE_PX: f32 = 100.0 / 3.0;
 /// lines and pages are wheel notches (the gate's Windows platform reports a
 /// precision touchpad's deltas, which are not whole notches, as `Pixels`, as
 /// Electron's `isNotch` tells them apart).
+#[cfg(test)]
 pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(f32, Motion)> {
     let motion = if delta.precise() { Motion::Touchpad } else { Motion::Wheel };
     let pd = wheel_px(delta, px(WHEEL_LINE_PX), page);
     let (dx, dy) = (f32::from(pd.x), f32::from(pd.y));
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WheelStep {
+    Vertical { delta: f32, motion: Motion },
+    Horizontal { delta: f32 },
+}
+
+/// Decides the direction of `ev` once per event for `window` so an inner
+/// sideways box, an outer card and the page all see the same answer.
+fn resolve_wheel_step(ev: &gpui::ScrollEvent, page: Size<Pixels>, window: &Window, cx: &mut App) -> Option<WheelStep> {
+    let motion = if ev.delta.precise() { Motion::Touchpad } else { Motion::Wheel };
+    let raw = wheel_px(ev.delta, px(WHEEL_LINE_PX), page);
+    let by = if ev.delta.precise() {
+        let wid = window.window_handle().window_id();
+        WINDOW_GESTURE_AXIS.with(|m| {
+            let mut m = m.borrow_mut();
+            let axis = m.entry(wid).or_default();
+            if let Some(by) = axis.this_event {
+                return by;
+            }
+            let mut by = raw;
+            axis.scroll.filter(&mut by, ev.touch_phase);
+            axis.this_event = Some(by);
+            cx.defer(move |_| {
+                WINDOW_GESTURE_AXIS.with(|m| {
+                    if let Some(axis) = m.borrow_mut().get_mut(&wid) {
+                        axis.this_event = None;
+                    }
+                });
+            });
+            by
+        })
+    } else {
+        raw
+    };
+    let (dx, dy) = (f32::from(by.x), f32::from(by.y));
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    if dy != 0.0 && dy.abs() >= dx.abs() {
+        Some(WheelStep::Vertical { delta: -dy, motion })
+    } else if dx != 0.0 && dx.abs() > dy.abs() {
+        Some(WheelStep::Horizontal { delta: dx })
+    } else {
+        None
+    }
 }
 
 /// What a wheel or touchpad event means for Ctrl+wheel zooming.
@@ -1764,6 +1874,7 @@ struct Surface {
     target: ScrollTarget,
     view_id: EntityId,
     on_scroll: Option<OnScrollHook>,
+    content: u64,
 }
 
 /// Beside the entity that moves it: writing it, or reading that entity, as the
@@ -1811,7 +1922,7 @@ fn scroll_strip(
         }
         return WheelOutcome::of(was_gliding, moved);
     }
-    let moves = glide.aim(left, max_x, delta, touchpad);
+    let moves = glide.aim(left, max_x, delta, touchpad, window.window_handle().window_id());
     if moves && glide.wants_frame() {
         schedule_strip_tick(handle.clone(), glide.clone(), view_id, window);
     }
@@ -1855,8 +1966,6 @@ struct PanelScroller {
     state: State,
     surface: DrawnSurface,
     last_placed: Option<f32>,
-    /// The way a touchpad gesture over a sideways box took at its start.
-    axis: gpui::OngoingScroll,
 }
 
 impl PanelScroller {
@@ -1865,13 +1974,12 @@ impl PanelScroller {
             state: State::new(),
             surface,
             last_placed: None,
-            axis: gpui::OngoingScroll::default(),
         }
     }
 
     /// A wheel or touchpad event over the surface of `weak`.
     fn take(weak: &WeakEntity<Self>, ev: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
-        let Ok(Some(Surface { target, view_id, on_scroll })) =
+        let Ok(Some(Surface { target, view_id, on_scroll, .. })) =
             weak.read_with(cx, |s, _| s.surface.borrow().clone())
         else {
             return;
@@ -1905,9 +2013,9 @@ impl PanelScroller {
         let page = target.viewport_bounds().size;
         match target {
             ScrollTarget::Scroller(_, smooth) => {
-                smooth.wheel(ev.delta, page, window, cx).unwrap_or(WheelOutcome::IGNORED)
+                smooth.wheel(ev, page, window, cx).unwrap_or(WheelOutcome::IGNORED)
             }
-            ScrollTarget::Sideways(handle) => self.on_sideways_wheel(ev, page, &handle, view_id, cx),
+            ScrollTarget::Sideways(handle) => self.on_sideways_wheel(ev, page, &handle, view_id, window, cx),
             ScrollTarget::Strip(handle, glide) => match classify_tab_wheel(ev.delta, page.width) {
                 Some(TabWheelAction::Browse { delta, smooth }) => {
                     let raw = if ev.delta.precise() { Motion::Touchpad } else { Motion::Wheel };
@@ -1969,7 +2077,7 @@ impl PanelScroller {
         cx: &mut App,
         jump: impl FnOnce(f32, &mut Window, &mut App),
     ) -> WheelOutcome {
-        let Some((delta, motion)) = wheel_dy(ev.delta, page).filter(|(delta, _)| delta.is_finite()) else {
+        let Some(WheelStep::Vertical { delta, motion }) = resolve_wheel_step(ev, page, window, cx) else {
             return WheelOutcome::IGNORED;
         };
         let (min_delta, max_delta, clamped) = clamp_delta(top, max, delta);
@@ -1985,8 +2093,13 @@ impl PanelScroller {
             }
             return WheelOutcome::of(was_gliding, clamped != 0.0);
         }
-        self.state
-            .by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+        self.state.by_in(
+            f64::from(delta),
+            motion,
+            f64::from(min_delta),
+            f64::from(max_delta),
+            Some(window.window_handle().window_id()),
+        );
         if self.state.active && !self.state.scheduled {
             self.state.scheduled = true;
             schedule_panel_tick(weak, window);
@@ -2002,16 +2115,12 @@ impl PanelScroller {
         page: Size<Pixels>,
         handle: &ScrollHandle,
         view_id: EntityId,
+        window: &Window,
         cx: &mut App,
     ) -> WheelOutcome {
-        let mut by = wheel_px(ev.delta, px(WHEEL_LINE_PX), page);
-        if ev.delta.precise() {
-            self.axis.filter(&mut by, ev.touch_phase);
-        }
-        let (dx, dy) = (f32::from(by.x), f32::from(by.y));
-        if !dx.is_finite() || dx.abs() <= dy.abs() {
+        let Some(WheelStep::Horizontal { delta: dx }) = resolve_wheel_step(ev, page, window, cx) else {
             return WheelOutcome::IGNORED;
-        }
+        };
         let (left, max_x) = sideways_place(handle);
         let moved = place_sideways(handle, (left - dx).clamp(0.0, max_x));
         if moved {
@@ -2124,6 +2233,7 @@ pub(crate) struct SmoothWheel {
     shared: Option<PanelMotion>,
     on_scroll: Option<OnScrollHook>,
     use_own_bounds: bool,
+    content: u64,
 }
 
 /// What moves a surface, and the surface as last drawn.
@@ -2167,6 +2277,13 @@ impl SmoothWheel {
         self.use_own_bounds = true;
         self
     }
+
+    /// Binds a running glide to the content currently shown; when this changes,
+    /// the old glide ends while an ordinary redraw with the same value keeps it.
+    pub(crate) fn for_content(mut self, content: u64) -> Self {
+        self.content = content;
+        self
+    }
 }
 
 impl RenderOnce for SmoothWheel {
@@ -2182,10 +2299,22 @@ impl RenderOnce for SmoothWheel {
         if !self.use_own_bounds {
             self.target.own_wheel(weak.clone());
         }
+        let content_changed = motion
+            .surface
+            .borrow()
+            .as_ref()
+            .is_some_and(|prev| prev.content != self.content);
+        if content_changed {
+            motion.scroller.update(cx, |s, _| {
+                s.state.stop();
+                s.last_placed = None;
+            });
+        }
         *motion.surface.borrow_mut() = Some(Surface {
             target: self.target,
             view_id: window.current_view(),
             on_scroll: self.on_scroll,
+            content: self.content,
         });
         if !self.use_own_bounds {
             // Without an inset it lies in the padding box's content area: every child
@@ -2231,7 +2360,7 @@ impl RenderOnce for SmoothScrollDiv {
 
 /// `on_scroll` is called when the surface really moved.
 fn wheel_for(id: ElementId, target: ScrollTarget, on_scroll: Option<OnScrollHook>) -> SmoothWheel {
-    SmoothWheel { id, target, shared: None, on_scroll, use_own_bounds: false }
+    SmoothWheel { id, target, shared: None, on_scroll, use_own_bounds: false, content: 0 }
 }
 
 pub(crate) fn wheel_for_handle(

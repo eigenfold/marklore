@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod suite {
+pub(crate) mod suite {
     use super::super::*;
 
     impl InlineImageLayout {
@@ -911,7 +911,7 @@ mod suite {
         }
     }
 
-    fn make_test_gif(width: u16, height: u16, frames: &[(u16, u8)], netscape_loop: Option<u16>) -> Vec<u8> {
+    pub(crate) fn make_test_gif(width: u16, height: u16, frames: &[(u16, u8)], netscape_loop: Option<u16>) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"GIF89a");
         out.extend_from_slice(&width.to_le_bytes());
@@ -1402,7 +1402,7 @@ mod suite {
     const DECODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     #[cfg(feature = "shot")]
-    fn drain_anim_tasks(cx: &mut gpui::TestAppContext) {
+    pub(crate) fn drain_anim_tasks(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
         loop {
             executor.run_until_parked();
@@ -1474,7 +1474,7 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
-    fn load_gif_into_store(
+    pub(crate) fn load_gif_into_store(
         cx: &mut gpui::TestAppContext,
         store: &Entity<ImageStore>,
         key_id: u64,
@@ -1536,7 +1536,7 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
-    fn make_gif_paint(store: &Entity<ImageStore>, key_id: u64) -> std::rc::Rc<ImagePaint> {
+    pub(crate) fn make_gif_paint(store: &Entity<ImageStore>, key_id: u64) -> std::rc::Rc<ImagePaint> {
         std::rc::Rc::new(ImagePaint {
             image: PaintImage::Raster {
                 source: LoadSource::Data(Arc::from("")),
@@ -2204,7 +2204,7 @@ mod suite {
         TEST_GIF_PAINTS.with(|slot| slot.borrow_mut().clear());
     }
 
-    fn make_compact_solid_gif(
+    pub(crate) fn make_compact_solid_gif(
         width: u16,
         height: u16,
         frames: &[(u16, u8)],
@@ -2325,7 +2325,7 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
-    struct GifSizedView(Vec<(std::rc::Rc<ImagePaint>, Size<Pixels>)>);
+    pub(crate) struct GifSizedView(pub(crate) Vec<(std::rc::Rc<ImagePaint>, Size<Pixels>)>);
 
     #[cfg(feature = "shot")]
     impl gpui::Render for GifSizedView {

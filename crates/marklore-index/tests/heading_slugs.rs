@@ -36,7 +36,8 @@ fn index_matches_html_anchors_rule_table() {
         }
         // Hand-written legacy entity spelling must resolve to its element.
         if cols[6] != "-" {
-            assert!(parsed.has_anchor(cols[6]), "{}: missing old {}", cols[0], cols[6]);
+            let old_name = cols[6].split('>').next().unwrap();
+            assert!(parsed.has_anchor(old_name), "{}: missing old {old_name}", cols[0]);
         }
     }
 }
@@ -46,7 +47,7 @@ fn index_matches_html_places_rule_table() {
     let table = include_str!("../../marklore-core/tests/fixtures/rules/html-places.tsv");
     for row in table.lines().skip(1) {
         let cols: Vec<&str> = row.split('\t').collect();
-        let (what, md, entries_raw) = (cols[0], cols[1].replace("␊", "\n"), cols[4]);
+        let (what, md, entries_raw) = (cols[0], cols[1].replace("␊", "\n"), cols[6]);
         let parsed = parse_note(&md, "n.md");
         let got: Vec<String> = parsed
             .anchors

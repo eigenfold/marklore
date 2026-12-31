@@ -407,9 +407,9 @@ fn parse_body_inner(
             let parsed = if let Some(need) = need {
                 let (b, mut ps) = crate::read::parse_blocks_depth_with_places(slice, 0, need);
                 crate::places::PlaceNode::map_ranges(&mut ps, |r| {
-                    sp.from + r.start..sp.from + r.end
+                    Some(sp.from + r.start..sp.from + r.end)
                 });
-                ps.resize_with(b.len(), || crate::places::PlaceNode::None);
+                debug_assert_eq!(ps.len(), b.len());
                 out_places.extend(ps);
                 b
             } else {
@@ -502,7 +502,7 @@ fn parse_block_inner(
             }
             if need.is_some() {
                 crate::places::PlaceNode::map_ranges(&mut ps, |r| {
-                    body_range.start + r.start..body_range.start + r.end
+                    Some(body_range.start + r.start..body_range.start + r.end)
                 });
                 col_places.push(ps);
             }
