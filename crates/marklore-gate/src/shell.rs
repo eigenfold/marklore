@@ -1736,9 +1736,6 @@ impl Shell {
     }
 
     pub(crate) fn open_settings(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_inner(page, window, cx);
-    }
-    fn open_settings_inner(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
         let allowed = match self.top_l3_modal(cx) {
             None => !self.blocks_shell_keys(cx),
             Some(crate::appshell::TopModal::Settings) => self.tree_dialog.is_none(),
