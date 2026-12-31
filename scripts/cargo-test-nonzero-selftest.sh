@@ -113,6 +113,8 @@ check_case crlf-with-passes             0 "2 passed" "" -- bash "$fake" crlf-pas
 check_case colored-output               0 "running 2 tests" "" -- bash "$fake" colored
 check_case each-filter-both-match       0 "2 passed" "" --each-filter a b -- bash "$fake" each-both
 check_case each-filter-existing-sep     0 "1 passed" "" --each-filter a b -- bash "$fake" each-sep -- --nocapture
+CARGO_TEST_LIMIT=2 \
+check_case hung-test-is-named           1 "test a has been running for over" "stopped after 2s" -- bash -c "echo test a has been running for over 60 seconds; exec sleep 20"
 
 if (( bad )); then echo "cargo-test-nonzero-selftest: FAILED"; exit 1; fi
 echo "cargo-test-nonzero-selftest: OK"

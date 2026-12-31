@@ -25,6 +25,9 @@ case "${1:-}" in
 esac
 if [ $# -eq 0 ]; then usage; fi
 
+# Compiling included. The runner names every test that takes over a minute, so a stopped run shows which one hung.
+limit=${CARGO_TEST_LIMIT:-900}
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
@@ -32,8 +35,12 @@ run_one() {
   local ctx=$1
   shift
   local rc=0 counts seen passed ignored
-  "$@" > "$log" 2>&1 || rc=$?
+  timeout "$limit" "$@" > "$log" 2>&1 || rc=$?
   cat "$log"
+  if [ "$rc" -eq 124 ]; then
+    echo "ERROR cargo-test-nonzero: stopped after ${limit}s, a test may hang$ctx" >&2
+    return 1
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "ERROR cargo-test-nonzero: command exited $rc$ctx" >&2
     return 1
