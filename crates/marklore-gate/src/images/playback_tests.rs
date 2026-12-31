@@ -485,6 +485,31 @@ mod window_tests {
         make_gif_paint, make_test_gif,
     };
     use crate::images::{DECODED_BUDGET_BYTES, ImagePaint, ImageStore};
+    use crate::imganim::GifAnimStream;
+
+    fn picture_state(store: &ImageStore, stream: &GifAnimStream, keys: &[u64]) -> String {
+        let committed = store.test_committed_bytes();
+        let decoded = store.mem_detail().decoded_bytes;
+        let pictures: Vec<_> = keys.iter().map(|&key| {
+            let status = if store.test_is_loaded(key) {
+                "loaded"
+            } else if store.test_is_unloaded(key) {
+                "unloaded"
+            } else {
+                "pending/failed"
+            };
+            (key, status)
+        }).collect();
+        let p = stream.state.lock().unwrap();
+        let windows: Vec<_> = p.windows.iter().map(|(&id, w)| {
+            (id, p.visible(id), w.collecting, w.shown.map(|s| s.index), &w.frames, w.bytes)
+        }).collect();
+        format!(
+            "budget={} committed={committed} decoded={decoded} pictures={pictures:?} valid={} current={:?} next={:?} request={:?} headroom={} transfer={} windows(id,visible,collecting,shown,frames,bytes)={windows:?}",
+            stream.budget.budget(), p.valid, p.current.key, p.next.as_ref().map(|n| n.key),
+            p.request.as_ref().map(|r| r.target), p.round_headroom, p.in_transfer,
+        )
+    }
 
     struct StackedGifView(Vec<(Rc<ImagePaint>, Size<gpui::Pixels>)>);
 
@@ -518,6 +543,9 @@ mod window_tests {
         // 8 frames x 896x512 = 14 MiB; 500 cs delay holds headroom without prefetching yet.
         let frames: Vec<(u16, u8)> = (0..8).map(|i| (500, (i & 1) as u8)).collect();
         let gif = make_compact_solid_gif(896, 512, &frames, Some(0), 0, b'p');
+        let mib = 1024 * 1024;
+        let large = 896 * 512 * 4;
+        let fixed = gif.len() + frames.len() * std::mem::size_of::<Duration>();
         let stream = load_gif_into_store(&mut cx, &store, 2700, gif);
         let paint = make_gif_paint(&store, 2700);
         let window = cx.add_window(|w, _| {
@@ -529,45 +557,73 @@ mod window_tests {
             .update(&mut cx, |_, w, cx| w.draw(cx).clear(cx))
             .unwrap();
         drain_anim_tasks(&mut cx);
-        assert!(stream.has_kept_frames(), "initial round must be promised");
+        let state = |s: &ImageStore| picture_state(s, &stream, &[2700, 2701, 2702, 2703, 2704, 2705]);
+        let check_round = |s: &ImageStore, extra: usize| {
+            assert_eq!(
+                (s.test_committed_bytes(), s.mem_detail().decoded_bytes),
+                (fixed + 8 * large + extra, fixed + large + extra),
+                "one uploaded frame, seven promised: {}", state(s)
+            );
+        };
+        store.update(&mut cx, |s, _| {
+            assert!(stream.has_kept_frames(), "initial round must be promised: {}", state(s));
+            check_round(s, 0);
+        });
 
-        // (a) New still load evicts off-screen still, not the promised round.
+        // (a) Advance the cache clock as if each paint still showed 2700.
+        // With no painted keys even the visible GIF becomes an older eviction candidate.
         store.update(&mut cx, |s, cx| {
-            s.test_load_still(2701, 1024, 256, false, cx); // 1 MiB unpinned
-            s.test_advance_frames_and_evict(&[], 0, cx);
-            s.test_load_still(2702, 512, 512, true, cx); // 1 MiB pinned -> 14+1+1+hdr > 16 MiB
-            assert!(s.test_is_unloaded(2701), "off-screen still must yield first");
-            assert!(s.test_is_loaded(2702), "new still must stay");
-            assert!(stream.has_kept_frames(), "new still must not evict promised round");
+            s.test_load_still(2701, 1024, 256, false, cx);
+            s.test_advance_frames_and_evict(&[2700], 0, cx);
+            assert!(s.test_is_loaded(2701), "still must fit before pressure: {}", state(s));
+            check_round(s, mib);
+            s.test_load_still(2702, 512, 512, true, cx); // 14 + 1 + 1 MiB plus file and timeline
+            assert!(s.test_is_unloaded(2701), "off-screen still must yield first: {}", state(s));
+            assert!(s.test_is_loaded(2702), "new still must stay: {}", state(s));
+            assert!(stream.has_kept_frames(), "new still must not evict promised round: {}", state(s));
+            check_round(s, mib);
         });
 
         // (b) Still upgrade evicts off-screen still, not the promised round.
         store.update(&mut cx, |s, cx| {
-            s.test_advance_frames_and_evict(&[], 0, cx); // unpin 2702 (1 MiB)
-            s.test_load_still(2703, 512, 256, true, cx); // 0.5 MiB pinned
-            assert!(s.test_upgrade_still(2703, 1024, 384, true, cx)); // 1.5 MiB pinned
-            assert!(s.test_is_unloaded(2702), "unpinned still must yield to upgrade");
-            assert!(stream.has_kept_frames(), "upgrade must not evict promised round");
+            s.test_advance_frames_and_evict(&[2700], 0, cx); // unpin 2702
+            s.test_load_still(2703, 512, 256, true, cx);
+            assert!(s.test_is_loaded(2702), "still must fit before upgrade: {}", state(s));
+            check_round(s, mib + mib / 2);
+            assert!(s.test_upgrade_still(2703, 1024, 384, true, cx), "upgrade failed: {}", state(s));
+            assert!(s.test_is_unloaded(2702), "unpinned still must yield to upgrade: {}", state(s));
+            assert!(s.test_is_loaded(2703), "upgraded still must stay: {}", state(s));
+            assert!(stream.has_kept_frames(), "upgrade must not evict promised round: {}", state(s));
+            check_round(s, mib + mib / 2);
         });
 
         // (c) New GIF file load evicts off-screen still, not the promised round.
         store.update(&mut cx, |s, cx| {
-            s.test_advance_frames_and_evict(&[], 0, cx); // unpin 2703 (1.5 MiB)
+            s.test_advance_frames_and_evict(&[2700], 0, cx); // unpin 2703
+            assert!(s.test_is_loaded(2703), "still must fit before new file: {}", state(s));
         });
         let small_gif = make_compact_solid_gif(896, 512, &[(10, 0), (10, 1)], Some(0), 0, b'q');
+        let second_bytes = small_gif.len() + 2 * std::mem::size_of::<Duration>() + large;
         let _second = load_gif_into_store(&mut cx, &store, 2704, small_gif);
         store.update(&mut cx, |s, _| {
-            assert!(s.test_is_unloaded(2703), "off-screen still must yield to new gif");
-            assert!(stream.has_kept_frames(), "new gif must not evict promised round");
+            assert!(s.test_is_unloaded(2703), "off-screen still must yield to new gif: {}", state(s));
+            assert!(s.test_is_loaded(2704), "new gif must stay: {}", state(s));
+            assert!(stream.has_kept_frames(), "new gif must not evict promised round: {}", state(s));
+            check_round(s, second_bytes);
         });
 
         // (d) A pinned 9 MiB still forces the promised round to yield.
         store.update(&mut cx, |s, cx| {
             s.test_load_still(2705, 1536, 1536, true, cx);
-            assert!(s.test_is_loaded(2705), "pinned 9 MiB still must load");
+            assert!(s.test_is_loaded(2705), "pinned 9 MiB still must load: {}", state(s));
         });
         drain_anim_tasks(&mut cx);
-        assert!(!stream.has_kept_frames(), "pinned 9 MiB still must reclaim promised round");
+        store.update(&mut cx, |s, _| {
+            assert!(!stream.has_kept_frames(), "pinned still must reclaim promised round: {}", state(s));
+            assert!(s.test_is_loaded(2700), "playing gif must stay: {}", state(s));
+            let kept = fixed + large + second_bytes + 9 * mib;
+            assert_eq!((s.test_committed_bytes(), s.mem_detail().decoded_bytes), (kept, kept), "{}", state(s));
+        });
     }
 
     #[test]
@@ -643,6 +699,9 @@ mod window_tests {
             0,
             b'h',
         );
+        let large = 896 * 512 * 4;
+        let small = 224 * 128 * 4;
+        let fixed = gif.len() + 8 * std::mem::size_of::<Duration>();
         let stream = load_gif_into_store(&mut cx, &store, 2715, gif);
         let id = stream.image_id();
         let p_large = make_gif_paint(&store, 2715);
@@ -662,36 +721,76 @@ mod window_tests {
                 .unwrap();
         }
         drain_anim_tasks(&mut cx);
-        for _ in 0..2 {
+        let state = |cx: &mut gpui::TestAppContext| {
+            store.update(cx, |s, _| picture_state(s, &stream, &[2715]))
+        };
+        let check_bytes = |cx: &mut gpui::TestAppContext, committed: usize, decoded: usize| {
+            let actual = store.update(cx, |s, _| (s.test_committed_bytes(), s.mem_detail().decoded_bytes));
+            assert_eq!(actual, (fixed + committed, fixed + decoded), "{}", state(cx));
+        };
+        let shown = |cx: &mut gpui::TestAppContext| {
+            w_small.update(cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap()
+        };
+        // Only the large window can reserve a round. The small window has one
+        // full-size tile and the stream has one full-size frame ready ahead.
+        for frame in 1usize..=2 {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
+            assert_eq!(shown(&mut cx), vec![frame], "before hiding: {}", state(&mut cx));
+            check_bytes(&mut cx, 9 * large, (frame + 3) * large);
         }
-        assert!(stream.has_kept_frames(), "w_large must collect at 896x512");
+        assert!(stream.has_kept_frames(), "w_large must collect at 896x512: {}", state(&mut cx));
+        assert!(
+            w_large.update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(id, 0)).unwrap(),
+            "large window must still hold frame 0 before hiding: {}", state(&mut cx)
+        );
+        assert_eq!(
+            w_large.update(&mut cx, |_, w, cx| w.image_animation_debug_state(cx).1).unwrap(),
+            vec![2], "large window before hiding: {}", state(&mut cx)
+        );
         cx.simulate_window_visibility_change(w_large.into(), WindowVisibility::Hidden);
         drain_anim_tasks(&mut cx);
         assert!(
             !w_large
                 .update(&mut cx, |_, w, _| w.has_image_frame_atlas_entry(id, 0))
                 .unwrap(),
-            "hidden large window must prune extra frame 0"
+            "hidden large window must prune extra frame 0: {}", state(&mut cx)
         );
-        assert!(!stream.has_kept_frames(), "hiding large window must release round");
+        assert!(!stream.has_kept_frames(), "hiding large window must release round: {}", state(&mut cx));
+        // Both scenes still refer to frame 2. Frame 3 was prefetched before
+        // hiding and is still owed to the visible window at its original size.
+        assert!(stream.has_next_frame(), "missing prefetched frame 3: {}", state(&mut cx));
+        check_bytes(&mut cx, 3 * large, 3 * large);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        drain_anim_tasks(&mut cx);
+        assert_eq!(shown(&mut cx), vec![3], "prefetched frame must play: {}", state(&mut cx));
+        assert_eq!(stream.current_size(), (896, 512), "frame 3 must keep its size: {}", state(&mut cx));
+        // Only the next decode (frame 4) uses the remaining window's size.
+        check_bytes(&mut cx, 2 * large + small, 2 * large + small);
         assert!(
             store.update(&mut cx, |s, _| s.test_committed_bytes()) < 4 * 1024 * 1024,
-            "committed bytes must drop after hiding large window"
+            "committed bytes must drop after hiding large window: {}", state(&mut cx)
         );
-        for _ in 0..10 {
+        for step in 2usize..=10 {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
+            assert_eq!(shown(&mut cx), vec![(2 + step) % 8], "step {step}: {}", state(&mut cx));
+            assert_eq!(stream.current_size(), (224, 128), "small window must resize down: {}", state(&mut cx));
+            // One hidden tile, plus the small round (including lookahead).
+            check_bytes(&mut cx, large + 8 * small, large + step.min(8) * small);
         }
-        assert_eq!(stream.current_size(), (224, 128), "small window must resize down");
-        assert_eq!(stream.kept_frame_count(), 8, "small window must collect all 8 frames");
+        assert_eq!(stream.kept_frame_count(), 8, "small window must collect all 8 frames: {}", state(&mut cx));
         let decodes = stream.decoded_frame_count();
-        for _ in 0..8 {
+        for step in 1usize..=8 {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
+            assert_eq!(shown(&mut cx), vec![(4 + step) % 8], "replay step {step}: {}", state(&mut cx));
         }
-        assert_eq!(stream.decoded_frame_count(), decodes, "small window round must play with 0 decodes");
+        assert_eq!(
+            stream.decoded_frame_count(), decodes,
+            "small window round must play with 0 decodes: {}", state(&mut cx)
+        );
     }
 
     #[test]
