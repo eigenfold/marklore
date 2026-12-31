@@ -945,17 +945,17 @@ fn repaint(
     let hashes = tile_hashes(&content, TILE_SIZE, region);
 
     let views = crate::fast::layers::invalidate::content_views(window, &painting.prepaint_range);
+    let pictures = crate::fast::layers::lists::collect_pictures(
+        &window.next_frame.painted_images
+            [paint_start.painted_images_index..paint_end.painted_images_index],
+        &content.image_animations,
+    );
     let layer = layer_mut(window, &painting.id);
     let generation = layer.next_generation();
     let dirty = match &layer.record {
         Some(old) if old.background == background => dirty_tiles(&old.tile_hashes, &hashes),
         _ => all_tiles(&hashes),
     };
-    let pictures = crate::fast::layers::lists::collect_pictures(
-        &window.next_frame.painted_images
-            [paint_start.painted_images_index..paint_end.painted_images_index],
-        &content.image_animations,
-    );
     layer.record = Some(LayerRecord {
         content: LayerContent::from(content),
         generation,
