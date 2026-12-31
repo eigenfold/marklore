@@ -96,6 +96,8 @@ pub(crate) struct StateInner {
     pub(crate) last_laid_out_range: Range<usize>,
     /// marklore: index range of items held by the list's layer (visible + overscan).
     pub(crate) last_retained_range: Range<usize>,
+    /// marklore: see `ListState::own_wheel`.
+    wheel_owner: crate::fast::page_wheel::WheelOwner,
 }
 
 #[derive(Clone, Copy)]
@@ -420,7 +422,17 @@ impl ListState {
             content_gen: 0,
             last_laid_out_range: 0..0,
             last_retained_range: 0..0,
+            wheel_owner: crate::fast::page_wheel::WheelOwner::default(),
         })))
+    }
+
+    /// marklore: `handler` takes every wheel and touchpad event over this list,
+    /// where the list's own listener would have: after those of the elements in
+    /// it. That listener then moves nothing, also for the part of an event the
+    /// handler leaves unused. The last handler given counts; it must not hold
+    /// this list.
+    pub fn own_wheel(&self, handler: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static) {
+        self.0.borrow_mut().wheel_owner = crate::fast::page_wheel::WheelOwner::new(handler);
     }
 
     fn unmeasured_items(count: usize, size_hint: Option<Size<Pixels>>) -> SumTree<ListItem> {
@@ -2599,6 +2611,11 @@ impl Element for List {
         let mut fast_wheel = crate::fast::page_wheel::ListWheelScroll::new(window);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                // marklore: the application moves this one (`ListState::own_wheel`).
+                let owner = list_state.0.borrow().wheel_owner.clone();
+                if owner.take(event, window, cx) {
+                    return;
+                }
                 crate::fast::page_wheel::ListWheelScroll::accumulate(&mut fast_wheel, event.delta);
                 list_state.0.borrow_mut().scroll(
                     &scroll_top,

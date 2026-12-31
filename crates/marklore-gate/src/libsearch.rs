@@ -1573,9 +1573,14 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
             .when(i == 0 && s.hierarchy.len() > 0, |d| d.mt(px(css::NOTE_GAP)))
             .into_any_element()
     });
+    let scrolled = cx.weak_entity();
+    let on_scroll: crate::smooth_scroll::OnScrollHook = Rc::new(move |_, cx| {
+        let _ = scrolled.update(cx, |shell, cx| shell.on_sidebar_list_scrolled(cx));
+    });
     let list = s.hierarchy.mount_fixed(
         list,
         "library-search-results-smooth",
+        Some(on_scroll),
         |ix, hrow| {
             let row = &shown.rows[ix];
             let (view, result) = (&shown.notes[row.note], &shown.found.results[row.note]);
@@ -3150,6 +3155,35 @@ mod tests {
         vcx.simulate_modifiers_change(gpui::Modifiers::default());
         refresh(vcx);
         vcx.run_until_parked();
+
+        // A wheel that moves the results closes the preview of the row that was under the
+        // pointer; one that goes sideways moves nothing and leaves it open.
+        crate::smooth_scroll::forget_glides_for_test();
+        let preview_open = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_search_active())
+        };
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.peek_library_result(1, false, true, w, cx)));
+        vcx.run_until_parked();
+        assert!(preview_open(vcx), "setup: a result's preview is open");
+        let wheel = |vcx: &mut gpui::VisualTestContext, delta: gpui::Point<f32>| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: first,
+                        delta: gpui::ScrollDelta::Lines(delta),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| shell.read(cx).search.as_ref().unwrap().scroll_offset_y())
+        };
+        assert_eq!(wheel(vcx, gpui::point(-3.0, -1.0)), Some(0.0), "sideways moves no results");
+        assert!(preview_open(vcx), "sideways leaves the preview open");
+        assert!(wheel(vcx, gpui::point(0.0, -1.0)).is_some_and(|y| y > 0.0), "the results scroll");
+        assert!(!preview_open(vcx), "the preview closes with its row gone");
+        assert_eq!(wheel(vcx, gpui::point(0.0, 9.0)), Some(0.0), "back at the top");
 
         // 2. Keyboard stepping at both ends (Up in input no-op, Down enters 0, clamps at end, Home/End unhandled,
         //    Up from 0 returns focus to input) and off-screen reveal into view.

@@ -91,13 +91,21 @@ pub fn index_links_in(
 fn badge_presence(found: FolderMatch<PathBuf>) -> Option<bool> {
     match found {
         FolderMatch::One(real) => Some(index_link_present(&real)),
-        FolderMatch::Ambiguous => None,
+        FolderMatch::Ambiguous | FolderMatch::Unreadable => None,
         FolderMatch::None => Some(false),
     }
 }
 
 pub fn badge_presence_in(folders: &mut crate::treeops::Listings, path: &Path) -> Option<bool> {
-    badge_presence(resolve_path_on_disk_in(folders, None, path))
+    badge_presence_with(folders, path, false)
+}
+
+pub fn badge_presence_with(
+    folders: &mut crate::treeops::Listings,
+    path: &Path,
+    allow_fast: bool,
+) -> Option<bool> {
+    badge_presence(resolve_path_on_disk_with(folders, None, path, allow_fast))
 }
 
 pub fn missing_links(links: &[IndexLink]) -> usize {
@@ -137,12 +145,86 @@ pub fn exact_path_key(path: &Path) -> String {
     crate::backlinks::join_split(&sp)
 }
 
+/// Confirms `dir/name` exists with exact letter case and no same-case twin
+/// without enumerating `dir` when the OS can verify that cheaply.
+fn exact_child_without_listing(dir: &Path, name: &std::ffi::OsStr) -> Option<(PathBuf, fs::Metadata)> {
+    let candidate = dir.join(name);
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if link(&meta) {
+        return None;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let canon = fs::canonicalize(&candidate).ok()?;
+        (canon.file_name() == Some(name)).then_some((candidate, meta))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let name_str = name.to_str()?;
+        if !name_str.is_ascii() {
+            return None;
+        }
+        let Some(pos) = name_str.bytes().position(|b| b.is_ascii_alphabetic()) else {
+            return Some((candidate, meta));
+        };
+        let mut alt = name_str.as_bytes().to_vec();
+        alt[pos] = if alt[pos].is_ascii_uppercase() {
+            alt[pos].to_ascii_lowercase()
+        } else {
+            alt[pos].to_ascii_uppercase()
+        };
+        let alt_name = std::str::from_utf8(&alt).ok()?;
+        match fs::symlink_metadata(dir.join(alt_name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some((candidate, meta)),
+            Ok(alt_meta) => {
+                use std::os::unix::fs::MetadataExt;
+                ((alt_meta.dev(), alt_meta.ino()) != (meta.dev(), meta.ino()))
+                    .then_some((candidate, meta))
+            }
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (candidate, meta);
+        None
+    }
+}
+
+fn resolve_step_in(
+    folders: &mut crate::treeops::Listings,
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    allow_fast: bool,
+) -> FolderMatch<(PathBuf, fs::Metadata)> {
+    if allow_fast
+        && !folders.has_listed(dir)
+        && let Some(hit) = exact_child_without_listing(dir, name)
+    {
+        return FolderMatch::One(hit);
+    }
+    let next = match folders.resolve(&dir.join(name)) {
+        FolderMatch::One(found) => found,
+        FolderMatch::None => return FolderMatch::None,
+        FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+        FolderMatch::Unreadable => return FolderMatch::Unreadable,
+    };
+    let Ok(meta) = fs::symlink_metadata(&next) else {
+        return FolderMatch::None;
+    };
+    if link(&meta) {
+        return FolderMatch::None;
+    }
+    FolderMatch::One((next, meta))
+}
+
 /// Resolves `spelled` against the entries actually present on disk, returning
-/// `FolderMatch::One(path)` (spelled as on disk), `FolderMatch::None`, or
-/// `FolderMatch::Ambiguous`. When `library_root` is `Some(root)`, checks
-/// containment, hidden names, and rejects links along the relative path.
+/// `FolderMatch::One(path)` (spelled as on disk), `FolderMatch::None`,
+/// `FolderMatch::Ambiguous`, or `FolderMatch::Unreadable`. When `library_root`
+/// is `Some(root)`, checks containment, hidden names, and rejects links along
+/// the relative path.
 pub fn resolve_path_on_disk(library_root: Option<&Path>, spelled: &Path) -> FolderMatch<PathBuf> {
-    resolve_path_on_disk_in(&mut crate::treeops::Listings::default(), library_root, spelled)
+    resolve_path_on_disk_with(&mut crate::treeops::Listings::default(), library_root, spelled, false)
 }
 
 pub fn resolve_path_on_disk_in(
@@ -150,9 +232,20 @@ pub fn resolve_path_on_disk_in(
     library_root: Option<&Path>,
     spelled: &Path,
 ) -> FolderMatch<PathBuf> {
+    resolve_path_on_disk_with(folders, library_root, spelled, false)
+}
+
+pub fn resolve_path_on_disk_with(
+    folders: &mut crate::treeops::Listings,
+    library_root: Option<&Path>,
+    spelled: &Path,
+    allow_fast: bool,
+) -> FolderMatch<PathBuf> {
     if let Some(root) = library_root {
-        let Ok(root_meta) = fs::symlink_metadata(root) else {
-            return FolderMatch::None;
+        let root_meta = match fs::symlink_metadata(root) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return FolderMatch::None,
+            Err(_) => return FolderMatch::Unreadable,
         };
         if link(&root_meta) {
             return FolderMatch::None;
@@ -175,18 +268,13 @@ pub fn resolve_path_on_disk_in(
             if hidden(&name.to_string_lossy()) {
                 return FolderMatch::None;
             }
-            let next = match folders.resolve(&cur.join(name)) {
+            let (next, _meta) = match resolve_step_in(folders, &cur, name, allow_fast) {
                 FolderMatch::One(found) => found,
                 FolderMatch::None => return FolderMatch::None,
                 FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+                FolderMatch::Unreadable => return FolderMatch::Unreadable,
             };
             if next.file_name().is_some_and(|n| hidden(&n.to_string_lossy())) {
-                return FolderMatch::None;
-            }
-            let Ok(meta) = fs::symlink_metadata(&next) else {
-                return FolderMatch::None;
-            };
-            if link(&meta) {
                 return FolderMatch::None;
             }
             cur = next;
@@ -215,17 +303,12 @@ pub fn resolve_path_on_disk_in(
     };
     let mut resolved = base;
     for name in rest.into_iter().rev() {
-        let next = match folders.resolve(&resolved.join(&name)) {
+        let (next, _meta) = match resolve_step_in(folders, &resolved, &name, allow_fast) {
             FolderMatch::One(found) => found,
             FolderMatch::None => return FolderMatch::None,
             FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+            FolderMatch::Unreadable => return FolderMatch::Unreadable,
         };
-        let Ok(meta) = fs::symlink_metadata(&next) else {
-            return FolderMatch::None;
-        };
-        if link(&meta) {
-            return FolderMatch::None;
-        }
         resolved = next;
     }
     FolderMatch::One(resolved)
@@ -1102,12 +1185,20 @@ fn linked_folder_dir_in(
         FolderMatch::One(dir) => dir,
         FolderMatch::None => return FolderMatch::None,
         FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+        FolderMatch::Unreadable => return FolderMatch::Unreadable,
     };
     let Ok(meta) = fs::symlink_metadata(&dir) else {
         return FolderMatch::None;
     };
     if link(&meta) || !meta.is_dir() {
         return FolderMatch::None;
+    }
+    if let Some(idx_name) = crate::index_list::explicit_folder_index_name(href) {
+        match resolve_path_on_disk_in(folders, Some(base), &dir.join(&idx_name)) {
+            FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+            FolderMatch::Unreadable => return FolderMatch::Unreadable,
+            FolderMatch::One(_) | FolderMatch::None => {}
+        }
     }
     let fallback = dir
         .file_name()

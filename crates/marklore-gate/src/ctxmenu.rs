@@ -1349,9 +1349,9 @@ impl Editor {
         self.ctx_menu = None;
         self.finish_composition(cx);
         self.end_source_composition(cx);
-        self.stop_drag();
+        self.finish_drag(cx);
         if let Some(src) = self.modes.source.clone() {
-            src.update(cx, |s, _| s.end_drag());
+            src.update(cx, |s, cx| s.finish_drag(cx));
         }
         if self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
             self.cancel_index_drag(cx);

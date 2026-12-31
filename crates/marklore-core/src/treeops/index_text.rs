@@ -77,7 +77,10 @@ pub(super) fn find_index_with<T>(
     if let Some(index) = check(folders, folder.join(INDEX_NAMES[0])) {
         return Some(index);
     }
-    let names = folders.names(folder);
+    let Ok(raw) = folders.read_names(folder) else {
+        return None;
+    };
+    let names: Vec<String> = raw.into_iter().filter_map(|n| n.into_string().ok()).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     in_index_order(&names).into_iter().find_map(|name| check(folders, folder.join(name)))
 }
@@ -179,18 +182,8 @@ pub(super) fn edit_index_text(
 }
 
 /// The index with an entry for `name`: under that of `under`, else last; None
-/// when it has one.
-pub fn insert_entry(
-    text: &str,
-    name: &str,
-    folder: bool,
-    title: Option<&str>,
-    under: Option<&str>,
-) -> Option<String> {
-    insert_entry_in(text, &FolderNames::default(), name, folder, title, under)
-}
-
-pub(super) fn insert_entry_in(
+/// when it has one or `names` cannot resolve `name`.
+pub fn insert_entry_in(
     text: &str,
     names: &FolderNames,
     name: &str,
@@ -198,6 +191,9 @@ pub(super) fn insert_entry_in(
     title: Option<&str>,
     under: Option<&str>,
 ) -> Option<String> {
+    if names.is_unreadable() {
+        return None;
+    }
     let scan = index_list::scan_index(text);
     let entries = &scan.entries;
     if names.entry_of(entries, name).is_some() {
@@ -211,11 +207,7 @@ pub(super) fn insert_entry_in(
     scan.insert_at(title, &href_for(name, folder), target, DropPlace::Into, None).map(|edit| edit.text)
 }
 
-pub fn remove_entry(text: &str, name: &str) -> Option<String> {
-    remove_entry_in(text, &FolderNames::default(), name)
-}
-
-pub(super) fn remove_entry_in(text: &str, names: &FolderNames, name: &str) -> Option<String> {
+pub fn remove_entry_in(text: &str, names: &FolderNames, name: &str) -> Option<String> {
     let scan = index_list::scan_index(text);
     let i = names.entry_of(&scan.entries, name)?;
     scan.remove_at(i).map(|edit| edit.text)
@@ -457,15 +449,10 @@ pub struct SubtreeItem {
 }
 
 /// What `name` stands for in the index with what is listed under it, each
-/// child once.
-pub fn subtree_of(text: &str, name: &str) -> Vec<SubtreeItem> {
-    subtree_in(&index_list::scan_index(text), &FolderNames::default(), None, name)
-}
-
-pub(super) fn subtree_in(
+/// distinct file in `names` once.
+pub fn subtree_in(
     scan: &index_list::IndexScan,
     names: &FolderNames,
-    disk_names: Option<&[String]>,
     name: &str,
 ) -> Vec<SubtreeItem> {
     let Some(i) = names.entry_of(&scan.entries, name) else {
@@ -474,24 +461,13 @@ pub(super) fn subtree_in(
     let mut out = Vec::new();
     let mut name_of: HashMap<usize, String> = HashMap::new();
     let mut seen_disk: HashSet<usize> = HashSet::new();
-    let mut seen_name: HashSet<String> = HashSet::new();
     for entry in &scan.entries[i..=index_list::last_under(scan, i)] {
         let Some(entry_name) = &entry.name else { continue };
-        let resolved = match disk_names {
-            Some(disk) => {
-                let Some(idx) = names.find(entry_name) else { continue };
-                if !seen_disk.insert(idx) {
-                    continue;
-                }
-                disk[idx].clone()
-            }
-            None => {
-                if !seen_name.insert(entry_name.to_lowercase()) {
-                    continue;
-                }
-                entry_name.clone()
-            }
-        };
+        let Some(idx) = names.find(entry_name) else { continue };
+        if !seen_disk.insert(idx) {
+            continue;
+        }
+        let Some(resolved) = names.name(idx).map(str::to_string) else { continue };
         let parent = std::iter::successors(entry.parent, |&up| scan.entries[up].parent)
             .find_map(|up| name_of.get(&up).cloned());
         name_of.insert(entry.index, resolved.clone());

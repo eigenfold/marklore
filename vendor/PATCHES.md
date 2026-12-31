@@ -339,9 +339,10 @@ gpui-fast crates goes with them.
   demand-driven `AnimatedImageSource` / `AnimatedImageFrame` /
   `AnimatedImageStep` interface (`Window::paint_animated_image_source`,
   `App`/`Window::{drop_animated_image, prune_animated_image_frames}`,
-  weak source references in retained rows/scenes and `PendingAnimOp::Prune`,
-  atlas-only frame retention with CPU pixel release (`frame_uploaded`,
-  `atlas_bytes_changed`, `request_pixels`), `retention_epoch`-gated sweeping,
+  explicitly invalidatable weak sources and shared still/animated row invalidation,
+  per-window versioned atlas confirmations and incremental byte totals
+  (`frame_uploaded`, `frame_removed`, `atlas_bytes_changed`, `request_pixels`),
+  `retention_epoch`-gated sweeping,
   safe tile replacement before removing the old tile,
   `image_decode_waiters` for per-window subscriptions, per-picture deadlines
   and placement sizes, cumulative `ImageTimeline` lookup, and atlas resolution
@@ -381,6 +382,17 @@ gpui-fast crates goes with them.
   (marklore, tests only): also give what is drawn inside rounded clips, which
   has a scene of its own; a test that counted only the root took a drawn table
   or picture for a missing one.
+- `src/elements/div.rs` `ScrollHandle::own_wheel`, `src/elements/list.rs`
+  `ListState::own_wheel` (marklore): the element's own wheel listener hands the
+  event to the application's handler (`fast/page_wheel.rs` `WheelOwner`) and
+  moves nothing itself. Before, whatever the application left unused (a
+  sideways or slanting event) moved the element beneath it, and nobody was
+  told; and a listener of the application's own beside the element's came
+  before those of the boxes in it, so the outer of two boxes moved
+  (`smooth_scroll.rs` `SmoothWheel`).
+- `src/app.rs` `App::on_entity_release` (marklore): `observe_release` for a
+  caller that knows the entity by its id alone, so what is kept for a view can
+  go with the view.
 
 ## Dropped in the 0.1.24 rebase
 

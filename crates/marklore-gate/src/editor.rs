@@ -1864,7 +1864,7 @@ impl Editor {
     /// let go, or the note ends.
     pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
-            if self.stop_drag() {
+            if self.finish_drag(cx) {
                 cx.notify();
             }
             return;
@@ -2599,23 +2599,6 @@ impl Editor {
         if stamped == cur {
             return;
         }
-        if self.modes.is_source() {
-            if let Some(src) = self.modes.source.clone() {
-                src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
-            }
-            if let Some(front) = marklore_core::properties::split_front(&stamped) {
-                if self.doc.has_frontmatter() {
-                    self.doc
-                        .set_frontmatter_source(&TextPath::top(0), front.source.to_string());
-                }
-            }
-            if self.modes.verbatim.is_some() {
-                self.modes.verbatim = Some(stamped);
-            }
-            self.bump_rev_keep_redo();
-            cx.notify();
-            return;
-        }
         if let Some(front) = marklore_core::properties::split_front(&stamped) {
             let new_fm = front.source.to_string();
             let old_fm = self
@@ -2628,10 +2611,18 @@ impl Editor {
                 self.undo.update_frontmatter_snapshots(&self.doc, old, &new_fm);
             }
         }
+        let source = self.modes.source.clone().filter(|_| self.modes.is_source());
+        if let Some(src) = &source {
+            src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
+        }
         if self.modes.verbatim.is_some() {
             self.modes.verbatim = Some(stamped);
         }
         self.bump_rev_keep_redo();
+        if self.modes.is_source() {
+            cx.notify();
+            return;
+        }
         if !self.doc.blocks.is_empty() {
             self.note_height_row(0, false);
         }
@@ -2786,16 +2777,14 @@ impl Editor {
     }
 
     /// Scrolled by hand: an outline entry clicked is no longer kept marked
-    /// (Electron `outline.release`), and the place read decides again.
+    /// (Electron `outline.release`), and the place read decides again. Comes
+    /// after the movement; what would pull the page back ended before it
+    /// (`end_navigation_before_scroll`).
     pub(crate) fn note_manual_scroll(&mut self, cx: &mut Context<Self>) {
         self.pending_index_scroll = None;
         self.last_spy_sent = None;
         self.zoom_pin = None;
         self.clear_reading_pin();
-        let had_reveal = self.drag_state_mut().reveal.cancel();
-        if had_reveal || self.smooth_scroll.has_reveal_id() {
-            self.smooth_scroll.cancel();
-        }
         self.drag.pending_pin = None;
         if self.dragging {
             self.drag.pending_drag_sample = self.drag.last_pos;

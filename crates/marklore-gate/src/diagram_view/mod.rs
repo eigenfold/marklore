@@ -39,7 +39,7 @@ use marklore_core::{Block, BlockId, RawKind};
 
 use crate::diagram::{self, CompileKey, Fit, RasterKey};
 use crate::editor::Editor;
-use crate::images::raster_cache::{RasterCache, RasterQueue};
+use crate::images::raster_cache::{Evictions, RasterCache, RasterQueue};
 use crate::icons::Icon;
 
 use zoom::{
@@ -275,9 +275,6 @@ pub(super) struct Store {
     bitmaps: RasterCache<RasterPicture, RasterKey, Arc<RenderImage>>,
     next_id: u64,
     stats: Stats,
-    paint_frame: u64,
-    screen_epoch: u64,
-    last_screen_sig: u64,
     compile_clock: u64,
     #[cfg(feature = "shot")]
     compile_over_logged: bool,
@@ -288,10 +285,7 @@ pub(super) struct Store {
     pub(super) inline_zooms: HashMap<(EntityId, BlockId), f32>,
     pub(super) inline_zoom_gen: u64,
     pub(super) inline_scrolls: HashMap<(EntityId, BlockId), gpui::ScrollHandle>,
-    #[cfg(any(feature = "shot", test))]
-    evicted_compiles: HashMap<CompileKey, (u64, u64)>,
-    #[cfg(any(feature = "shot", test))]
-    compile_thrash: u64,
+    evictions: Evictions<CompileKey>,
 }
 
 impl Default for Store {
@@ -306,9 +300,6 @@ impl Default for Store {
             bitmaps: RasterCache::new(RASTER_BUDGET),
             next_id: 0,
             stats: Stats::default(),
-            paint_frame: 1,
-            screen_epoch: 0,
-            last_screen_sig: 0,
             compile_clock: 0,
             #[cfg(feature = "shot")]
             compile_over_logged: false,
@@ -319,58 +310,19 @@ impl Default for Store {
             inline_zooms: HashMap::new(),
             inline_zoom_gen: 0,
             inline_scrolls: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            evicted_compiles: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            compile_thrash: 0,
+            evictions: Evictions::new(),
         }
     }
 }
 
 impl Store {
-    fn is_pinned_frame(&self, frame: u64) -> bool {
-        frame > 0 && self.paint_frame.saturating_sub(frame) <= 1
-    }
-
     fn begin_paint_frame(&mut self, screen_sig: u64) {
-        if self.last_screen_sig != 0 && self.last_screen_sig != screen_sig {
-            self.screen_epoch = self.screen_epoch.saturating_add(1);
-        }
-        self.last_screen_sig = screen_sig;
-        self.paint_frame = self.paint_frame.saturating_add(1);
-        self.bitmaps.begin_frame(self.screen_epoch);
-        #[cfg(any(feature = "shot", test))]
-        {
-            let frame = self.paint_frame;
-            let epoch = self.screen_epoch;
-            self.evicted_compiles
-                .retain(|_, &mut (ef, ep)| ef == frame || ep == epoch);
-        }
+        self.bitmaps.begin_frame(screen_sig);
+        self.evictions.prune(self.bitmaps.frames());
     }
-
-    #[cfg(any(feature = "shot", test))]
-    fn note_compile_miss(&mut self, key: &CompileKey) {
-        if let Some((evict_frame, evict_epoch)) = self.evicted_compiles.remove(key)
-            && (evict_frame == self.paint_frame || evict_epoch == self.screen_epoch)
-        {
-            self.compile_thrash += 1;
-            #[cfg(all(feature = "shot", not(test)))]
-            {
-                let msg = format!(
-                    "cache thrash in compiled_diagrams: evicted on-screen diagram recompiled (frame={}, evict_frame={evict_frame}, epoch={evict_epoch})",
-                    self.paint_frame
-                );
-                crate::log(&msg);
-                assert!(false, "{msg}");
-            }
-        }
-    }
-
-    #[cfg(not(any(feature = "shot", test)))]
-    fn note_compile_miss(&mut self, _key: &CompileKey) {}
 
     fn mark_compiled_painted(&mut self, key: &CompileKey) {
-        let frame = self.paint_frame;
+        let frame = self.bitmaps.frames().current();
         if let Some(ce) = self.compiled.get_mut(key) {
             self.compile_clock += 1;
             ce.last_used = self.compile_clock;
@@ -389,7 +341,7 @@ impl Store {
             self.compile_clock += 1;
             self.compile_clock
         };
-        let frame = self.paint_frame;
+        let frame = self.bitmaps.frames().current();
         let entry = self.compiled.get_mut(key)?;
         if entry.raw.as_ref() != raw {
             return None;
@@ -400,17 +352,17 @@ impl Store {
     }
 
     fn trim_compiled(&mut self) {
+        let frames = self.bitmaps.frames();
         while self.compiled.len() > COMPILE_ENTRIES {
             let victim = self
                 .compiled
                 .iter()
-                .filter(|(_, entry)| !self.is_pinned_frame(entry.painted_frame))
+                .filter(|(_, entry)| !frames.is_pinned(entry.painted_frame))
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| *k);
             let Some(k) = victim else { break };
             self.compiled.remove(&k);
-            #[cfg(any(feature = "shot", test))]
-            self.evicted_compiles.insert(k, (self.paint_frame, self.screen_epoch));
+            self.evictions.record(&k, frames);
         }
         #[cfg(feature = "shot")]
         if self.compiled.len() > COMPILE_ENTRIES && !self.compile_over_logged {
@@ -424,11 +376,10 @@ impl Store {
 
     /// Keeps `outcome` for `key`, evicting only entries not painted in the last two frames.
     fn keep(&mut self, key: CompileKey, raw: Arc<str>, outcome: Outcome, pinned: bool) {
-        #[cfg(any(feature = "shot", test))]
-        self.evicted_compiles.remove(&key);
+        self.evictions.forget(&key);
         self.compile_clock += 1;
         let last_used = self.compile_clock;
-        let painted_frame = if pinned { self.paint_frame } else { 0 };
+        let painted_frame = if pinned { self.bitmaps.frames().current() } else { 0 };
         self.compiled.insert(
             key,
             CompiledEntry {
@@ -780,7 +731,7 @@ pub fn stats() -> Stats {
         let s = s.borrow();
         Stats {
             #[cfg(feature = "shot")]
-            thrash: s.compile_thrash + s.bitmaps.thrash_count(),
+            thrash: s.evictions.repeated() + s.bitmaps.thrash_count(),
             ..s.stats
         }
     })
@@ -1153,7 +1104,8 @@ pub(super) fn request_compile(
             }
             return None;
         }
-        s.note_compile_miss(&key);
+        let frames = s.bitmaps.frames();
+        s.evictions.note_miss(&key, frames, "compiled_diagrams");
         s.compiling.insert(key, vec![compile_waiter]);
         s.next_id += 1;
         Some(s.next_id)
@@ -2669,7 +2621,7 @@ mod tests {
         st.keep(kz, extra, Outcome::Failed("err".into()), true);
         assert_eq!(st.compiled.len(), COMPILE_ENTRIES);
         assert!(!st.compiled.contains_key(&k0));
-        assert_eq!(st.compile_thrash, 0);
+        assert_eq!(st.evictions.repeated(), 0);
     }
 
     #[test]
@@ -2816,6 +2768,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(body(vcx).is_some(), "the diagram is drawn again");
         ed.update(vcx, |e, cx| {
+            e.end_navigation_before_scroll();
             e.note_manual_scroll(cx);
             e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
             cx.notify();

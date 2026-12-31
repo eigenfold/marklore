@@ -379,10 +379,11 @@ pub(crate) fn scaled_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u
     }
 }
 
-async fn decode_gif_initial(
+pub(crate) async fn decode_gif_initial(
     bytes: Vec<u8>,
     target: DecodeTarget,
     anim_budget: Arc<AnimBudget>,
+    pool: crate::imganim::DecoderPool,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
     let (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc) = {
         let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
@@ -414,8 +415,8 @@ async fn decode_gif_initial(
         (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc)
     };
 
-    let gif = crate::imganim::DecodedGif::open(
-        bytes.into(), out_w, out_h, max_alloc, header, anim_budget,
+    let gif = crate::imganim::DecodedGif::open_with_pool(
+        bytes.into(), out_w, out_h, max_alloc, header, anim_budget, pool,
     ).await.ok_or_else(decode_error)?;
     if gif.timeline.len() == 1 {
         return raster_content_with_natural(gif.frame0, nat_w, nat_h, density, decoded_max_dim);
@@ -431,7 +432,8 @@ async fn decode_raster_bytes(
     anim_budget: Arc<AnimBudget>,
 ) -> Result<(DecodedImage, ImageMeta, u32), String> {
     if format == image::ImageFormat::Gif {
-        return decode_gif_initial(bytes, target, anim_budget).await;
+        let pool = crate::imganim::DecoderPool::global().ok_or_else(decode_error)?;
+        return decode_gif_initial(bytes, target, anim_budget, pool).await;
     }
     let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);

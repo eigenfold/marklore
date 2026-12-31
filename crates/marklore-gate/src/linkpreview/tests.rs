@@ -2693,11 +2693,10 @@ mod suite {
                 vcx.run_until_parked();
             };
 
-            let scroll_mid = |vcx: &mut gpui::VisualTestContext| {
+            let scroll_mid = |vcx: &mut gpui::VisualTestContext, top_ix: usize| {
                 vcx.update(|w, cx| {
                     ed.update(cx, |e, cx| {
-                        // Keep block 40 near the middle of the viewport so ordinary scrolling leaves it on screen.
-                        e.list.scroll_to(gpui::ListOffset { item_ix: 35, offset_in_item: px(0.0) });
+                        e.list.scroll_to(gpui::ListOffset { item_ix: top_ix, offset_in_item: px(0.0) });
                         cx.notify();
                     });
                     w.draw(cx).clear(cx);
@@ -2738,11 +2737,15 @@ mod suite {
                 assert!(e.backlinks.card.is_some(), "body over backlinks card: backlinks stays open");
             });
 
-            // Every row of ctrl-wheel.tsv on the note body (scrolled to the middle).
-            for row in &rows {
+            // Every row of ctrl-wheel.tsv on the note body (scrolled to the middle): with the
+            // caret's block at the top of the page, and with it near the middle, where an
+            // ordinary step leaves it on screen.
+            for (row, top_ix) in rows.iter().flat_map(|row| [(row, 40), (row, 35)]) {
                 crate::smooth_scroll::clear_touchpad_memory_for_test();
                 vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
-                scroll_mid(vcx);
+                // The new size holds the caret's line when it is drawn; only then the page goes elsewhere.
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                scroll_mid(vcx, top_ix);
                 open_popups(vcx, 40);
                 let caret_row = |e: &crate::editor::Editor| {
                     e.list.bounds_for_item(40).expect("the caret's row is on screen").top()
@@ -2751,6 +2754,7 @@ mod suite {
                     let e = ed.read(cx);
                     (list_top(&e.list), caret_row(e))
                 });
+                assert_eq!(top_before, (top_ix, 0.0), "body {}: setup: the page starts there", row.case);
                 send_scroll(vcx, pos, row.ctrl, row.delta);
                 vcx.update(|_, cx| {
                     let e = ed.read(cx);
@@ -2769,6 +2773,9 @@ mod suite {
                         crate::smooth_scroll::CtrlWheel::Zoom(step) => {
                             let want_size = (default_size as i16 + step) as u16;
                             assert_eq!(e.body_size, want_size, "body {}: size stepped", row.case);
+                            if top_ix == 40 {
+                                assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
+                            }
                             // The rows above grow or shrink; the line with the caret stays where it is.
                             let caret_after = caret_row(e);
                             assert!(
@@ -2780,7 +2787,13 @@ mod suite {
                         }
                     }
                 });
-                if matches!(row.want, crate::smooth_scroll::CtrlWheel::Zoom(_) | crate::smooth_scroll::CtrlWheel::Pass) {
+                // A plain step takes the block out of view when it stood at the top.
+                let selection_in_view = match row.want {
+                    crate::smooth_scroll::CtrlWheel::Zoom(_) => true,
+                    crate::smooth_scroll::CtrlWheel::Pass => top_ix == 35,
+                    crate::smooth_scroll::CtrlWheel::Swallow => false,
+                };
+                if selection_in_view {
                     assert!(bubble_shown_again(vcx, &ed), "body {}: bubble stays with its selection after scroll/zoom", row.case);
                 }
             }
@@ -3230,9 +3243,23 @@ mod suite {
             assert_eq!(crate::diagram_view::inline_scroll_x(ed_id, wide_id), hx0, "diagram hscroll: Ctrl+lines sideways swallowed");
             send_scroll(vcx, wide_spot, true, ScrollDelta::Pixels(point(px(-40.0), px(0.0))));
             assert_eq!(crate::diagram_view::inline_scroll_x(ed_id, wide_id), hx0, "diagram hscroll: Ctrl+pixels sideways swallowed");
-            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            crate::smooth_scroll::forget_glides_for_test();
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    let corner = e.list.viewport_bounds().origin + point(px(20.0), px(20.0));
+                    e.open_ctx_menu(corner, w, cx);
+                });
+                w.draw(cx).clear(cx);
+            });
+            vcx.run_until_parked();
+            let moves = crate::smooth_scroll::view_scroll_epoch(ed_id);
+            assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()), "diagram hscroll setup: the page's menu is open");
+            let page_top = vcx.update(|_, cx| list_top(&ed.read(cx).list));
             send_scroll(vcx, wide_spot, false, ScrollDelta::Lines(point(-3.0, 0.0)));
             assert!(crate::diagram_view::inline_scroll_x(ed_id, wide_id) > hx0, "diagram hscroll: plain sideways scrolls");
+            assert_eq!(vcx.update(|_, cx| list_top(&ed.read(cx).list)), page_top, "diagram hscroll: the page stays");
+            assert_eq!(crate::smooth_scroll::view_scroll_epoch(ed_id), moves + 1, "diagram hscroll: counted once for the page");
+            assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_none()), "diagram hscroll: the page's menu closes");
             crate::diagram_view::clear_editor_diagrams(ed_id);
         }
 
@@ -3872,20 +3899,55 @@ mod suite {
             vcx.update(|w, cx| w.draw(cx).clear(cx));
         };
 
+        // Where each pane is and how often it was counted as moved: (page, source).
+        type Pane = ((usize, f32), u64);
+        let panes = |vcx: &mut gpui::VisualTestContext| -> (Pane, Pane) {
+            vcx.update(|_, cx| {
+                let of = |list: &gpui::ListState, view: gpui::EntityId| {
+                    let top = list.logical_scroll_top();
+                    ((top.item_ix, f32::from(top.offset_in_item)), crate::smooth_scroll::view_scroll_epoch(view))
+                };
+                let e = ed.read(cx);
+                let src = e.modes.source.as_ref().unwrap();
+                (of(&e.list, ed.entity_id()), of(&src.read(cx).list, src.entity_id()))
+            })
+        };
+        let moved_once = |before: Pane, after: Pane, what: &str| {
+            assert!(after.0 > before.0, "{what}: moved down: {before:?} -> {after:?}");
+            assert_eq!(after.1, before.1 + 1, "{what}: counted once");
+        };
+        crate::smooth_scroll::forget_glides_for_test();
+
         // Page menu stays open when source scrolls, closes when page scrolls.
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(menu_page, w, cx)));
         vcx.run_until_parked();
+        let before = panes(vcx);
         send(vcx, src_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+        let after = panes(vcx);
+        moved_once(before.1, after.1, "source under the wheel");
+        assert_eq!(after.0, before.0, "the page beside it stays and is not counted");
         assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()), "scrolling source keeps page menu open");
+        let before = after;
         send(vcx, page_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+        let after = panes(vcx);
+        moved_once(before.0, after.0, "page under the wheel");
+        assert_eq!(after.1, before.1, "the source beside it stays and is not counted");
         assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_none()), "scrolling page closes page menu");
 
         // Source menu stays open when page scrolls, closes when source scrolls.
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_source_ctx_menu(menu_src, w, cx)));
         vcx.run_until_parked();
+        let before = panes(vcx);
         send(vcx, page_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+        let after = panes(vcx);
+        moved_once(before.0, after.0, "page under the wheel, source menu open");
+        assert_eq!(after.1, before.1, "the source with the menu stays and is not counted");
         assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()), "scrolling page keeps source menu open");
+        let before = after;
         send(vcx, src_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+        let after = panes(vcx);
+        moved_once(before.1, after.1, "source under the wheel, its menu open");
+        assert_eq!(after.0, before.0, "the page beside the source menu stays and is not counted");
         assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_none()), "scrolling source closes source menu");
 
         // Shared text size zoom from page closes source menu; zoom from source closes page menu.
@@ -4058,9 +4120,55 @@ mod suite {
         vcx.simulate_resize(size(px(320.0), px(320.0)));
         vcx.run_until_parked();
         vcx.update(|w, cx| w.draw(cx).clear(cx));
+        // The outer list has room both ways, so a step let through would show.
+        let outer_start = px(-60.0);
+        vcx.update(|w, cx| {
+            outer.set_offset(point(px(0.0), outer_start));
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        assert!(outer.max_offset().y > px(200.0), "setup: the outer list can go on down");
         let pos = point(px(100.0), px(60.0));
+        assert!(inner.bounds().contains(&pos), "setup: the pointer is over the inner list");
         vcx.simulate_mouse_move(pos, None, Modifiers::default());
-        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        crate::smooth_scroll::forget_glides_for_test();
+        let send = |vcx: &mut gpui::VisualTestContext, lines: f32| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: pos,
+                        delta: ScrollDelta::Lines(point(0.0, lines)),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: Default::default(),
+                    }),
+                    cx,
+                );
+            });
+        };
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..120 {
+                vcx.executor().advance_clock(std::time::Duration::from_millis(16));
+                vcx.update(|w, cx| w.simulate_next_frame(cx));
+                vcx.run_until_parked();
+            }
+        };
+        // Each step alone is the inner list's.
+        send(vcx, -3.0);
+        settle(vcx);
+        let inner_down = inner.offset().y;
+        assert!((inner_down + px(100.0)).abs() < px(1.0), "one notch down goes to the inner list: {inner_down}");
+        assert_eq!(outer.offset().y, outer_start, "one notch down leaves the outer list");
+        send(vcx, 3.0);
+        settle(vcx);
+        assert!(inner.offset().y.abs() < px(1.0), "one notch up brings the inner list back: {}", inner.offset().y);
+        assert_eq!(outer.offset().y, outer_start, "one notch up leaves the outer list");
+        vcx.update(|_, cx| {
+            inner.set_offset(point(px(0.0), px(0.0)));
+            cx.refresh_windows();
+        });
+        vcx.run_until_parked();
+        // Both in one frame.
         vcx.update(|w, cx| {
             w.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
@@ -4084,10 +4192,8 @@ mod suite {
             );
         });
         vcx.run_until_parked();
-        vcx.executor().advance_clock(std::time::Duration::from_millis(20));
-        vcx.update(|w, cx| w.simulate_next_frame(cx));
-        vcx.run_until_parked();
-        assert_eq!(outer.offset().y, px(0.0), "opposite cancelling wheel must be consumed by inner list and never scroll outer list");
+        settle(vcx);
+        assert_eq!(outer.offset().y, outer_start, "opposite cancelling wheel must be consumed by inner list and never scroll outer list");
         assert_eq!(inner.offset().y, px(0.0), "inner list settled at 0 after opposite wheels");
     }
 

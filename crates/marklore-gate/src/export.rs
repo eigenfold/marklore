@@ -956,9 +956,22 @@ fn details_start_tags(
     tags
 }
 
+/// Whether `tag` starts with `<details` followed by a tag boundary and ends with `>`.
+fn is_details_open_tag(tag: &str) -> bool {
+    let at = "<details".len();
+    tag.len() > at
+        && tag.is_char_boundary(at)
+        && tag[..at].eq_ignore_ascii_case("<details")
+        && matches!(tag.as_bytes()[at], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+        && tag.ends_with('>')
+}
+
 /// The span of a `<details …>` tag's `open` attribute, with the whitespace
 /// before it and any value. Attribute values (`title="open"`) never count.
 fn details_open_attr(tag: &str) -> Option<std::ops::Range<usize>> {
+    if !is_details_open_tag(tag) {
+        return None;
+    }
     let b = tag.as_bytes();
     let n = b.len();
     let mut i = "<details".len();
@@ -1011,6 +1024,9 @@ fn details_open_attr(tag: &str) -> Option<std::ops::Range<usize>> {
 /// `tag` with its `open` attribute added or removed, or `None` if it
 /// already says `open`.
 fn set_details_open(tag: &str, open: bool) -> Option<String> {
+    if !is_details_open_tag(tag) {
+        return None;
+    }
     let at = "<details".len();
     match (details_open_attr(tag), open) {
         (None, true) => Some(format!("{} open{}", &tag[..at], &tag[at..])),

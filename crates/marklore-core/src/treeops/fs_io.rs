@@ -2611,13 +2611,13 @@ pub fn unchecked_names(root: &Path, files: &[PathBuf]) -> Vec<String> {
 /// After a rename or move every file is rewritten on its own: one that fails
 /// (its backup or the write) is named in `failed` and left as it was, and the
 /// batch is still kept for undo (Electron's `run`).
-pub(super) fn kept<T>(
+pub(super) fn kept_named<T>(
     failed: &mut Vec<String>,
-    file: &Path,
+    label: String,
     result: Result<Option<T>, String>,
 ) -> Option<T> {
     result.unwrap_or_else(|_| {
-        failed.push(file_label(file));
+        failed.push(label);
         None
     })
 }
@@ -2667,13 +2667,12 @@ pub fn edit_tree_index(
         tree_child(root, folder, target)?;
     }
     let index = saved_index(folder, drafts)?.ok_or_else(|| t("这个文件夹没有目录文件"))?;
-    let children: Vec<(String, bool)> = fs::read_dir(folder).map_err(|e| e.to_string())?
-        .flatten()
-        .map(|entry| {
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            (entry.file_name().to_string_lossy().into_owned(), is_dir)
-        })
-        .collect();
+    let mut children: Vec<(String, bool)> = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| folder_read_error(folder, Some(root), &e))? {
+        let entry = entry.map_err(|e| folder_read_error(folder, Some(root), &e))?;
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        children.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+    }
     let names = crate::index_list::FolderNames::new(children.iter().map(|(n, _)| n.as_str()));
     rewrite_file_with(&index, backups, |text| {
         edit_index_text(text, &names, name, edit, |n| names.find(n).is_some_and(|i| children[i].1))
@@ -2847,7 +2846,14 @@ pub(super) fn create_entry_in(
     find_index: impl FnOnce(&Path) -> Option<SelectedIndex>,
 ) -> Result<(PathBuf, ParentIndexChange), String> {
     let folder_canon = ensure_inside_root(root, folder)?;
-    if find_index_file(&folder_canon).is_some() {
+    let mut listings = Listings::default();
+    let mut dir_names: Vec<String> = listings
+        .read_names(&folder_canon)
+        .map_err(|e| folder_read_error(&folder_canon, Some(root), &e))?
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if find_index_in(&mut listings, &folder_canon).is_some() {
         prepare_backups(backups)?;
     }
     let trimmed = typed_name.trim();
@@ -2896,7 +2902,9 @@ pub(super) fn create_entry_in(
 
     let mut change = ParentIndexChange::default();
     if let Some(index) = find_index(&folder_canon) {
-        let dir_names = Listings::default().names(&folder_canon);
+        if !dir_names.iter().any(|n| n == &full) {
+            dir_names.push(full.clone());
+        }
         let names = crate::index_list::FolderNames::new(dir_names.iter().map(String::as_str));
         let idx_key = path_key(&index.path.to_string_lossy());
         let apply = |idx_text: &str| -> Option<String> {
