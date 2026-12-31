@@ -28,7 +28,7 @@ pub(crate) enum PageEdit<'a> {
     Change { before: &'a str, change: Option<&'a TextChange> },
     /// The edits of a tree operation, by their places in `before`.
     Patch { before: &'a str, edits: &'a [TextPatchEdit] },
-    /// The person typed, in this page's own text.
+    /// The person typed, in this page's own text, or a change nobody told of.
     Typing,
     /// Another text came in its place.
     Replaced,
@@ -59,6 +59,9 @@ pub(crate) struct TitleEditState {
     text: crate::find::InputText,
     first: Option<String>,
     last: Place,
+    /// Another text came in the page's place and the entry was not in it: from then on only
+    /// the very same entry brings the title back.
+    replaced: bool,
     row: Option<String>,
     kind: RowKind,
     phase: Phase,
@@ -166,6 +169,7 @@ impl TitleEditState {
             text,
             row: Some(slots::own_row_id(scan.entries[index].line)),
             last: Place { scan, index },
+            replaced: false,
             kind,
             phase: Phase::Editing,
             asked: None,
@@ -275,6 +279,7 @@ impl TitleEditState {
         }
         let whole;
         let (pieces, patched): (Vec<Piece<'_>>, bool) = match edit {
+            _ if self.replaced => return index_list::same_entry(was, index, now),
             PageEdit::Replaced => return index_list::same_entry(was, index, now),
             PageEdit::Patch { before, edits } if was.source == before => {
                 (edits.iter().map(|e| Piece { from: e.start, to: e.end, insert: &e.new }).collect(), true)
@@ -318,6 +323,7 @@ impl TitleEditState {
         keep_unlisted: bool,
     ) -> bool {
         let found = self.place_in(now, edit);
+        self.replaced = found.is_none() && (self.replaced || matches!(edit, PageEdit::Replaced));
         if let Some(index) = found {
             self.last = Place { scan: now.clone(), index };
         }

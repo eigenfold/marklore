@@ -494,7 +494,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             .as_ref()
             .is_some_and(|prev| this_ed.has_unfinished_index_title_in(prev));
         let scan = std::sync::Arc::new(index_list::scan_index(&this_ed.written_text()));
-        this_ed.relocate_title(&scan, PageEdit::Replaced, keep_unlisted, cx);
+        this_ed.relocate_title(&scan, PageEdit::Typing, keep_unlisted, cx);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
