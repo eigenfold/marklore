@@ -3562,8 +3562,13 @@ impl Interactivity {
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
             let fast_container = crate::fast::layers::invalidate::painted_container(window, self);
             let scroll_max = self.scroll_max;
+            let tracked = self.tracked_scroll_handle.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    // marklore: the application moves this one (`ScrollHandle::own_wheel`).
+                    if tracked.as_ref().is_some_and(ScrollHandle::wheel_owned) {
+                        return;
+                    }
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = crate::fast::page_wheel::div_delta(
@@ -4499,6 +4504,8 @@ pub(crate) struct ScrollHandleState {
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
     pub(crate) version: crate::fast::dependencies::StateVersion,
+    /// marklore: see `ScrollHandle::own_wheel`.
+    wheel_owned: bool,
 }
 
 #[derive(Debug)]
@@ -4739,6 +4746,17 @@ impl ScrollHandle {
         let mut state = self.0.borrow_mut();
         crate::fast::layers::scroll_to_bottom::note_scroll_to_bottom(self, &state);
         state.scroll_to_bottom = true;
+    }
+
+    /// marklore: the application takes every wheel and touchpad event over the
+    /// element tracking this handle. The element's own listener then moves
+    /// nothing, also for the part of an event the application leaves unused.
+    pub fn own_wheel(&self) {
+        self.0.borrow_mut().wheel_owned = true;
+    }
+
+    fn wheel_owned(&self) -> bool {
+        self.0.borrow().wheel_owned
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the

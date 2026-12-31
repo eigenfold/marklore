@@ -205,6 +205,29 @@ fn follow_drag(peek: WeakEntity<NotePeek>, seen: gpui::ListOffset, window: &Wind
     }));
 }
 
+/// Watches the window for the end of a drag over the card's text: the button is
+/// let go, wherever the pointer is, or a move finds it up.
+fn watch_drag_release(peek: WeakEntity<NotePeek>, window: &mut Window) {
+    let end = |peek: &WeakEntity<NotePeek>, released: Option<Point<Pixels>>, cx: &mut App| {
+        let _ = peek.update(cx, |pk, cx| {
+            if pk.end_selection_drag(released) {
+                pk.notify_card_view(cx);
+            }
+        });
+    };
+    let moved = peek.clone();
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+        if crate::smooth_scroll::is_capture(phase) && ev.pressed_button != Some(MouseButton::Left) {
+            end(&moved, None, cx);
+        }
+    });
+    window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+        if crate::smooth_scroll::is_capture(phase) && ev.button == MouseButton::Left {
+            end(&peek, Some(ev.position), cx);
+        }
+    });
+}
+
 fn peek_listener<E>(
     peek: &WeakEntity<NotePeek>,
     f: impl Fn(&mut NotePeek, &E, &mut Window, &mut Context<NotePeek>) + 'static,
@@ -310,7 +333,6 @@ impl NotePeek {
             let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
                 if let Some(ent) = peek_scroll.upgrade() {
                     ent.update(cx, |pk, cx| {
-                        pk.close_ctx_menu(cx);
                         if let Some(loaded) = &pk.loaded {
                             loaded.user_scrolled.set(true);
                             loaded.align_pending.set(false);
@@ -513,6 +535,7 @@ impl NotePeek {
         let bounds_cell = self.card_bounds.clone();
         let outer_bounds_cell = self.outer_bounds.clone();
         let body_bounds_cell = self.body_bounds.clone();
+        let peek_drag = peek_weak.clone();
         let font = ui_font(cx);
         let ui = crate::shell_style::ui_scale();
         let md = ui.md;
@@ -560,7 +583,8 @@ impl NotePeek {
             d
         })
         .child({
-            let zoom_peek = peek_weak.clone();
+            let (zoom_peek, menu_peek) = (peek_weak.clone(), peek_weak.clone());
+            let card_view = self.card_view_id();
             canvas(
                 move |bounds, window, cx| {
                     if let Some(pk) = pre_peek.upgrade() {
@@ -572,6 +596,16 @@ impl NotePeek {
                     let zoom_peek = zoom_peek.clone();
                     crate::smooth_scroll::on_ctrl_wheel_zoom(window, hit, move |step, _, cx| {
                         let _ = zoom_peek.update(cx, |pk, cx| pk.step_preview_size(step, cx));
+                    });
+                    // Up and down as well as a wide table or code block sideways.
+                    let menu_peek = menu_peek.clone();
+                    window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, window, cx| {
+                        if crate::smooth_scroll::is_capture(phase) {
+                            let menu_peek = menu_peek.clone();
+                            crate::smooth_scroll::after_own_move(card_view, window, cx, move |_, cx| {
+                                let _ = menu_peek.update(cx, |pk, cx| pk.close_ctx_menu(cx));
+                            });
+                        }
                     });
                 },
             )
@@ -966,11 +1000,6 @@ impl NotePeek {
                     }))
                     .on_mouse_move(peek_entity_listener(&peek_weak, |ent, ev: &MouseMoveEvent, window, cx| {
                         if ev.pressed_button != Some(MouseButton::Left) {
-                            let _ = ent.update(cx, |pk, cx| {
-                                if pk.end_selection_drag() {
-                                    pk.notify_card_view(cx);
-                                }
-                            });
                             return;
                         }
                         let pk = ent.read(cx);
@@ -990,30 +1019,16 @@ impl NotePeek {
                         loaded.drag_pos.set(ev.position);
                         start_drag_follow(ent.downgrade(), loaded, window);
                     }))
-                    .on_mouse_up(MouseButton::Left, {
-                        let peek_up = peek_weak.clone();
-                        move |ev: &gpui::MouseUpEvent, w, cx| {
-                            let Some(ent) = peek_up.upgrade() else { return };
-                            let (click, card_id) = {
-                                let pk = ent.read(cx);
-                                let Some(loaded) = &pk.loaded else { return };
-                                if loaded.drag_frames.replace(0) > 0 || ev.position != loaded.drag_pos.get() {
-                                    loaded.drag_selection_to(ev.position);
-                                }
-                                if let Some(s) = loaded.selection.borrow_mut().as_mut() {
-                                    s.dragging = false;
-                                }
-                                let is_empty = loaded.selection.borrow().as_ref().is_none_or(interact::PreviewSelection::is_empty);
-                                (loaded.released_link(ev.position).filter(|_| is_empty), pk.card_view_id())
-                            };
-                            if let Some((note_path, dest)) = click {
-                                let disposition = OpenDisposition::of(&ev.modifiers);
-                                let _ = ent.update(cx, |pk, cx| pk.open_link_dest(note_path, &dest, disposition, w, cx));
-                            } else {
-                                cx.notify(card_id);
-                            }
+                    // The drag itself has ended by now (`watch_drag_release`).
+                    .on_mouse_up(MouseButton::Left, peek_listener(&peek_weak, |pk, ev: &gpui::MouseUpEvent, w, cx| {
+                        let click = pk.loaded.as_ref().and_then(|loaded| {
+                            let is_empty = loaded.selection.borrow().as_ref().is_none_or(interact::PreviewSelection::is_empty);
+                            loaded.released_link(ev.position).filter(|_| is_empty)
+                        });
+                        if let Some((note_path, dest)) = click {
+                            pk.open_link_dest(note_path, &dest, OpenDisposition::of(&ev.modifiers), w, cx);
                         }
-                    })
+                    }))
                     .on_mouse_down(MouseButton::Middle, peek_entity_listener(&peek_weak, |ent, ev: &gpui::MouseDownEvent, _, cx| {
                         if let Some(loaded) = &ent.read(cx).loaded {
                             let link = loaded.text_at(ev.position).and_then(|(_, _, link)| link);
@@ -1025,20 +1040,6 @@ impl NotePeek {
                             pk.open_link_dest(note_path, &dest, OpenDisposition::NewTab, w, cx);
                         }
                     }))
-                    // Let go outside the card: the drag ends where the pointer left it.
-                    .on_mouse_up_out(MouseButton::Left, peek_entity_listener(&peek_weak, |ent, _: &gpui::MouseUpEvent, _, cx| {
-                        let pk = ent.read(cx);
-                        let Some(loaded) = &pk.loaded else { return };
-                        let moved = loaded.drag_frames.replace(0) > 0 && loaded.drag_selection_to(loaded.drag_pos.get());
-                        loaded.pending_link_click.borrow_mut().take();
-                        if let Some(s) = loaded.selection.borrow_mut().as_mut() {
-                            s.dragging = false;
-                        }
-                        if moved {
-                            let id = pk.card_view_id();
-                            cx.notify(id);
-                        }
-                    }))
                     .child(
                         div()
                             .absolute()
@@ -1048,7 +1049,7 @@ impl NotePeek {
                                     move |bounds, _, _| {
                                         body_bounds_cell.set(Some(bounds));
                                     },
-                                    |_, _, _, _| {},
+                                    move |_, _, window, _| watch_drag_release(peek_drag, window),
                                 )
                                 .size_full(),
                             ),
@@ -1745,6 +1746,30 @@ mod tests {
         let (_, row) = end(vcx);
         assert!(near(row, held.y) && row.top() > down.y, "{row:?} is not at {held:?}");
         assert!(!head(vcx).expect("a selection").0, "the drag is over");
+
+        // The button came up unheard: the next move, outside the card, ends the drag, and
+        // the move no frame has shown yet still counts. So it does when Esc ends it.
+        let unheard = PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(990.0), px(690.0)), pressed_button: None, modifiers: gpui::Modifiers::default(),
+        });
+        for how in [Some(unheard), None] {
+            let what = if how.is_some() { "a move without the button" } else { "Esc" };
+            send(press(down), vcx);
+            let pressed = head(vcx).expect("a press");
+            assert!(pressed.0, "{what}: the drag has begun");
+            send(drag_to_held(), vcx);
+            assert_eq!(head(vcx).as_ref(), Some(&pressed), "{what}: the move waits for the frame");
+            match how {
+                Some(ev) => send(ev, vcx),
+                None => {
+                    let ended = vcx.update(|_, cx| peek.update(cx, |pk, _| pk.end_selection_drag(None)));
+                    assert!(ended, "{what}: there was a drag to end");
+                }
+            }
+            assert!(!head(vcx).expect("a selection").0, "{what}: the drag is over");
+            let (_, row) = end(vcx);
+            assert!(near(row, held.y) && row.top() > down.y, "{what}: {row:?} is not at {held:?}");
+        }
 
         // What a fold hides is not found where it was.
         let block = end(vcx).0.block;

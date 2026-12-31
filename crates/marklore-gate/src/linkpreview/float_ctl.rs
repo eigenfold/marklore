@@ -341,7 +341,7 @@ impl NotePeek {
     }
 
     pub(crate) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.end_selection_drag() {
+        if self.end_selection_drag(None) {
             self.notify_card_view(cx);
             return true;
         }
@@ -465,7 +465,7 @@ impl NotePeek {
         if !self.visible {
             return;
         }
-        self.end_selection_drag();
+        self.end_selection_drag(None);
         self.ctx_menu = Some(PeekCtxMenu::new(pos));
         self.notify_card_view(cx);
     }

@@ -832,7 +832,7 @@ impl gpui::Render for ViewerView {
                 if dy != 0.0 {
                     let animate = crate::motion::enabled(cx);
                     if v.state.borrow_mut().zoom_by((dy * step).exp(), Some(ev.position), window, animate) {
-                        crate::smooth_scroll::note_view_scroll(cx.entity_id());
+                        crate::smooth_scroll::note_view_scroll(cx.entity_id(), cx);
                         cx.notify();
                     }
                 }

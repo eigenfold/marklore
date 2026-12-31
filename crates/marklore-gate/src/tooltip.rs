@@ -283,12 +283,9 @@ impl RenderOnce for TooltipTrigger {
                             let view_id = window.current_view();
                             window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    let before = crate::smooth_scroll::view_scroll_epoch(view_id);
                                     let s1 = s1.downgrade();
-                                    window.defer(cx, move |_, cx| {
-                                        if crate::smooth_scroll::view_scroll_epoch(view_id) != before
-                                            && let Some(s1) = s1.upgrade()
-                                        {
+                                    crate::smooth_scroll::after_own_move(view_id, window, cx, move |_, cx| {
+                                        if let Some(s1) = s1.upgrade() {
                                             s1.update(cx, hide);
                                         }
                                     });

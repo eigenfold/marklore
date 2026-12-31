@@ -1614,6 +1614,57 @@ mod render_io {
         assert_eq!(vcx.update(|_, cx| peek.read(cx).active_path().map(PathBuf::from)), Some(hub));
         vcx.update(|_, cx| ed.update(cx, |e, cx| e.close_backlinks_card(cx)));
 
+        // A wheel that moves the list closes the preview of the row that was under
+        // the pointer; one that goes sideways moves nothing and leaves it open.
+        crate::smooth_scroll::forget_glides_for_test();
+        let few = vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            let target = &mut e.backlinks.targets[0];
+            let few = target.groups.clone();
+            let mut entry = few[0].1[0].clone();
+            entry.source = a_path.clone();
+            target.groups[0].1 = vec![entry; 40];
+            (target.count, target.own_count) = (40, 40);
+            e.open_backlinks_card(0, true, anchor_top, cx).unwrap();
+            few
+        }));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            ed.update(cx, |e, cx| e.peek_backlink_entry(0, false, w, cx));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| peek.read(cx).is_backlink_active()), "setup: a row's preview is open");
+        // The preview leaves the row it belongs to uncovered.
+        let (scroll, over_row) = vcx.update(|_, cx| {
+            let open = ed.read(cx).backlinks.card.as_ref().unwrap();
+            let row = open.row_bounds.borrow().get(&0).expect("setup: the first row is drawn").center();
+            (open.scroll.clone(), row)
+        });
+        let wheel = |vcx: &mut gpui::VisualTestContext, delta: gpui::Point<f32>| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: over_row,
+                        delta: gpui::ScrollDelta::Lines(delta),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            scroll.offset().y
+        };
+        assert_eq!(wheel(vcx, point(-3.0, -1.0)), px(0.0), "sideways moves no list");
+        assert!(vcx.update(|_, cx| peek.read(cx).is_backlink_active()), "sideways leaves the preview open");
+        assert!(wheel(vcx, point(0.0, -2.0)) < px(0.0), "the list scrolls");
+        assert!(!vcx.update(|_, cx| peek.read(cx).is_backlink_active()), "the preview closes with its row gone");
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.close_backlinks_card(cx);
+            let target = &mut e.backlinks.targets[0];
+            target.groups = few;
+            (target.count, target.own_count) = (2, 2);
+        }));
+
         let lib = vcx.update(|_, cx| cx.new(|cx| crate::backlinks::LibraryIndex::new(vec![dir.clone()], vec![], cx)));
         vcx.run_until_parked();
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
