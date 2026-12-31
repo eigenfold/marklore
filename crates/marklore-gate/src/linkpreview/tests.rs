@@ -3677,7 +3677,7 @@ mod suite {
                     std::path::PathBuf::new(),
                     cx,
                 );
-                unfold_all(&mut e.doc);
+                e.doc.mutate(unfold_all);
                 e
             });
             vcx.simulate_resize(gpui::size(px(1000.0), px(2000.0)));

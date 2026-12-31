@@ -127,34 +127,43 @@ impl NoteTable {
     }
 }
 
-/// What a note's tables depend on: the note's revision, the writings of its
-/// cells, how the tables are sorted, and how emphasis is read.
+/// What a note's tables depend on: the note's revision, live document edits,
+/// the writings of its cells, how the tables are sorted, and how emphasis is read.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct NoteVersion {
     pub doc_rev: u64,
+    pub edit_rev: u64,
     pub table_writes: u64,
     pub sorts: u64,
     pub cjk_emphasis: bool,
 }
 
 /// What a note's cached raw-block texts and views depend on: the note's
-/// revision, raw-block inner revision, emphasis setting, and link definitions.
+/// revision, live document edit revision, raw-block inner revision, emphasis
+/// setting, and link definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RawVersion {
     doc_rev: u64,
+    edit_rev: u64,
     raw_inner_rev: u64,
     cjk_emphasis: bool,
     ref_hash: u64,
 }
 
 impl RawVersion {
-    pub(crate) fn of(doc_rev: u64, doc: &marklore_core::Document) -> Self {
+    pub(crate) fn with_edit(doc_rev: u64, edit_rev: u64, doc: &marklore_core::Document) -> Self {
         Self {
             doc_rev,
+            edit_rev,
             raw_inner_rev: doc.raw_inner_rev(),
             cjk_emphasis: marklore_core::read::cjk_emphasis(),
             ref_hash: doc.ref_defs().hash(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(doc_rev: u64, doc: &marklore_core::Document) -> Self {
+        Self::with_edit(doc_rev, 0, doc)
     }
 }
 

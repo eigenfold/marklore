@@ -125,7 +125,7 @@ impl Editor {
     pub(crate) fn reveal_caret_fold(&mut self) {
         let p = self.caret.path.clone();
         if in_fold(&p) && self.reveal_folds_cached(&p) {
-            self.undo.sync_block(&self.doc, p.block, self.doc_rev());
+            self.undo.sync_block(&self.doc, p.block, self.doc.edit_rev());
             if let Some(owner) = self.modes.folds.owner_id() {
                 for (i, s) in p.steps.iter().enumerate() {
                     if matches!(s, Step::Details(_)) {
@@ -185,7 +185,8 @@ impl Editor {
             return false;
         }
         self.checkpoint_isolated();
-        let Some(rule) = marklore_core::rules::enter_details(&mut self.doc, &self.caret) else {
+        let caret = self.caret.clone();
+        let Some(rule) = self.doc.mutate_opt(|d| marklore_core::rules::enter_details(d, &caret)) else {
             return false;
         };
         self.caret = rule.caret;
@@ -199,7 +200,7 @@ impl Editor {
             return;
         }
         let snap = self.snapshot();
-        if self.doc.toggle_details_open(&fold_path) {
+        if self.doc.mutate_if(|d| d.toggle_details_open(&fold_path)) {
             self.push_undo(snap);
             self.edited(fold_path.block, cx);
         }
@@ -288,14 +289,14 @@ impl Editor {
     /// first paragraph is indented, outside history as the redrawing of an
     /// inline formula, so that it reads back as part of the footnote.
     fn close_footnote_source(&mut self, path: &TextPath) {
-        if !self.doc.close_footnote_def(path) {
+        if !self.doc.mutate_if(|d| d.close_footnote_def(path)) {
             return;
         }
         self.bump_rev_keep_redo();
         self.caret = self.sanitize_caret_cached(self.caret.clone());
-        self.anchor = self.anchor.take().map(|a| self.sanitize_caret_cached(a));
+        self.anchor = self.anchor.take().and_then(|a| self.sanitize_anchor_cached(a));
         self.active = None;
-        self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+        self.undo.sync_block(&self.doc, path.block, self.doc.edit_rev());
         self.refresh_dirty(&self.written_text());
     }
 
@@ -340,7 +341,7 @@ impl Editor {
         if old.block < self.list.item_count() {
             self.note_height_row(old.block, false);
         }
-        let Some((lo, old_hi, delta)) = self.doc.reclassify_raw_block(&old) else {
+        let Some((lo, old_hi, delta)) = self.doc.mutate_opt(|d| d.reclassify_raw_block(&old)) else {
             self.close_footnote_source(&old);
             return false;
         };
@@ -356,7 +357,7 @@ impl Editor {
         self.caret = self.sanitize_caret_cached(self.caret.clone());
         if let Some(mut a) = self.anchor.take() {
             adjust(&mut a);
-            self.anchor = Some(self.sanitize_caret_cached(a));
+            self.anchor = self.sanitize_anchor_cached(a);
         }
         if delta != 0 {
             let new_span = (old_hi as isize - lo as isize + delta).max(0) as usize;
@@ -365,7 +366,8 @@ impl Editor {
             self.note_height_row(lo, false);
         }
         self.active = None;
-        self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc_rev());
+        self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc.edit_rev());
+        self.sync_heights_for_ref_defs();
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();
         self.invalidate_places_cache();
@@ -385,7 +387,7 @@ impl Editor {
         if !reclassified {
             if insert_after {
                 self.checkpoint_isolated();
-                self.caret = self.doc.insert_paragraph_beside_block(&old, true);
+                self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&old, true));
                 self.edited(old.block, cx);
                 window.focus(&self.focus, cx);
                 return;
@@ -444,7 +446,7 @@ impl Editor {
     }
 
     pub(crate) fn raw_version(&self) -> crate::rawdraw::RawVersion {
-        crate::rawdraw::RawVersion::of(self.doc_rev(), &self.doc)
+        crate::rawdraw::RawVersion::with_edit(self.doc_rev(), self.doc.edit_rev(), &self.doc)
     }
 
     /// Cached reading of any raw block at `raw_path` (including HTML image lines),
@@ -525,6 +527,15 @@ impl Editor {
         crate::editor::sanitize_caret_with(&self.doc, caret, |p| self.flat_cached(p))
     }
 
+    pub(crate) fn sanitize_anchor_cached(&self, mut anchor: Caret) -> Option<Caret> {
+        if let Some(f) = self.flat_cached(&anchor.path) {
+            anchor.at = f.text.floor_char_boundary(anchor.at);
+            return Some(anchor);
+        }
+        (anchor.path.cell.is_none() && self.doc.node(&anchor.path).is_some())
+            .then_some(Caret { path: anchor.path, at: 0 })
+    }
+
     pub(crate) fn raw_editor(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawEditor> {
         if self.is_raw_block_open(path) {
             return None;
@@ -560,7 +571,7 @@ impl Editor {
 
     pub(crate) fn toggle_html_details(&mut self, raw_path: &TextPath, detail_index: usize, default_open: bool, cx: &mut Context<Self>) {
         let now_open = self.doc.toggle_html_details(raw_path, detail_index, default_open);
-        self.undo.sync_block(&self.doc, raw_path.block, self.doc_rev());
+        self.undo.sync_block(&self.doc, raw_path.block, self.doc.edit_rev());
         self.modes.folds.changed();
         self.forget_paint();
         if !now_open && (self.is_folded_away_cached(&self.caret.path) || self.anchor.as_ref().is_some_and(|a| self.is_folded_away_cached(&a.path))) {

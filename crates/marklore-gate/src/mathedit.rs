@@ -412,13 +412,13 @@ impl Editor {
     /// The formula at `path` closes: its blank lines go, outside history as
     /// the redrawing of an inline formula, so that it reads back as a formula.
     fn drop_blank_math_lines(&mut self, path: &TextPath) {
-        if !self.doc.close_math_display(path) {
+        if !self.doc.mutate_if(|d| d.close_math_display(path)) {
             return;
         }
-        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
-        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
+        self.anchor = self.anchor.take().and_then(|a| self.sanitize_anchor_cached(a));
         self.bump_rev_keep_redo();
-        self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+        self.undo.sync_block(&self.doc, path.block, self.doc.edit_rev());
     }
 
     /// The note's text as it is once the formula open in its place has
@@ -491,7 +491,8 @@ impl Editor {
             self.checkpoint_isolated();
         }
         let block = self.caret.path.block;
-        let Some(next) = self.doc.enter_display_math(&self.caret) else {
+        let caret = self.caret.clone();
+        let Some(next) = self.doc.mutate_opt(|d| d.enter_display_math(&caret)) else {
             return false;
         };
         self.math_edit.closed_sole = false;
@@ -513,7 +514,8 @@ impl Editor {
         self.stored_marks = None;
         self.checkpoint_isolated();
         let block = self.caret.path.block;
-        if let Some(next) = self.doc.exit_math_display(&self.caret) {
+        let caret = self.caret.clone();
+        if let Some(next) = self.doc.mutate_opt(|d| d.exit_math_display(&caret)) {
             self.anchor = None;
             self.caret = next;
             self.edited(block, cx);
