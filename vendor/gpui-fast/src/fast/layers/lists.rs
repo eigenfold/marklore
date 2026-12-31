@@ -198,6 +198,10 @@ pub(crate) struct LayerRows {
 }
 
 impl LayerRows {
+    pub(crate) fn holds_picture(&self, id: crate::ImageId) -> bool {
+        self.rows.values().any(|row| row.pictures.contains(&id))
+    }
+
     /// Ends the frame being drawn.
     pub(crate) fn finish_frame(&mut self) {
         self.frame = None;
@@ -315,6 +319,7 @@ fn count_extended_frame(for_hover: usize) {
 
 /// A row as the layer holds it.
 struct Row {
+    pictures: Vec<crate::ImageId>,
     /// The row's slot, as wide as the viewport, in content space.
     slot: Bounds<ScaledPixels>,
     /// What painting the row drew, in content space.
@@ -3182,6 +3187,17 @@ fn note_suspect(row: &mut Row, ix: usize, rerendered: bool, frame: &RowsFrame) {
     }
 }
 
+/// A row cannot be carried after its image has left the store. Its tiles and
+/// recorded paint ranges belong to the same generation as that row.
+pub(crate) fn forget_picture(window: &mut Window, id: crate::ImageId) {
+    for layer in window.fast_layers.layers.values_mut() {
+        if layer.rows.holds_picture(id) {
+            layer.record = None;
+            layer.rows.clear();
+        }
+    }
+}
+
 /// Takes from `painted`, the image animations of all the rows a frame painted,
 /// those the operations of one row draw, which then index what is returned.
 pub(crate) fn take_row_animations(
@@ -3448,6 +3464,11 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
         rows.rows.insert(
             span.row,
             Row {
+                pictures: window.next_frame.painted_images
+                    [span.paint.start.painted_images_index..span.paint.end.painted_images_index]
+                    .iter().map(|p| p.image_id)
+                    .chain(animations.iter().map(ImageAnimation::image_id))
+                    .collect(),
                 slot,
                 part: LayerPart::Row {
                     bounds: reach,

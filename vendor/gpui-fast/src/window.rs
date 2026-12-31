@@ -1695,6 +1695,8 @@ pub struct Window {
     image_decode_waiters: FxHashMap<ImageId, Task<()>>,
     #[cfg(any(test, feature = "test-support"))]
     anim_atlas_upload_count: Cell<usize>,
+    #[cfg(any(test, feature = "test-support"))]
+    fail_next_anim_upload: bool,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -2929,6 +2931,8 @@ impl Window {
             image_decode_waiters: FxHashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             anim_atlas_upload_count: Cell::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next_anim_upload: false,
             refreshing: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -3595,13 +3599,15 @@ impl Window {
             if let Ok(Some(tile)) =
                 self.sprite_atlas.get_or_insert_with(params.into(), &mut || Ok(None))
             {
+                let total = self.anim_atlas_frames[&image_id].total_bytes();
+                source.frame_uploaded(window_id, frame.frame_index, frame.version, total);
                 return AnimUpload::Tile(tile);
             }
             let sprite_atlas = &self.sprite_atlas;
             let (is_empty, total) = {
                 let state = self.anim_atlas_frames.get_mut(&image_id).unwrap();
                 state.frames.retain(|&fi, e| {
-                    sprite_atlas
+                    let present = sprite_atlas
                         .get_or_insert_with(
                             RenderImageParams {
                                 image_id: e.atlas_image_id,
@@ -3612,7 +3618,12 @@ impl Window {
                         )
                         .ok()
                         .flatten()
-                        .is_some()
+                        .is_some();
+                    if !present {
+                        state.bytes = state.bytes.saturating_sub(e.bytes);
+                        source.frame_removed(window_id, fi);
+                    }
+                    present
                 });
                 (state.frames.is_empty(), state.total_bytes())
             };
@@ -3652,6 +3663,10 @@ impl Window {
             frame_index: frame.frame_index,
         };
         #[cfg(any(test, feature = "test-support"))]
+        if mem::take(&mut self.fail_next_anim_upload) {
+            return AnimUpload::Failed;
+        }
+        #[cfg(any(test, feature = "test-support"))]
         let uploads = &self.anim_atlas_upload_count;
         let uploaded = self.sprite_atlas.get_or_insert_with(params.into(), &mut || {
             #[cfg(any(test, feature = "test-support"))]
@@ -3676,6 +3691,7 @@ impl Window {
                 source: Arc::downgrade(source),
                 window_id,
                 frames: FxHashMap::default(),
+                bytes: 0,
                 pruned_epoch: None,
             });
         state.source = Arc::downgrade(source);
@@ -3687,6 +3703,8 @@ impl Window {
                 bytes: frame_bytes,
             },
         );
+        state.bytes = state.bytes.saturating_sub(old.as_ref().map_or(0, |e| e.bytes))
+            .saturating_add(frame_bytes);
         let total = state.total_bytes();
         if let Some(old) = old
             && old.atlas_image_id != new_atlas_id
@@ -3740,7 +3758,7 @@ impl Window {
                         }
                     }
                     ImageAnimationKind::Source { id, source } => {
-                        let Some(upgraded) = source.upgrade() else {
+                        let Some(upgraded) = source.upgrade().filter(|s| s.is_valid()) else {
                             continue;
                         };
                         let displayed = self
@@ -3775,7 +3793,14 @@ impl Window {
             }
         }
         let old_placements = mem::replace(&mut self.image_placements, new_placements);
-        drop(old_placements);
+        for (id, old) in old_placements {
+            let removed = !self.image_placements.contains_key(&id) || !visible;
+            let source = old.source.clone();
+            drop(old);
+            if removed && let Some(source) = source.upgrade() {
+                self.prune_animated_image_frames(source.as_ref());
+            }
+        }
         if visible {
             self.image_decode_waiters
                 .retain(|id, _| self.image_placements.contains_key(id));
@@ -3794,8 +3819,13 @@ impl Window {
     fn pause_image_sources(&mut self) {
         self.image_decode_waiters.clear();
         self.image_source_timers.clear();
+        let mut released = Vec::new();
         for p in self.image_placements.values_mut() {
             p.release_visibility();
+            released.push(p.source.clone());
+        }
+        for source in released.into_iter().filter_map(|s| s.upgrade()) {
+            self.prune_animated_image_frames(source.as_ref());
         }
     }
 
@@ -3826,8 +3856,8 @@ impl Window {
         cx: Option<&App>,
     ) -> bool {
         let Some(mut p) = self.image_placements.remove(&id) else { return false };
-        let Some(source) = p.source.upgrade() else { return false };
-        let step = source.step(now, reduced, cx.map(|app| app.background_executor()));
+        let Some(source) = p.source.upgrade().filter(|s| s.is_valid()) else { return false };
+        let step = source.step(p.window_id, now, reduced, cx.map(|app| app.background_executor()));
         let mut decode_ready = step.decode_ready;
         let mut retry_delay = None;
         let mut changed = false;
@@ -3844,7 +3874,7 @@ impl Window {
             AnimUpload::MissingPixels => {
                 if let Some(cx) = cx
                     && let Some(task) =
-                        source.request_pixels(step.frame.frame_index, cx.background_executor())
+                        source.request_pixels(p.window_id, step.frame.frame_index, cx.background_executor())
                 {
                     decode_ready = Some(task);
                 }
@@ -3855,8 +3885,8 @@ impl Window {
                 }
             }
         }
+        let epoch = source.retention_epoch(p.window_id);
         self.image_placements.insert(id, p);
-        let epoch = source.retention_epoch();
         let needs_prune = match epoch {
             None => true,
             Some(ep) => self
@@ -6841,6 +6871,25 @@ impl Window {
         self.anim_atlas_upload_count.get()
     }
 
+    /// Fail exactly one new animated texture upload.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_anim_upload(&mut self) {
+        self.fail_next_anim_upload = true;
+    }
+
+    /// Exercise recording a picture row without waiting for layer promotion.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_picture_rows_for_test(&mut self, scrolling: bool) {
+        use crate::fast::layers::policy::Decision;
+        self.fast_layers.forced_decision = Some(if scrolling { Decision::Composite } else { Decision::Repaint });
+    }
+
+    /// Whether a retained list row still references this picture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_picture_row(&self, image: ImageId) -> bool {
+        self.fast_layers.layers.values().any(|layer| layer.rows.holds_picture(image))
+    }
+
     /// Paint a demand-driven animated image source into the scene so frame
     /// changes swap only its sprite tile without redrawing views.
     #[allow(clippy::too_many_arguments)]
@@ -6909,6 +6958,7 @@ impl Window {
 
     /// Removes an animated image source and all of its uploaded atlas frames.
     pub fn drop_animated_image(&mut self, image_id: ImageId) {
+        crate::fast::layers::lists::forget_picture(self, image_id);
         self.rendered_frame.scene.drop_image_animations(image_id);
         self.next_frame.scene.drop_image_animations(image_id);
         self.image_decode_waiters.remove(&image_id);
@@ -6956,18 +7006,23 @@ impl Window {
             .get_mut(&image_id)
             .map(|state| {
                 let mut removed_any = false;
+                let window_id = state.window_id;
                 state.frames.retain(|&frame_index, entry| {
-                    if displayed == Some(frame_index) || source.is_frame_retained(frame_index) {
+                    if displayed == Some(frame_index)
+                        || source.is_frame_retained(window_id, frame_index, entry.version)
+                    {
                         return true;
                     }
                     sprite_atlas.remove(&AtlasKey::from(RenderImageParams {
                         image_id: entry.atlas_image_id,
                         frame_index,
                     }));
+                    source.frame_removed(window_id, frame_index);
+                    state.bytes = state.bytes.saturating_sub(entry.bytes);
                     removed_any = true;
                     false
                 });
-                state.pruned_epoch = source.retention_epoch();
+                state.pruned_epoch = source.retention_epoch(window_id);
                 (removed_any, state.frames.is_empty(), state.total_bytes(), state.window_id)
             })
         else {
@@ -7092,6 +7147,7 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        crate::fast::layers::lists::forget_picture(self, data.id);
         self.rendered_frame.scene.drop_image_animations(data.id);
         self.next_frame.scene.drop_image_animations(data.id);
         if !self.rendered_frame.scene.has_active_image_animations() {
@@ -14135,6 +14191,7 @@ mod inspector_tests {
 
             fn step(
                 &self,
+                _window: crate::WindowId,
                 now: Instant,
                 reduce_motion: bool,
                 executor: Option<&BackgroundExecutor>,
@@ -14202,7 +14259,7 @@ mod inspector_tests {
                 }
             }
 
-            fn is_frame_retained(&self, frame_index: usize) -> bool {
+            fn is_frame_retained(&self, _: crate::WindowId, frame_index: usize, _: u64) -> bool {
                 self.keep_all.load(Ordering::Relaxed) || self.state.lock().unwrap().1 == frame_index
             }
         }
@@ -14401,12 +14458,13 @@ struct AnimAtlasState {
     source: Weak<dyn AnimatedImageSource>,
     window_id: WindowId,
     frames: FxHashMap<usize, AnimAtlasEntry>,
+    bytes: usize,
     pruned_epoch: Option<u64>,
 }
 
 impl AnimAtlasState {
     fn total_bytes(&self) -> usize {
-        self.frames.values().fold(0usize, |sum, e| sum.saturating_add(e.bytes))
+        self.bytes
     }
 }
 
