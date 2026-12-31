@@ -201,7 +201,7 @@ struct TreeDrop {
     directory: bool,
 }
 
-struct TreeDrag {
+pub(crate) struct TreeDrag {
     source: Entry,
     pointer: Point<Pixels>,
     drop: Option<TreeDrop>,
