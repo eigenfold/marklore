@@ -1374,7 +1374,8 @@ mod tests {
     }
 
     /// A note beside the missing one that is called alike up to letter case is
-    /// another one, for a removal as for a relocation.
+    /// another one, for a removal as for a relocation; a third spelling could
+    /// mean either and stays.
     #[test]
     fn a_removed_link_is_the_one_a_relocation_would_change() {
         let (hub, old) = ("/lib/hub.md", "/lib/Old.md");
@@ -1385,8 +1386,8 @@ mod tests {
             (alone.clone(), "[a](new.md) [b](new.md) [c](new.md#x) [d](new.md/x.md)\n", "a b c [d](Old.md/x.md)\n"),
             (
                 alone.with(Path::new("/lib"), "old.md"),
-                "[a](new.md) [b](old.md) [c](new.md#x) [d](new.md/x.md)\n",
-                "a [b](old.md) c [d](Old.md/x.md)\n",
+                "[a](new.md) [b](old.md) [c](OLD.md#x) [d](new.md/x.md)\n",
+                "a [b](old.md) [c](OLD.md#x) [d](Old.md/x.md)\n",
             ),
         ] {
             assert_eq!(try_rewrite_links(src, hub, hub, &moves, &twins, &[]).unwrap().text, moved);

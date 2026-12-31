@@ -13,3 +13,6 @@ Intro␊1. [A](a.md)␊2. [B](b.md)	a.md	remove	Intro␊1. [B](b.md)	B:-
 - [A](a.md)␊  - [B](b.md)␊␊  - [C](c.md)	a.md	remove	- [B](b.md)␊␊- [C](c.md)	B:- C:-
 - [A](a.md)␊  $$x$$␊  1. [B](b.md)␊  2. [C](c.md)	b.md	remove	- [A](a.md)␊  $$x$$␊  1. [C](c.md)	A:- C:A
 - [A](a.md)␊  [^1]␊  1. [B](b.md)␊  2. [C](c.md)	b.md	remove	- [A](a.md)␊  [^1]␊  1. [C](c.md)	A:- C:A
+- [A](a.md)␊  - [B](b.md)␊␊  ```␊  x␊␊  y␊  ```␊␊  - [C](c.md)	a.md	remove	- [B](b.md)␊␊- [C](c.md)	B:- C:-
+- [A](a.md)␊  - [B](b.md)␊␊  p1␊␊  p2␊␊  - [C](c.md)	a.md	remove	- [B](b.md)␊␊- [C](c.md)	B:- C:-
+- [A](a.md)␊  - [B](b.md)␊␊  <!--␊  c1␊␊  c2␊  -->␊␊  - [C](c.md)	a.md	remove	- [B](b.md)␊␊- [C](c.md)	B:- C:-

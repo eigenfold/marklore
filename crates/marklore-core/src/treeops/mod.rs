@@ -36,9 +36,9 @@ pub(crate) use fs_io::{
 pub(crate) use index_text::{INDEX_NAMES, child_of, splice_byte_edits};
 pub use index_text::{
     DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file, find_index_in,
-    find_index_name, href_for, insert_entry, is_index_name, new_index_text,
-    remove_entries_to, remove_entry, rename_in_index,
-    starter_index_name_for, subtree_of, title_for,
+    find_index_name, href_for, insert_entry_in, is_index_name, new_index_text,
+    remove_entries_to, remove_entry_in, rename_in_index,
+    starter_index_name_for, subtree_in, title_for,
 };
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, Listings, is_under, path_key, rewrite_links, edit_lines, unix};
 #[cfg(any(test, feature = "test-support"))]
@@ -80,7 +80,7 @@ pub(crate) use unify_repair::{checked_targets_in, index_target_path};
 
 use fs_io::{
     ReplaceCheckedError, collect_all_notes, disk_writes_have_drift,
-    ensure_inside_root, file_label, kept, prepare_backups, push_unchecked,
+    ensure_inside_root, file_label, kept_named, prepare_backups, push_unchecked,
     HELD_FILES_MAX, HeldFile, RestoreWrittenError, SelectedIndex, held_for_batch, held_for_write,
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,
@@ -91,10 +91,10 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, find_index_for_rewrite, insert_entry_in, remove_entry_in,
+    edit_index_text, find_index_for_rewrite,
     rename_in_index_for_entry, rename_in_index_for_kind,
 };
-use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
+use link_rewrite::{BatchLabels, change_lines, dir_of, folder_read_error, is_index_path, same_entry};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, draft_undos_in, drift_error,
     validate_rewrites, finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,

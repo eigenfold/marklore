@@ -51,6 +51,8 @@ pub(crate) enum Kind {
     Missing,
     /// An index entry whose target matches more than one entry in letter case.
     Ambiguous,
+    /// An index entry whose folder could not be read.
+    Unreadable,
     /// The pages an index leaves out.
     Group,
 }
@@ -68,7 +70,7 @@ impl Kind {
         match self {
             Self::Folder(p) => Some((p.clone(), true)),
             Self::Note(p) => Some((p.clone(), false)),
-            Self::LinkedNote(_) | Self::Missing | Self::Ambiguous | Self::Group => None,
+            Self::LinkedNote(_) | Self::Missing | Self::Ambiguous | Self::Unreadable | Self::Group => None,
         }
     }
 }
@@ -80,6 +82,7 @@ impl Node {
             Kind::Note(p) | Kind::LinkedNote(p) => format!("note:{}", lower(p)),
             Kind::Missing => format!("missing:{parent}:{}", self.title),
             Kind::Ambiguous => format!("ambiguous:{parent}:{}", self.title),
+            Kind::Unreadable => format!("unreadable:{parent}:{}", self.title),
             Kind::Group => format!("group:{parent}"),
         }
     }
@@ -144,6 +147,34 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             if let Some(name) = entry.name.as_deref() {
                 match names.resolve(name) {
                     marklore_core::index_list::FolderMatch::One(ix) => {
+                        if let Some(idx_name) =
+                            marklore_core::index_list::explicit_folder_index_name(&entry.href)
+                        {
+                            match library::resolve_path_on_disk_in(
+                                folders,
+                                Some(folder),
+                                &items[ix].path.join(&idx_name),
+                            ) {
+                                marklore_core::index_list::FolderMatch::Ambiguous => {
+                                    return Node {
+                                        kind: Kind::Ambiguous,
+                                        title: entry.title.clone(),
+                                        children: kids,
+                                        page_count: None,
+                                    };
+                                }
+                                marklore_core::index_list::FolderMatch::Unreadable => {
+                                    return Node {
+                                        kind: Kind::Unreadable,
+                                        title: entry.title.clone(),
+                                        children: kids,
+                                        page_count: None,
+                                    };
+                                }
+                                marklore_core::index_list::FolderMatch::One(_)
+                                | marklore_core::index_list::FolderMatch::None => {}
+                            }
+                        }
                         listed[ix] = true;
                         let mut node = as_node(items[ix], Some(&entry.title));
                         node.children = kids;
@@ -151,6 +182,9 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                     }
                     marklore_core::index_list::FolderMatch::Ambiguous => {
                         return Node { kind: Kind::Ambiguous, title: entry.title.clone(), children: kids, page_count: None };
+                    }
+                    marklore_core::index_list::FolderMatch::Unreadable => {
+                        return Node { kind: Kind::Unreadable, title: entry.title.clone(), children: kids, page_count: None };
                     }
                     marklore_core::index_list::FolderMatch::None => {}
                 }
@@ -164,6 +198,9 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                 marklore_core::index_list::FolderMatch::Ambiguous => {
                     return Node { kind: Kind::Ambiguous, title: entry.title.clone(), children: kids, page_count: None };
                 }
+                marklore_core::index_list::FolderMatch::Unreadable => {
+                    return Node { kind: Kind::Unreadable, title: entry.title.clone(), children: kids, page_count: None };
+                }
                 marklore_core::index_list::FolderMatch::None => {}
             }
             let title = entry.title.clone();
@@ -174,6 +211,9 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                     }
                     marklore_core::index_list::FolderMatch::Ambiguous => {
                         return Some(Kind::Ambiguous);
+                    }
+                    marklore_core::index_list::FolderMatch::Unreadable => {
+                        return Some(Kind::Unreadable);
                     }
                     _ => {}
                 }
@@ -519,7 +559,7 @@ fn folds_path() -> PathBuf {
 fn node_target(node: &Node) -> Option<String> {
     match &node.kind {
         Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(library::exact_path_key(p)),
-        Kind::Missing | Kind::Ambiguous | Kind::Group => None,
+        Kind::Missing | Kind::Ambiguous | Kind::Unreadable | Kind::Group => None,
     }
 }
 
@@ -600,7 +640,7 @@ fn flatten_subtree(
             indexrow::closed_count(nested, own, node.page_count, &library::exact_path_key(folder), &listed)
         }
         Kind::Note(_) | Kind::LinkedNote(_) => nested,
-        Kind::Missing | Kind::Ambiguous => 0,
+        Kind::Missing | Kind::Ambiguous | Kind::Unreadable => 0,
     };
     let heading_override = known.and_then(|(heading, _)| heading).filter(|_| level == 1 && !closed);
     let children: Option<Vec<Node>> = if lazy {
@@ -982,7 +1022,7 @@ impl StartContents {
                     Kind::Group if row.expandable => {
                         self.set_closed(row.fold_key, !row.closed, cx);
                     }
-                    Kind::Group | Kind::Missing | Kind::Ambiguous => {}
+                    Kind::Group | Kind::Missing | Kind::Ambiguous | Kind::Unreadable => {}
                 }
             }
         }
@@ -1507,7 +1547,7 @@ impl StartContents {
 
         let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(ui, p));
 
-        let clickable = !matches!(row.kind, Kind::Missing | Kind::Ambiguous | Kind::Group);
+        let clickable = !matches!(row.kind, Kind::Missing | Kind::Ambiguous | Kind::Unreadable | Kind::Group);
         let (peek, peek_open) = match &row.kind {
             // A note may be listed twice: the place in the list tells the rows apart.
             Kind::Note(note) | Kind::LinkedNote(note) => {
@@ -4014,10 +4054,63 @@ mod tests {
         if std::fs::File::create_new(dir.path().join("dup.md")).is_ok() {
             std::fs::write(dir.path().join("_目录.md"), "- [X](DUP.md)\n").unwrap();
             let data = folder_data(dir.path()).unwrap();
-            assert_eq!(data.rows.len(), 1);
+            assert_eq!(data.rows.len(), 2);
             assert_eq!(data.rows[0].kind, Kind::Ambiguous);
+            assert_eq!(data.rows[1].kind, Kind::Group);
+            assert_eq!(data.rows[1].title, "未列入目录");
+            let unlisted: Vec<&str> = data.rows[1]
+                .children
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    Kind::Note(p) => p.file_name().and_then(|s| s.to_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(unlisted.contains(&"Dup.md") && unlisted.contains(&"dup.md"), "{unlisted:?}");
             let node_row = FlatRow { kind: data.rows[0].kind.clone(), title: data.rows[0].title.clone(), ..row };
             assert_eq!(StartContents::flat_row_display_title(&node_row), indexrow::ambiguous_row_title("X"));
+        }
+    }
+
+    #[test]
+    fn explicit_ambiguous_index_file_is_not_opened_or_followed_on_start_page() {
+        let dir = Fixture(
+            marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-start-explicit-ambig-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+        let sub = dir.path().join("Sub");
+        let deep = dir.path().join("a").join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(sub.join("SUMMARY.md"), "# Upper\n").unwrap();
+        if std::fs::File::create_new(sub.join("summary.md")).is_ok() {
+            std::fs::write(sub.join("summary.md"), "# Lower\n").unwrap();
+            std::fs::write(deep.join("SUMMARY.md"), "# Deep Upper\n").unwrap();
+            std::fs::write(deep.join("summary.md"), "# Deep Lower\n").unwrap();
+            std::fs::write(
+                dir.path().join("_目录.md"),
+                "- [Direct](Sub/SuMmArY.md)\n- [Deep](a/Sub/SuMmArY.md)\n",
+            )
+            .unwrap();
+            let data = folder_data(dir.path()).unwrap();
+            assert_eq!(data.rows[0].kind, Kind::Ambiguous);
+            assert_eq!(data.rows[0].title, "Direct");
+            assert_eq!(data.rows[0].kind.menu_target(), None);
+            assert_eq!(data.rows[1].kind, Kind::Ambiguous);
+            assert_eq!(data.rows[1].title, "Deep");
+            assert_eq!(data.rows[1].kind.menu_target(), None);
+            // Neither direct folder `Sub` nor `a` was consumed as listed.
+            let group = data.rows.iter().find(|r| r.kind == Kind::Group).expect("unlisted group");
+            let names: Vec<&str> = group
+                .children
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    Kind::Folder(p) => p.file_name().and_then(|s| s.to_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(names.contains(&"Sub"), "{names:?}");
         }
     }
 }

@@ -909,6 +909,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法读取图片：{}	Cannot read image: {}
 无法读取导出目录：{}	Cannot read export directory: {}
 无法读取文件夹	Cannot read folder
+无法读取文件夹“{folder}”的内容：{e}	Cannot read contents of folder “{folder}”: {e}
 无法读取目标文件夹：{}	Cannot read destination folder: {}
 无法读取笔记：{}	Cannot read note: {}
 无法读取设置	Can't read settings
