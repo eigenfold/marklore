@@ -1954,6 +1954,8 @@ mod tests {
                 cx,
             );
         });
+        // The selection follows the pointer once a frame.
+        frame(cx, 16);
         cx.update(|w, cx| w.draw(cx).clear(cx));
         cx.run_until_parked();
         let src = cx.update(|_, cx| ed.read(cx).modes.source.clone().unwrap());

@@ -3566,7 +3566,8 @@ impl Interactivity {
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     // marklore: the application moves this one (`ScrollHandle::own_wheel`).
-                    if tracked.as_ref().is_some_and(ScrollHandle::wheel_owned) {
+                    let owner = tracked.as_ref().map(ScrollHandle::wheel_owner);
+                    if owner.is_some_and(|owner| owner.take(event, window, cx)) {
                         return;
                     }
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -4505,7 +4506,7 @@ pub(crate) struct ScrollHandleState {
     active_item: Option<ScrollActiveItem>,
     pub(crate) version: crate::fast::dependencies::StateVersion,
     /// marklore: see `ScrollHandle::own_wheel`.
-    wheel_owned: bool,
+    wheel_owner: crate::fast::page_wheel::WheelOwner,
 }
 
 #[derive(Debug)]
@@ -4748,15 +4749,17 @@ impl ScrollHandle {
         state.scroll_to_bottom = true;
     }
 
-    /// marklore: the application takes every wheel and touchpad event over the
-    /// element tracking this handle. The element's own listener then moves
-    /// nothing, also for the part of an event the application leaves unused.
-    pub fn own_wheel(&self) {
-        self.0.borrow_mut().wheel_owned = true;
+    /// marklore: `handler` takes every wheel and touchpad event over the
+    /// element tracking this handle, where the element's own listener would
+    /// have: after those of the elements in it. That listener then moves
+    /// nothing, also for the part of an event the handler leaves unused. The
+    /// last handler given counts; it must not hold this handle.
+    pub fn own_wheel(&self, handler: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static) {
+        self.0.borrow_mut().wheel_owner = crate::fast::page_wheel::WheelOwner::new(handler);
     }
 
-    fn wheel_owned(&self) -> bool {
-        self.0.borrow().wheel_owned
+    fn wheel_owner(&self) -> crate::fast::page_wheel::WheelOwner {
+        self.0.borrow().wheel_owner.clone()
     }
 
     /// Set the offset explicitly. The offset is the distance from the top left of the

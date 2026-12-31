@@ -978,7 +978,7 @@ pub(crate) fn set_startup_settling(active: bool) {
 impl SmoothScroller {
     pub fn new(list: ListState, editor: WeakEntity<Editor>) -> Self {
         // The editor takes the wheel over its page (`editor/render.rs`).
-        list.own_wheel();
+        list.own_wheel(|_, _, _| {});
         Self {
             inner: RefCell::new(State::new()),
             list,
@@ -1723,8 +1723,9 @@ pub(crate) fn external_scroll_changed(scroll_top: f32, last_placed: f32) -> bool
 pub(crate) type OnScrollHook = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// What a wheel over a surface moves. Every surface that scrolls has one of
-/// these: the vendored element under it moves nothing by itself
-/// (`ScrollHandle::own_wheel`), so what is not used here moves nothing.
+/// these: the vendored element under it hands the event over and moves nothing
+/// by itself (`ScrollHandle::own_wheel`), so what is not used here moves
+/// nothing, and an inner surface is asked before the one around it.
 #[derive(Clone)]
 enum ScrollTarget {
     Handle(ScrollHandle),
@@ -1746,13 +1747,28 @@ impl ScrollTarget {
     }
 
     /// The gate takes every wheel over it from the vendored element.
-    fn own_wheel(&self) {
+    fn own_wheel(&self, wheel: WeakEntity<PanelScroller>) {
+        let take = move |ev: &gpui::ScrollEvent, window: &mut Window, cx: &mut App| {
+            PanelScroller::take(&wheel, ev, window, cx);
+        };
         match self {
-            Self::Handle(handle) | Self::Sideways(handle) | Self::Strip(handle, _) => handle.own_wheel(),
-            Self::List(list) | Self::Scroller(list, _) => list.own_wheel(),
+            Self::Handle(handle) | Self::Sideways(handle) | Self::Strip(handle, _) => handle.own_wheel(take),
+            Self::List(list) | Self::Scroller(list, _) => list.own_wheel(take),
         }
     }
 }
+
+/// A surface as last drawn: what a wheel moves, in which view, and whom it tells.
+#[derive(Clone)]
+struct Surface {
+    target: ScrollTarget,
+    view_id: EntityId,
+    on_scroll: Option<OnScrollHook>,
+}
+
+/// Beside the entity that moves it: writing it, or reading that entity, as the
+/// surface is drawn would have every wheel event draw the surface anew.
+type DrawnSurface = Rc<RefCell<Option<Surface>>>;
 
 /// How far `handle` is scrolled to the right, and how far it can be.
 fn sideways_place(handle: &ScrollHandle) -> (f32, f32) {
@@ -1837,22 +1853,43 @@ pub(crate) fn browse_strip(
 /// for the note's page, whose editor asks the same [`SmoothScroller::wheel`].
 struct PanelScroller {
     state: State,
-    target: ScrollTarget,
-    view_id: Option<EntityId>,
+    surface: DrawnSurface,
     last_placed: Option<f32>,
     /// The way a touchpad gesture over a sideways box took at its start.
     axis: gpui::OngoingScroll,
 }
 
 impl PanelScroller {
-    fn new(target: ScrollTarget) -> Self {
+    fn new(surface: DrawnSurface) -> Self {
         Self {
             state: State::new(),
-            target,
-            view_id: None,
+            surface,
             last_placed: None,
             axis: gpui::OngoingScroll::default(),
         }
+    }
+
+    /// A wheel or touchpad event over the surface of `weak`.
+    fn take(weak: &WeakEntity<Self>, ev: &gpui::ScrollEvent, window: &mut Window, cx: &mut App) {
+        let Ok(Some(Surface { target, view_id, on_scroll })) =
+            weak.read_with(cx, |s, _| s.surface.borrow().clone())
+        else {
+            return;
+        };
+        if ctrl_wheel_action_at(ev, cx.background_executor().now()) != CtrlWheel::Pass {
+            cx.stop_propagation();
+            return;
+        }
+        // A scroller tells of its movements itself, also of those by key.
+        let reports_itself = matches!(target, ScrollTarget::Scroller(..));
+        let outcome = weak
+            .update(cx, |s, cx| s.on_wheel(ev, view_id, target, weak.clone(), window, cx))
+            .unwrap_or(WheelOutcome::IGNORED);
+        if outcome.used {
+            cx.stop_propagation();
+        }
+        let view = (!reports_itself).then_some(view_id);
+        report_move(outcome, view, on_scroll.as_ref(), window, cx);
     }
 
     fn on_wheel(
@@ -1864,11 +1901,9 @@ impl PanelScroller {
         window: &mut Window,
         cx: &mut App,
     ) -> WheelOutcome {
-        self.target = target;
-        self.view_id = Some(view_id);
         self.state.stop_outlived();
-        let page = self.target.viewport_bounds().size;
-        match self.target.clone() {
+        let page = target.viewport_bounds().size;
+        match target {
             ScrollTarget::Scroller(_, smooth) => {
                 smooth.wheel(ev.delta, page, window, cx).unwrap_or(WheelOutcome::IGNORED)
             }
@@ -1995,7 +2030,8 @@ impl PanelScroller {
             if !this.state.active {
                 return None;
             }
-            let handle_pos = if let ScrollTarget::Handle(handle) = &this.target {
+            let Surface { target, view_id, .. } = this.surface.borrow().clone()?;
+            let handle_pos = if let ScrollTarget::Handle(handle) = &target {
                 let cur = handle.offset();
                 let max_y = f32::from(handle.max_offset().y).max(0.0);
                 let scroll_top = (-f32::from(cur.y)).clamp(0.0, max_y);
@@ -2036,7 +2072,7 @@ impl PanelScroller {
                 this.state.stop();
                 this.last_placed = None;
             }
-            Some((step_px, animating, this.target.clone(), this.view_id))
+            Some((step_px, animating, target, view_id))
         });
 
         let Some((step_px, animating, target, view_id)) = step else {
@@ -2051,28 +2087,15 @@ impl PanelScroller {
                 let next_top = (scroll_top + step_px).clamp(0.0, max_y);
                 if (next_top - scroll_top).abs() > 0.0 {
                     handle.set_offset(point(cur.x, px(-next_top)));
-                    if let Some(v) = view_id {
-                        cx.notify(v);
-                    } else {
-                        window.refresh();
-                    }
+                    cx.notify(view_id);
                 }
             }
             ScrollTarget::List(list) => {
                 if step_px.abs() >= 400.0 {
                     apply_scroll_step(&list, step_px);
-                    if let Some(v) = view_id {
-                        cx.notify(v);
-                    } else {
-                        window.refresh();
-                    }
+                    cx.notify(view_id);
                 } else if step_px != 0.0 {
-                    if let Some(v) = view_id {
-                        list.scroll_by_as_wheel(px(step_px), v, window, cx);
-                    } else {
-                        list.scroll_by(px(step_px));
-                        window.refresh();
-                    }
+                    list.scroll_by_as_wheel(px(step_px), view_id, window, cx);
                 }
             }
             // These move at once, or have frames of their own.
@@ -2080,10 +2103,10 @@ impl PanelScroller {
         }
         if animating {
             schedule_panel_tick(weak, window);
-        } else if let Some(v) = view_id.filter(|_| is_list) {
+        } else if is_list {
             // The rows are painted afresh once at rest: what a press hits is
             // recorded as they are painted, not while a layer holds them.
-            cx.notify(v);
+            cx.notify(view_id);
         }
     }
 }
@@ -2098,22 +2121,36 @@ pub(crate) struct SmoothWheel {
     target: ScrollTarget,
     /// The motion shared with the other wheels of the surface; without it the
     /// wheel keeps one of its own.
-    shared: Option<Entity<PanelScroller>>,
+    shared: Option<PanelMotion>,
     on_scroll: Option<OnScrollHook>,
     use_own_bounds: bool,
+}
+
+/// What moves a surface, and the surface as last drawn.
+#[derive(Clone)]
+struct PanelMotion {
+    scroller: Entity<PanelScroller>,
+    surface: DrawnSurface,
+}
+
+impl PanelMotion {
+    fn new(cx: &mut App) -> Self {
+        let surface = DrawnSurface::default();
+        let scroller = cx.new(|_| PanelScroller::new(surface.clone()));
+        Self { scroller, surface }
+    }
 }
 
 /// One scroll motion for a surface whose rows are scrolled from several places.
 #[derive(Clone)]
 pub(crate) struct SharedWheel {
     handle: ScrollHandle,
-    motion: Entity<PanelScroller>,
+    motion: PanelMotion,
 }
 
 impl SharedWheel {
     pub(crate) fn new(handle: ScrollHandle, cx: &mut App) -> Self {
-        let target = ScrollTarget::Handle(handle.clone());
-        Self { handle, motion: cx.new(|_| PanelScroller::new(target)) }
+        Self { handle, motion: PanelMotion::new(cx) }
     }
 
     pub(crate) fn wheel(&self, id: impl Into<ElementId>, on_scroll: Option<OnScrollHook>) -> SmoothWheel {
@@ -2125,6 +2162,7 @@ impl SharedWheel {
 }
 
 impl SmoothWheel {
+    /// Over an element beside the surface that scrolls: a wheel there moves it too.
     pub(crate) fn over_element(mut self) -> Self {
         self.use_own_bounds = true;
         self
@@ -2133,64 +2171,41 @@ impl SmoothWheel {
 
 impl RenderOnce for SmoothWheel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = match self.shared {
+        let motion = match self.shared {
             Some(motion) => motion,
-            None => {
-                let target_init = self.target.clone();
-                window.use_keyed_state((self.id, "panel-smooth"), cx, |_, _| {
-                    PanelScroller::new(target_init)
-                })
-            }
+            None => window
+                .use_keyed_state((self.id, "panel-smooth"), cx, |_, cx| PanelMotion::new(cx))
+                .read(cx)
+                .clone(),
         };
-        let target_bounds = self.target.clone();
-        let target_paint = self.target;
-        // A scroller tells of its movements itself, also of those by key.
-        let reports_itself = matches!(target_paint, ScrollTarget::Scroller(..));
-        let on_scroll = self.on_scroll;
-        let use_own_bounds = self.use_own_bounds;
-        let wheel = gpui::canvas(
-            move |own_bounds, window, _| {
-                let bounds = if use_own_bounds {
-                    own_bounds
-                } else {
-                    target_bounds.viewport_bounds()
-                };
-                window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
-            },
+        let weak = motion.scroller.downgrade();
+        if !self.use_own_bounds {
+            self.target.own_wheel(weak.clone());
+        }
+        *motion.surface.borrow_mut() = Some(Surface {
+            target: self.target,
+            view_id: window.current_view(),
+            on_scroll: self.on_scroll,
+        });
+        if !self.use_own_bounds {
+            // Without an inset it lies in the padding box's content area: every child
+            // counts as content to scroll, and one pinned to the corner would let a box
+            // that shows everything scroll by its padding.
+            return gpui::div().absolute().size_0().into_any_element();
+        }
+        gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
             move |_, hitbox, window, _| {
-                let view_id = window.current_view();
-                let weak = state.downgrade();
-                let target = target_paint;
-                let on_scroll = on_scroll;
                 window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
-                        return;
+                    if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                        PanelScroller::take(&weak, ev, window, cx);
                     }
-                    if ctrl_wheel_action_at(ev, cx.background_executor().now()) != CtrlWheel::Pass {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let outcome = weak
-                        .update(cx, |s, cx| {
-                            s.on_wheel(ev, view_id, target.clone(), weak.clone(), window, cx)
-                        })
-                        .unwrap_or(WheelOutcome::IGNORED);
-                    if outcome.used {
-                        cx.stop_propagation();
-                    }
-                    let view = (!reports_itself).then_some(view_id);
-                    report_move(outcome, view, on_scroll.as_ref(), window, cx);
                 });
             },
-        );
-        // Without an inset it lies in the padding box's content area: every child
-        // counts as content to scroll, and one pinned to the corner would let a box
-        // that shows everything scroll by its padding.
-        if use_own_bounds {
-            wheel.absolute().inset_0()
-        } else {
-            wheel.absolute().size_0()
-        }
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 }
 
@@ -2216,7 +2231,6 @@ impl RenderOnce for SmoothScrollDiv {
 
 /// `on_scroll` is called when the surface really moved.
 fn wheel_for(id: ElementId, target: ScrollTarget, on_scroll: Option<OnScrollHook>) -> SmoothWheel {
-    target.own_wheel();
     SmoothWheel { id, target, shared: None, on_scroll, use_own_bounds: false }
 }
 
