@@ -4500,10 +4500,20 @@ pub(crate) mod suite {
             .update(&mut cx, |s, window, cx| {
                 let ed = reload_test_editor(note_alt.clone(), before, cx);
                 s.insert_tab(note_alt.clone(), ed.clone(), false, cx);
-                let mut outcome = treeops::OpOutcome::empty(note_canon.clone());
-                outcome.rewritten_paths.push(note_canon.clone());
-                outcome.rewritten_count = 1;
-                outcome.disk_rewrites.push((note_canon.clone(), before.to_string(), after.to_string()));
+                let outcome = treeops::OpOutcome {
+                    rename: None,
+                    target_path: note_canon.clone(),
+                    moves: Vec::new(),
+                    rewritten_paths: vec![note_canon.clone()],
+                    rewritten_count: 1,
+                    draft_patches: Vec::new(),
+                    disk_rewrites: vec![(note_canon.clone(), before.to_string(), after.to_string())],
+                    undo: None,
+                    notices: Vec::new(),
+                    failed: Vec::new(),
+                    unchecked: Vec::new(),
+                    case_twins: treeops::CaseTwins::read([&note_canon]),
+                };
                 let applied = s.apply_outcome_with_reloads(outcome, Default::default(), window, cx);
                 assert_eq!(applied.skipped_conflicts, 0);
                 assert_eq!(ed.read(cx).note_text(), after);
@@ -4514,17 +4524,10 @@ pub(crate) mod suite {
 
         // 2. Backlink repair rewrite (`apply_backlink_rewrite` -> `take_repaired_text`).
         let repaired = "See [Target](fixed.md)\n";
-        std::fs::write(&note_canon, repaired).unwrap();
+        let write = treeops::rewrite_note(&note_canon, &dir.join(".backups"), |_| Some(repaired.into())).unwrap().unwrap();
         shell
             .update(&mut cx, |s, _, cx| {
                 let id = ed.entity_id();
-                let backup = dir.join("repair.bak");
-                std::fs::write(&backup, after).unwrap();
-                let write = treeops::RecordedWrite {
-                    path: note_canon.clone(),
-                    backup,
-                    after: marklore_core::backups::sha256_hex(repaired.as_bytes()),
-                };
                 let batch = treeops::UndoBatch::repair(&note_canon, &sub.join("fixed.md"), write);
                 queue::apply_backlink_rewrite(
                     s,

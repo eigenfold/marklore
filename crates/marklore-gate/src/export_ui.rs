@@ -1304,13 +1304,13 @@ mod tests {
                 s.active = Some(active_ix);
 
                 let err = s.export_html_to_path(&open_html, 1.0, cx).unwrap_err();
-                assert!(err.0.contains("不能覆盖已打开的笔记"), "unexpected error: {}", err.0);
+                assert!(err.contains("不能覆盖已打开的笔记"), "unexpected error: {}", err);
 
                 let err_draft = s.export_html_to_path(&sub.join("Draft.html"), 1.0, cx).unwrap_err();
                 assert!(
-                    err_draft.0.contains("不能覆盖已打开的笔记"),
+                    err_draft.contains("不能覆盖已打开的笔记"),
                     "unexpected error for unwritten open tab: {}",
-                    err_draft.0
+                    err_draft
                 );
 
                 #[cfg(windows)]
@@ -1318,9 +1318,9 @@ mod tests {
                     let lower_dest = sub.join("übung.html");
                     let err_ci = s.export_html_to_path(&lower_dest, 1.0, cx).unwrap_err();
                     assert!(
-                        err_ci.0.contains("不能覆盖已打开的笔记"),
+                        err_ci.contains("不能覆盖已打开的笔记"),
                         "unexpected error for non-ASCII case variant: {}",
-                        err_ci.0
+                        err_ci
                     );
                 }
             })
