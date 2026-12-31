@@ -655,7 +655,7 @@ impl SourceView {
     /// The note's text replaced from outside (read again from disk) without
     /// calling back into the editor.
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.end_drag();
+        self.finish_drag_for_editor(cx);
         self.sync = None;
         self.reveal = false;
         self.reveal_center = false;
@@ -790,6 +790,7 @@ impl SourceView {
     /// Applies an edit made in the rich editor without recording an undo step or
     /// echoing back to the editor.
     pub(crate) fn apply_from_rich(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.finish_drag_for_editor(cx);
         self.sync = None;
         if let Some(s) = self.buf.sync_from_rich(text) {
             self.ime.end_native_preedit(&self.marked, cx);
@@ -808,6 +809,7 @@ impl SourceView {
         edits: &[marklore_core::treeops::TextPatchEdit],
         cx: &mut Context<Self>,
     ) {
+        self.finish_drag_for_editor(cx);
         self.sync = None;
         let mut changed = false;
         for edit in edits.iter().rev() {
@@ -846,6 +848,7 @@ impl SourceView {
         {
             return false;
         }
+        self.finish_drag_for_editor(cx);
         self.ime.commit(&mut self.buf, &mut self.marked);
         let text = if normalize {
             std::borrow::Cow::Owned(self.buf.normalize(replacement))
@@ -1444,11 +1447,19 @@ impl SourceView {
         }
     }
 
-    fn flush_drag(&mut self, cx: &mut Context<Self>) {
+    fn flush_drag_local(&mut self, commit_ime: bool, cx: &mut Context<Self>) -> bool {
         if let Some((rev, pos, _)) = self.pending_drag.take()
             && self.dragging && rev == self.rev
         {
-            self.drag_to(pos, cx);
+            return self.drag_to_local(pos, commit_ime, cx);
+        }
+        false
+    }
+
+    fn flush_drag(&mut self, cx: &mut Context<Self>) {
+        if self.flush_drag_local(true, cx) {
+            self.moved(cx);
+            self.reveal = false;
         }
     }
 
@@ -1549,6 +1560,16 @@ impl SourceView {
         self.end_drag()
     }
 
+    /// Like [`Self::finish_drag`], for callers already updating the `Editor`:
+    /// applies the last drag move locally and returns the toolbar state so the
+    /// editor updates itself without re-entering its own update.
+    pub(crate) fn finish_drag_for_editor(&mut self, cx: &mut Context<Self>) -> (bool, Option<(usize, bool)>) {
+        let moved = self.flush_drag_local(false, cx);
+        let was = self.end_drag();
+        let toolbar = moved.then(|| self.toolbar_state());
+        (was, toolbar)
+    }
+
     /// Lets go of a held selection and its edge scroll; what is selected stays.
     pub(crate) fn end_drag(&mut self) -> bool {
         let was = self.dragging || self.pending_drag.is_some() || self.edge_drag.is_some();
@@ -1616,7 +1637,7 @@ impl SourceView {
 
     /// The selection's end to the pointer; past the top or bottom edge, to the
     /// line shown there. While the page scrolls at an edge, only that moves it.
-    fn drag_to(&mut self, mut pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn drag_to_local(&mut self, mut pos: Point<Pixels>, commit_ime: bool, cx: &mut Context<Self>) -> bool {
         self.forget_reveal();
         let view = self.list.viewport_bounds();
         if view.size.height > px(0.0) {
@@ -1624,7 +1645,9 @@ impl SourceView {
             pos.y = pos.y.max(top + px(2.0)).min((view.bottom() - px(2.0)).max(top));
         }
         let hit = self.index_at(pos);
-        self.commit_composition(cx);
+        if commit_ime {
+            self.commit_composition(cx);
+        }
         if let Some(at) = hit {
             #[cfg(all(windows, feature = "shot"))]
             crate::script::latency::drag_applied(cx.entity_id(), pos);
@@ -1632,14 +1655,24 @@ impl SourceView {
                 // The pointer says where the selection ends, so its end is not
                 // scrolled into view: a drag moves the page only from the edge.
                 self.buf.move_to(at, true);
-                self.moved(cx);
                 self.reveal = false;
+                cx.notify();
+                return true;
             }
+        }
+        false
+    }
+
+    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.drag_to_local(pos, true, cx) {
+            self.moved(cx);
+            self.reveal = false;
         }
     }
 
     fn right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.finish_drag(cx);
         window.focus(&self.focus, cx);
         let hit = self.index_at(ev.position);
         self.commit_composition(cx);
@@ -2454,8 +2487,7 @@ impl EntityInputHandler for SourceView {
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
         // Later moves leave the new text (or its composition) alone.
-        self.flush_drag(cx);
-        self.end_drag();
+        self.finish_drag(cx);
         let r = bufime::target_range(&self.buf, &self.marked, r16);
         if let Some(splice) = self.ime.finish_replace(&mut self.buf, &mut self.marked, r.clone(), text) {
             self.splice(splice);
@@ -2474,8 +2506,7 @@ impl EntityInputHandler for SourceView {
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
         // Later moves leave the new text (or its composition) alone.
-        self.flush_drag(cx);
-        self.end_drag();
+        self.finish_drag(cx);
         match self.ime.replace_and_mark(&mut self.buf, &mut self.marked, r16, text, new_sel) {
             MarkStep::Cancelled(Some(splice)) | MarkStep::Updated(splice) => {
                 self.splice(splice);

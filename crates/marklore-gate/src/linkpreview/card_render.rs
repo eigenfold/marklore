@@ -498,11 +498,14 @@ impl NotePeek {
                     |_, _, _, _| {},
                 ).absolute().size_0())
                 .child(crate::motion::fold_input_guard_element(peek.clone(), Self::finish_fold_motions))
-                .child(crate::smooth_scroll::wheel_for_list(
-                    "link-preview-smooth",
-                    preview_list.clone(),
-                    Some(on_scroll_preview),
-                ))
+                .child(
+                    crate::smooth_scroll::wheel_for_list(
+                        "link-preview-smooth",
+                        preview_list.clone(),
+                        Some(on_scroll_preview),
+                    )
+                    .for_content(self.generation),
+                )
                 .into_any_element();
             (Some(preview_list), raw_body)
         } else {
@@ -1560,6 +1563,7 @@ mod tests {
             text.push_str(&format!("\n    paragraph number {i} here\n"));
         }
         let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| super::super::bind_keys(cx));
         let peek_cell = Rc::new(RefCell::new(None::<Entity<NotePeek>>));
         let peek_cell_init = peek_cell.clone();
         let (_host, vcx) = cx.add_window_view(move |_, cx| {
@@ -1614,6 +1618,7 @@ mod tests {
             Host(card_view, None)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, _| w.activate_window());
         vcx.run_until_parked();
         let peek = peek_cell.borrow().clone().expect("peek entity");
 
@@ -1762,8 +1767,9 @@ mod tests {
             match how {
                 Some(ev) => send(ev, vcx),
                 None => {
-                    let ended = vcx.update(|_, cx| peek.update(cx, |pk, _| pk.end_selection_drag(None)));
-                    assert!(ended, "{what}: there was a drag to end");
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
+                    assert!(peek.read_with(vcx, |pk, _| pk.visible), "first Esc ends drag without closing card");
                 }
             }
             assert!(!head(vcx).expect("a selection").0, "{what}: the drag is over");
@@ -1784,6 +1790,9 @@ mod tests {
         }));
         frame(vcx);
         vcx.update(|_, cx| assert_eq!(count(peek.read(cx)), 1));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!peek.read_with(vcx, |pk, _| pk.visible), "second Esc closes the card");
     }
 
     #[cfg(feature = "shot")]

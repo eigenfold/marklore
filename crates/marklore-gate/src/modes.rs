@@ -865,6 +865,16 @@ impl Editor {
         }
     }
 
+    /// Ends any held Source drag without re-entering `Editor::update`.
+    pub(crate) fn finish_source_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(src) = self.modes.source.clone() else { return false };
+        let (was, toolbar) = src.update(cx, |s, cx| s.finish_drag_for_editor(cx));
+        if let Some(toolbar) = toolbar {
+            self.source_caret_moved(toolbar, cx);
+        }
+        was
+    }
+
     /// The editor changed the Source text itself (the find bar's replace,
     /// after recording its undo step): the tree is due to follow the text.
     pub(crate) fn source_replaced(&mut self) {
@@ -1373,6 +1383,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want || self.index_title_keeps(window, cx) { return; }
+        self.finish_drag(cx);
         let in_find_bar = self.find_bar_focused(window, cx);
         self.leave_image_box(cx);
         self.locate = None;

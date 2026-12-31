@@ -1350,9 +1350,7 @@ impl Editor {
         self.finish_composition(cx);
         self.end_source_composition(cx);
         self.finish_drag(cx);
-        if let Some(src) = self.modes.source.clone() {
-            src.update(cx, |s, cx| s.finish_drag(cx));
-        }
+        self.finish_source_drag(cx);
         if self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
             self.cancel_index_drag(cx);
         }
