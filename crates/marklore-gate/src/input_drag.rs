@@ -2027,7 +2027,8 @@ mod tests {
                 cx.update(|w, cx| {
                     w.dispatch_event(moved, cx);
                 });
-                cx.run_until_parked();
+                // The selection follows the pointer once a frame.
+                frame(cx, 16);
                 cx.update(|w, cx| w.draw(cx).clear(cx));
                 assert!(head(cx, &ed, mode) < pressed, "{mode:?}: drawn move applied before Esc");
                 cx.update(|w, cx| {
