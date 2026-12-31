@@ -970,6 +970,25 @@ impl TaffyLayoutEngine {
         id
     }
 
+    /// A retained child may now be measured as an independent root, before
+    /// its former parent requests layout. Detach it before layout_bounds
+    /// can walk up and cache last frame's ancestor positions for this frame.
+    pub fn compute_layout(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(parent) = self.taffy.parent(id.into()) {
+            self.taffy.remove_child(parent, id.into()).expect(EXPECT_MESSAGE);
+            self.retention.robbed_parents.insert(parent.into());
+            self.retention.stats.children_writes += 1;
+            self.retention.layout_changes += 1;
+        }
+        self.compute_subtree_layout(id, available_space, window, cx);
+    }
+
     /// Lays out again the subtree under `id`, a node already placed by its
     /// parent this frame, within `available_space`, leaving it where its
     /// parent put it.
@@ -1009,7 +1028,8 @@ impl TaffyLayoutEngine {
         held.max_size = held.min_size;
         held.box_sizing = taffy::style::BoxSizing::BorderBox;
         self.taffy.set_style(id.into(), held).expect(EXPECT_MESSAGE);
-        self.compute_layout(id, available_space, window, cx);
+        // Unlike an independent root, this node still belongs to its parent.
+        self.compute_subtree_layout(id, available_space, window, cx);
         self.taffy
             .set_style(id.into(), requested)
             .expect(EXPECT_MESSAGE);
