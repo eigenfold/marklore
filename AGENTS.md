@@ -26,7 +26,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 <!-- OWNERS -->
 | id | owner | answers |
 |---|---|---|
-| win-prefix | `crates/marklore-core/src/paths.rs` | Whether a path starts with a Windows verbatim prefix (`\\?\`, `//?/`) and the path without it (`strip_verbatim_prefix`, `strip_verbatim_path`) |
+| win-prefix | `crates/marklore-core/src/paths.rs` | Whether a path starts with a Windows verbatim prefix (`\\?\`, `//?/`), the path without it (`strip_verbatim_prefix`, `strip_verbatim_path`), and whether two path spellings name the same file or lie in a folder (`PathKey`, `same_file_path`, `path_is_same_or_under`) |
 | lock-retry | `crates/marklore-core/src/library.rs` | How a note is saved and when a sharing or lock error (`32`/`33`) is retried (`save_note*`, `retry_on_lock*`) |
 | frontmatter | `crates/marklore-core/src/properties.rs` | Where a note's YAML front matter (`---`) begins and ends, and what its properties are (`split_front`, `split_frontmatter_block`, `read_properties`) |
 | local-time | `crates/marklore-core/src/localtime.rs` | What the system's local time and UTC offset are (`LocalTime::now`) |

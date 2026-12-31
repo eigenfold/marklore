@@ -160,6 +160,257 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Normalized file path key. Strips Windows verbatim prefixes, unifies separators to
+/// `/`, lexically folds `.` and `..` without crossing the root, drops trailing
+/// `/` (except on roots `/`, `c:/`, `//server/share/`), and lowercases Windows
+/// drive letters and UNC share roots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathKey(String);
+
+impl PathKey {
+    /// Normalized key where `is_case_sensitive_dir` decides for each parent
+    /// folder (passed with `/` separators, e.g. `"D:/"` or `"D:/Lib"`) whether
+    /// child names keep their exact capitals (`true`) or fold with full Unicode
+    /// lowercase (`false`).
+    pub fn with_folder_case(raw: &str, mut is_case_sensitive_dir: impl FnMut(&str) -> bool) -> Self {
+        let s = strip_verbatim_prefix(raw).replace('\\', "/");
+        let b = s.as_bytes();
+        let (root_key, root_raw, rooted, rest) = if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'/')
+        {
+            (s[..2].to_ascii_lowercase(), &s[..2], true, &s[2..])
+        } else if let Some(after) = s.strip_prefix("//") {
+            let mut segs = after.split('/');
+            match (segs.next(), segs.next()) {
+                (Some(srv), Some(sh)) if !srv.is_empty() && !sh.is_empty() => {
+                    let end = 2 + srv.len() + 1 + sh.len();
+                    (
+                        format!("//{}/{}", srv.to_lowercase(), sh.to_lowercase()),
+                        &s[..end],
+                        true,
+                        &s[end..],
+                    )
+                }
+                _ => (String::new(), "", true, &s[1..]),
+            }
+        } else if let Some(after) = s.strip_prefix('/') {
+            (String::new(), "", true, after)
+        } else {
+            (String::new(), "", false, s.as_str())
+        };
+
+        let mut parts: Vec<&str> = Vec::new();
+        for part in rest.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if rooted {
+                        parts.pop();
+                    } else if parts.last().is_some_and(|last| *last != "..") {
+                        parts.pop();
+                    } else {
+                        parts.push("..");
+                    }
+                }
+                _ => parts.push(part),
+            }
+        }
+
+        if parts.is_empty() {
+            return Self(if !rooted {
+                String::new()
+            } else if root_key.is_empty() {
+                "/".to_string()
+            } else {
+                format!("{root_key}/")
+            });
+        }
+
+        let mut cur_dir = if !root_raw.is_empty() {
+            format!("{root_raw}/")
+        } else if rooted {
+            "/".to_string()
+        } else {
+            ".".to_string()
+        };
+        let mut key = root_key;
+        for (idx, part) in parts.into_iter().enumerate() {
+            let cs = part == ".." || is_case_sensitive_dir(&cur_dir);
+            if rooted || idx > 0 {
+                key.push('/');
+            }
+            if cs {
+                key.push_str(part);
+            } else {
+                key.push_str(&part.to_lowercase());
+            }
+            if cur_dir == "." {
+                cur_dir.clear();
+                cur_dir.push_str(part);
+            } else if cur_dir.ends_with('/') {
+                cur_dir.push_str(part);
+            } else {
+                cur_dir.push('/');
+                cur_dir.push_str(part);
+            }
+        }
+        Self(key)
+    }
+
+    /// Disk-aware normalized key (never call while drawing): expands existing
+    /// local ancestors on disk (8.3 short names, real spelling) and folds case
+    /// only in folders that do not tell capitals apart.
+    pub fn for_disk(path: &Path) -> Self {
+        let spelled = resolve_spelling_cleaned(path);
+        let target = spelled.as_deref().unwrap_or(path);
+        // A share is not asked: it may be gone, and the answer would be waited for.
+        let network = on_network(&strip_verbatim_path(target));
+        Self::with_folder_case(&target.to_string_lossy(), |dir| !network && dir_is_case_sensitive(Path::new(dir)))
+    }
+
+    /// The key of `path` as it is written: only the folders on its way are
+    /// asked whether they tell capitals apart, those of a share too.
+    pub(crate) fn as_spelled(path: &Path) -> Self {
+        Self::with_folder_case(&path.to_string_lossy(), |dir| dir_is_case_sensitive(Path::new(dir)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `self` names `folder` itself or an entry inside `folder`
+    /// (`c:/Box` never matches `c:/Boxes`).
+    pub fn is_same_or_under(&self, folder: &Self) -> bool {
+        if self == folder {
+            return true;
+        }
+        if folder.0.is_empty() {
+            return false;
+        }
+        if folder.0.ends_with('/') {
+            self.0.starts_with(&folder.0)
+        } else {
+            self.0.strip_prefix(&folder.0).is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+/// Whether `a` and `b` name the same file on disk, accounting for verbatim
+/// prefixes, slashes, `.`/`..`, 8.3 short names, and non-ASCII letter case in
+/// case-insensitive folders while keeping `Note.md` and `note.md` distinct in
+/// folders that tell capitals apart. Do not call while drawing.
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    !a.as_os_str().is_empty()
+        && !b.as_os_str().is_empty()
+        && PathKey::for_disk(a) == PathKey::for_disk(b)
+}
+
+/// Whether `path` names `folder` itself or lies inside `folder` on disk, under
+/// the same folder case-sensitivity rules as [`same_file_path`]. Do not call
+/// while drawing.
+pub fn path_is_same_or_under(path: &Path, folder: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !folder.as_os_str().is_empty()
+        && PathKey::for_disk(path).is_same_or_under(&PathKey::for_disk(folder))
+}
+
+fn resolve_spelling_cleaned(path: &Path) -> Option<PathBuf> {
+    if let Some(spelled) = resolve_spelling(path) {
+        return Some(spelled);
+    }
+    use std::path::{Component, Prefix};
+    let stripped = strip_verbatim_path(path);
+    let mut cleaned = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in stripped.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) {
+                    return None;
+                }
+                cleaned.push(comp.as_os_str());
+            }
+            Component::RootDir => cleaned.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    cleaned.pop();
+                    normal_depth -= 1;
+                } else if !cleaned.has_root() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => {
+                cleaned.push(name);
+                normal_depth += 1;
+            }
+        }
+    }
+    resolve_spelling(&cleaned)
+}
+
+#[cfg(windows)]
+fn dir_is_case_sensitive(dir: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::{
+        ffi::OsStringExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, RawHandle},
+    };
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            handle: RawHandle,
+            io: *mut IoStatusBlock,
+            info: *mut c_void,
+            len: u32,
+            class: u32,
+        ) -> i32;
+    }
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_CASE_SENSITIVE_INFORMATION: u32 = 71;
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+
+    let Ok(wide) = win_extended_wide(dir) else {
+        return false;
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(std::ffi::OsString::from_wide(&wide))
+    else {
+        return false;
+    };
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    let mut flags = 0u32;
+    // SAFETY: `file` keeps the directory handle open for the call; `io` and `flags` match
+    // `IO_STATUS_BLOCK` and `FILE_CASE_SENSITIVE_INFORMATION` (`u32` flags).
+    let status = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &mut io,
+            (&mut flags as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            FILE_CASE_SENSITIVE_INFORMATION,
+        )
+    };
+    status >= 0 && (flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0
+}
+
+#[cfg(not(windows))]
+fn dir_is_case_sensitive(_dir: &Path) -> bool {
+    true
+}
+
 /// A folder on a local disk, opened one part at a time from the root of its
 /// drive. Every part after the first is opened relative to the handle of the
 /// folder before it and without following it ([`LocalDir::child`]), so a
