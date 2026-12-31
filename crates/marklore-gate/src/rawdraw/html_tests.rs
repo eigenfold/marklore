@@ -2323,6 +2323,73 @@ fn stale_selection_endpoints_never_touch_neighbours_or_swallow_input() {
     assert_eq!(ran, 12);
 }
 
+/// A dialog that opens during a composition does not leave it open: what is typed afterwards goes after its text.
+#[test]
+fn a_composition_ends_under_a_dialog_and_later_typing_keeps_its_text() {
+    use gpui::EntityInputHandler as _;
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "Hello\n");
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            w.focus(&e.focus, cx);
+            e.move_to(Caret { path: TextPath::top(0), at: 5 }, false, cx);
+            e.replace_and_mark_text_in_range(None, "中", None, w, cx);
+            e.sync_shell_modal(true, cx);
+            e.unmark_text(w, cx);
+            assert!(e.marked.is_none());
+            e.sync_shell_modal(false, cx);
+            e.replace_text_in_range(None, "x", w, cx);
+            assert_eq!(e.doc.save(), "Hello中x\n");
+        });
+    });
+}
+
+/// "Insert link" of the preview card says whether it put the link in.
+#[test]
+fn a_link_from_the_preview_card_reports_what_it_did() {
+    use gpui::EntityInputHandler as _;
+    let mut cfg = crate::settings::current();
+    cfg.reading_format = true;
+    crate::settings::set(cfg);
+    for mode in [Mode::Edit, Mode::Read] {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, mode, "Hello\n");
+        settle(vcx);
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                w.focus(&e.focus, cx);
+                e.caret = Caret { path: TextPath::top(0), at: 5 };
+                assert!(e.insert_link_at_caret("a", "https://a.example", cx));
+                assert_eq!(e.doc.save(), "Hello[a](https://a.example)\n");
+                if e.editable {
+                    e.replace_and_mark_text_in_range(None, "中", None, w, cx);
+                    let before = e.doc.save();
+                    assert!(!e.insert_link_at_caret("b", "https://b.example", cx));
+                    assert_eq!(e.doc.save(), before);
+                }
+            });
+        });
+    }
+}
+
+/// A snapshot in the middle of an edit leaves the count of blocks from before the edit.
+#[test]
+fn a_snapshot_inside_an_edit_keeps_the_count_of_blocks_from_before_it() {
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "One\n\nTwo\n\nThree\n");
+    settle(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.doc.mutate(|d| d.blocks.remove(1));
+            let _ = e.snapshot();
+            assert_eq!(e.undo.shadow_len(), 3);
+            e.edited_span(1, 2, cx);
+            assert_eq!(e.undo.shadow_len(), 2);
+        });
+    });
+}
+
 #[test]
 fn first_doc_change_invalidates_cached_reads_and_preserves_space_on_math_cancel() {
     use gpui::EntityInputHandler as _;
@@ -2346,7 +2413,8 @@ fn first_doc_change_invalidates_cached_reads_and_preserves_space_on_math_cancel(
                 assert!(e.math_pop.is_some(), "quick formula popover expected for {initial:?}");
                 assert!(e.finish_math_pop(false, cx));
                 assert_eq!(e.doc.flat(&TextPath::top(0)).map(|f| f.text), Some("$$ ".to_string()), "{initial:?}");
-                assert_eq!(e.doc.save(), "$$ \n", "{initial:?}");
+                // Text, not the start of a formula block: written escaped.
+                assert_eq!(e.doc.save(), "\\$\\$ \n", "{initial:?}");
             });
         });
     }

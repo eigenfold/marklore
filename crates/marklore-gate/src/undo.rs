@@ -148,9 +148,10 @@ impl UndoLog {
         }
     }
 
+    /// How many blocks the note had when an edit was last announced (`sync_span`): a snapshot
+    /// taken in the middle of an edit leaves it, so the edit's span is counted from before it.
     pub(crate) fn shadow_len(&self) -> usize {
-        let st = self.shadow.borrow();
-        if st.0.is_some() { st.1.len() } else { st.2 }
+        self.shadow.borrow().2
     }
 
     fn ensure_shadow<'a>(
@@ -161,7 +162,6 @@ impl UndoLog {
         let key = Some((doc_rev, doc.raw_inner_rev(), doc.ref_defs().hash()));
         if st.0 != key || st.1.len() != doc.blocks.len() {
             st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
-            st.2 = doc.blocks.len();
             st.0 = key;
         }
         &st.1

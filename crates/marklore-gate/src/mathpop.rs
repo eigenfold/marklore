@@ -539,7 +539,7 @@ impl Editor {
             }
         } else {
             if paint_changed {
-                self.bump_rev_follow_shadow();
+                self.bump_rev();
                 self.undo.sync_block(&self.doc, block, self.doc.edit_rev());
             }
             if had_made {
@@ -616,7 +616,7 @@ impl Editor {
         let new_len = self.doc.blocks.len();
         self.undo.sync_span(&self.doc, old_block, old_block + 1, old_block + 1 + new_len - old_len, self.doc.edit_rev());
         let made = pop.made.unwrap_or_else(|| self.snapshot());
-        self.bump_rev_follow_shadow();
+        self.bump_rev();
         self.refresh_dirty(&self.doc.save());
         self.active = None;
         if new_len != old_len {

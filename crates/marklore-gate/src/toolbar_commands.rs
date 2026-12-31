@@ -663,13 +663,16 @@ impl Editor {
             });
             return true;
         }
+        if !self.enter_edit(crate::editor::EditGate::FormatPaint, cx) {
+            return false;
+        }
         let label = if label.trim().is_empty() { dest } else { label.trim() };
         self.insert_toolbar_link(label, dest, cx);
         true
     }
 
     pub(super) fn insert_toolbar_link(&mut self, label: &str, dest: &str, cx: &mut Context<Self>) {
-        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+        if !self.enter_edit(crate::editor::EditGate::FormatPaint, cx) {
             return;
         }
         let (a, b) = self.toolbar_range();

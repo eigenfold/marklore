@@ -92,9 +92,10 @@ impl EditorDoc {
         self.inner.reveal_folds_with(p, read)
     }
 
+    // Which raw block stands open is no change of the note: `flat_with` asks for it at
+    // each reading, and what is cached are the texts of the blocks, open or not.
     pub(crate) fn set_open_raw_block(&mut self, path: Option<TextPath>) {
         self.inner.set_open_raw_block(path);
-        self.touch();
     }
 
     pub(crate) fn set_open_raw_block_with(
@@ -103,12 +104,10 @@ impl EditorDoc {
         read: impl FnMut(&TextPath, RawKind, &str) -> Rc<marklore_core::rawview::RawTexts>,
     ) {
         self.inner.set_open_raw_block_with(path, read);
-        self.touch();
     }
 
     pub(crate) fn set_open_raw_block_id(&mut self, id: Option<marklore_core::BlockId>) {
         self.inner.set_open_raw_block_id(id);
-        self.touch();
     }
 }
 
@@ -1334,9 +1333,7 @@ impl Editor {
 
     pub(crate) fn finish_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(range) = self.marked.clone() {
-            if !self.enter_edit(EditGate::EditableIme, cx) {
-                return;
-            }
+            // The text is in the note already: whatever has opened over the note since, the composition ends.
             let text = self.flat().text.get(range).unwrap_or("").to_string();
             self.commit_input(None, &text, cx);
         } else {

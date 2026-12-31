@@ -2283,8 +2283,6 @@ impl Editor {
         self.table_sorts.follow(&self.doc);
         let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
     }
-    /// `bump_rev` while keeping the live-edit undo shadow valid.
-    pub(crate) fn bump_rev_follow_shadow(&mut self) { let _ = self.bump_rev(); }
     /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the written text.
     pub(crate) fn restore_draft_base(&mut self, base: String) { self.baseline.rebase_keep_id(base); self.refresh_dirty(&self.written_text()); }
     /// Backlink repair (tree-op queue) rewrote the file under unsaved edits: new baseline, file id cleared.
