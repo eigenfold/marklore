@@ -125,7 +125,21 @@ pub(super) struct AppliedDiskWrites {
 pub(super) fn write_prepared_disk_chunks<'a>(
     disk_writes: &'a [PreparedDiskWrite],
     planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
+    before_write: impl FnMut(usize, &Path) + 'a,
+) -> impl Iterator<Item = (&'a PreparedDiskWrite, Result<FileRewriteRecord, ReplaceCheckedError>)> + 'a {
+    write_prepared_disk_chunks_with(
+        disk_writes,
+        planned_backups,
+        before_write,
+        replace_file_atomic_checked_detailed,
+    )
+}
+
+pub(super) fn write_prepared_disk_chunks_with<'a>(
+    disk_writes: &'a [PreparedDiskWrite],
+    planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
     mut before_write: impl FnMut(usize, &Path) + 'a,
+    mut replacer: impl FnMut(&Path, &[u8], Option<&FileIdentity>, Option<&HeldFile>, &[u8]) -> Result<Option<FileIdentity>, ReplaceCheckedError> + 'a,
 ) -> impl Iterator<Item = (&'a PreparedDiskWrite, Result<FileRewriteRecord, ReplaceCheckedError>)> + 'a {
     let mut backups = planned_backups.into_iter();
     disk_writes
@@ -159,7 +173,7 @@ pub(super) fn write_prepared_disk_chunks<'a>(
         .map(move |(index, (w, ready))| {
             before_write(index, &w.now_path);
             let result = ready.and_then(|(mut record, held)| {
-                record.after_id = replace_file_atomic_checked_detailed(
+                record.after_id = replacer(
                     &w.now_path,
                     &w.before_bytes,
                     w.expected_id.as_ref(),
@@ -196,6 +210,7 @@ pub(super) fn roll_back_writes(
     file: String,
     reason: Option<String>,
     written: &[(&PreparedDiskWrite, FileRewriteRecord)],
+    labels: &BatchLabels,
 ) -> WriteDrift {
     let mut drift = WriteDrift {
         file,
@@ -205,8 +220,9 @@ pub(super) fn roll_back_writes(
         remaining_writes: Vec::new(),
     };
     for (w, rec) in written.iter().rev() {
+        let label = labels.label(&w.now_path);
         let Some(expected_after_id) = rec.after_id.as_ref() else {
-            drift.report.failed_files.push(file_label(&w.now_path));
+            drift.report.failed_files.push(label);
             drift.remaining_writes.push(rec.clone());
             continue;
         };
@@ -220,14 +236,14 @@ pub(super) fn roll_back_writes(
                 drift.report.kept_asides.extend(restored.kept_aside);
             }
             Err(RestoreWrittenError::Changed) => {
-                drift.report.skipped_modified.push(file_label(&w.now_path));
+                drift.report.skipped_modified.push(label);
             }
             Err(RestoreWrittenError::Failed(e)) => {
-                drift.report.failed_files.push(format!("{}: {e}", file_label(&w.now_path)));
+                drift.report.failed_files.push(format!("{label}: {e}"));
                 drift.remaining_writes.push(rec.clone());
             }
             Err(RestoreWrittenError::KeptAside(aside, e)) => {
-                drift.report.failed_files.push(format!("{}: {e}", file_label(&w.now_path)));
+                drift.report.failed_files.push(format!("{label}: {e}"));
                 drift.report.kept_asides.push(aside);
                 drift.remaining_writes.push(rec.clone());
             }
@@ -368,12 +384,34 @@ fn batch_error(
 /// `WriteDrift` for the caller to finish the rollback. Of the first `together`
 /// writes, which hand text from one file to another, any failure does.
 pub(super) fn apply_prepared_disk_writes(
+    root: Option<&Path>,
     disk_writes: &[PreparedDiskWrite],
     planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
     all_rewritten_paths: bool,
     together: usize,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<AppliedDiskWrites, WriteDrift> {
+    apply_prepared_disk_writes_with(
+        root,
+        disk_writes,
+        planned_backups,
+        all_rewritten_paths,
+        together,
+        before_write,
+        replace_file_atomic_checked_detailed,
+    )
+}
+
+pub(super) fn apply_prepared_disk_writes_with(
+    root: Option<&Path>,
+    disk_writes: &[PreparedDiskWrite],
+    planned_backups: Vec<Result<(PathBuf, FileRewriteRecord), String>>,
+    all_rewritten_paths: bool,
+    together: usize,
+    before_write: impl FnMut(usize, &Path),
+    replacer: impl FnMut(&Path, &[u8], Option<&FileIdentity>, Option<&HeldFile>, &[u8]) -> Result<Option<FileIdentity>, ReplaceCheckedError>,
+) -> Result<AppliedDiskWrites, WriteDrift> {
+    let labels = BatchLabels::new(root, disk_writes.iter().map(|w| w.now_path.as_path()));
     let mut out = AppliedDiskWrites {
         writes: Vec::new(),
         rewritten_paths: Vec::new(),
@@ -383,17 +421,18 @@ pub(super) fn apply_prepared_disk_writes(
         failed: Vec::new(),
     };
     let mut written: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
-    for (ix, (w, result)) in write_prepared_disk_chunks(disk_writes, planned_backups, before_write).enumerate() {
+    for (ix, (w, result)) in write_prepared_disk_chunks_with(disk_writes, planned_backups, before_write, replacer).enumerate() {
+        let label = labels.label(&w.now_path);
         let rec_res = match result {
             Err(ReplaceCheckedError::Drifted(_)) => {
-                return Err(roll_back_writes(file_label(&w.now_path), None, &written));
+                return Err(roll_back_writes(label, None, &written, &labels));
             }
             Err(ReplaceCheckedError::Io(msg)) if ix < together => {
-                return Err(roll_back_writes(file_label(&w.now_path), Some(msg), &written));
+                return Err(roll_back_writes(label, Some(msg), &written, &labels));
             }
             other => other.map(Some).map_err(ReplaceCheckedError::into_message),
         };
-        if let Some(rec) = kept(&mut out.failed, &w.now_path, rec_res) {
+        if let Some(rec) = kept_named(&mut out.failed, label, rec_res) {
             written.push((w, rec.clone()));
             if w.counts_as_link_rewrite {
                 out.link_count += 1;
@@ -417,21 +456,24 @@ pub(super) fn apply_prepared_disk_writes(
 
 /// `draft_undos_in` for an operation without a listing of its own.
 pub(super) fn build_draft_undos(
+    root: Option<&Path>,
     draft_patches: &[DraftPatch],
     moves: &[(PathBuf, PathBuf)],
     backups: &Path,
 ) -> Result<Vec<DraftUndoRecord>, String> {
-    draft_undos_in(&mut Listings::default(), draft_patches, moves, backups)
+    draft_undos_in(&mut Listings::default(), root, draft_patches, moves, backups)
 }
 
 /// The undo records of the changes to unsaved notes. `folders` is the
 /// operation's listing, made before it moves anything.
 pub(super) fn draft_undos_in(
     folders: &mut Listings,
+    root: Option<&Path>,
     draft_patches: &[DraftPatch],
     moves: &[(PathBuf, PathBuf)],
     backups: &Path,
 ) -> Result<Vec<DraftUndoRecord>, String> {
+    let labels = BatchLabels::new(root, draft_patches.iter().map(|p| p.path.as_path()));
     let back_str: Vec<(String, String)> = moves
         .iter()
         .rev()
@@ -441,12 +483,13 @@ pub(super) fn draft_undos_in(
     let twins = CaseTwins::listed(folders, back_str.iter().map(|(to, _)| to));
     let mut out = Vec::with_capacity(draft_patches.len());
     for patch in draft_patches {
+        let name = labels.label(&patch.path);
         let before_bytes = patch.base_text.as_bytes();
         let backup = backups::backup(backups, &patch.path, before_bytes)
-            .map_err(|e| tf!("无法备份“{name}”，未改动：{e}", name => file_label(&patch.path), e => e))?;
+            .map_err(|e| tf!("无法备份“{name}”，未改动：{e}", name => name, e => e))?;
         let after_bytes = patch.text.as_bytes();
         let after_backup = backups::backup(backups, &patch.path, after_bytes)
-            .map_err(|e| tf!("无法备份“{name}”，未改动：{e}", name => file_label(&patch.path), e => e))?;
+            .map_err(|e| tf!("无法备份“{name}”，未改动：{e}", name => name, e => e))?;
         let orig_path = PathBuf::from(twins.moved_path(&patch.path.to_string_lossy(), &back_str));
         out.push(DraftUndoRecord {
             path: patch.path.clone(),
@@ -579,11 +622,10 @@ fn plan_move_inner(
         let destinations = std::mem::take(&mut parsed.destinations);
         (index_list::from_parse(text, parsed), destinations)
     });
-    let from_dir_names = folders.names(&from_dir);
-    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
+    let from_names = folders.folder_names(&from_dir, Some(&root_canon))?;
     let tree = source_page
         .as_ref()
-        .map(|(scan, _)| index_text::subtree_in(scan, &from_names, Some(&from_dir_names), &name))
+        .map(|(scan, _)| index_text::subtree_in(scan, &from_names, &name))
         .unwrap_or_default();
 
     let mut pages = Vec::new();
@@ -838,7 +880,32 @@ pub(super) fn execute_library_move_inner(
     last_move_path: Option<&Path>,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<OpOutcome, BatchError> {
-    let mut folders = Listings::default();
+    execute_library_move_with_io(
+        Listings::default(),
+        scope,
+        plan,
+        with_children,
+        update_links,
+        drafts,
+        backups,
+        last_move_path,
+        before_write,
+        replace_file_atomic_checked_detailed,
+    )
+}
+
+pub(super) fn execute_library_move_with_io(
+    mut folders: Listings,
+    scope: LinkScope<'_>,
+    plan: &MovePlan,
+    with_children: bool,
+    update_links: bool,
+    drafts: &HashMap<String, String>,
+    backups: &Path,
+    last_move_path: Option<&Path>,
+    before_write: impl FnMut(usize, &Path),
+    replacer: impl FnMut(&Path, &[u8], Option<&FileIdentity>, Option<&HeldFile>, &[u8]) -> Result<Option<FileIdentity>, ReplaceCheckedError>,
+) -> Result<OpOutcome, BatchError> {
     let latest = plan_move_inner(&mut folders, &plan.root, &plan.source, &plan.to_dir, drafts, None)?;
     if with_children && (latest.children != plan.children || latest.children_error.is_some()) {
         return Err(t("子页刚被修改，请重试").into());
@@ -870,8 +937,13 @@ pub(super) fn execute_library_move_inner(
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let from_idx_opt = find_index_in(&mut folders, &plan.from_dir);
     let to_idx_opt = find_index_in(&mut folders, &plan.to_dir);
-    let from_dir_names = folders.names(&plan.from_dir);
-    let to_dir_names = folders.names(&plan.to_dir);
+    let from_names = folders.folder_names(&plan.from_dir, Some(&plan.root))?;
+    let to_dir_names: Vec<String> = folders
+        .read_names(&plan.to_dir)
+        .map_err(|e| folder_read_error(&plan.to_dir, Some(&plan.root), &e))?
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut unchecked = Vec::new();
     let mut prepare_index = |path: &Path, transform: &mut dyn FnMut(&str) -> Option<String>| -> Result<(), String> {
@@ -890,11 +962,14 @@ pub(super) fn execute_library_move_inner(
     };
     // Both index changes are part of the same undo batch. If the receiving
     // page cannot accept an item, its listing stays with its original body.
-    let from_names = FolderNames::new(from_dir_names.iter().map(String::as_str));
     let source = plan.source_page.as_ref().zip(from_idx_opt.as_ref())
         .and_then(|((scan, dests), path)| {
             Some((scan, dests, path, from_names.entry_of(&scan.entries, &plan.name)?))
         });
+    let moving: HashMap<usize, &str> = items
+        .iter()
+        .filter_map(|i| Some((from_names.find(&i.name)?, i.name.as_str())))
+        .collect();
     let paths: Vec<_> = moves_str.iter()
         .map(|(a, b)| (split_str_path(a), split_str_path(b))).collect();
     let mut cut = None;
@@ -902,10 +977,6 @@ pub(super) fn execute_library_move_inner(
         let dest_names = FolderNames::new(
             to_dir_names.iter().map(String::as_str).chain(items.iter().map(|i| i.name.as_str())),
         );
-        let moving: HashMap<usize, &str> = items
-            .iter()
-            .filter_map(|i| Some((from_names.find(&i.name)?, i.name.as_str())))
-            .collect();
         prepare_index(to, &mut |text| {
             let Some((scan, dests, from, root)) = source else {
                 return insert_entry_in(text, &dest_names, &plan.name, plan.directory, None, None);
@@ -926,7 +997,9 @@ pub(super) fn execute_library_move_inner(
     }
     if let Some((scan, _, from, _)) = source {
         // A listing left behind must point to the new path. Ordinary links
-        // are handled by the optional reference update below.
+        // are handled by the optional reference update below. Only entries
+        // whose pre-move `FolderNames` resolution uniquely identifies a moved
+        // file are rewritten; ambiguous or unreadable spellings stay untouched.
         let retained;
         let page = match cut.as_deref() {
             Some(text) => {
@@ -939,7 +1012,11 @@ pub(super) fn execute_library_move_inner(
         let old_dir = dir_of(&from.to_string_lossy());
         let key = path_key(&from.to_string_lossy());
         let edits: Vec<_> = page.entries.iter().filter_map(|e| {
-            e.name.as_ref()?;
+            let name = e.name.as_deref()?;
+            let src_id = from_names.find(name)?;
+            if !moving.contains_key(&src_id) {
+                return None;
+            }
             let start = page.lines[e.line].start;
             let a = start + e.address.from;
             let b = start + e.address.to;
@@ -982,7 +1059,7 @@ pub(super) fn execute_library_move_inner(
         .into_owned();
     validate_rewrites(&disk_writes, &draft_patches)?;
     prepare_backups(backups)?;
-    let mut draft_undos = draft_undos_in(&mut folders, &draft_patches, &moves, backups)?;
+    let mut draft_undos = draft_undos_in(&mut folders, Some(&plan.root), &draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
     let pre_move_ids: Vec<Option<FileIdentity>> = moves.iter().map(|(s, _)| path_identity(s)).collect();
     let pre_undo = UndoBatch {
@@ -1008,7 +1085,7 @@ pub(super) fn execute_library_move_inner(
     };
     relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {})?;
 
-    let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, index_writes, before_write) {
+    let applied = match apply_prepared_disk_writes_with(Some(&plan.root), &disk_writes, planned_backups, false, index_writes, before_write, replacer) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
@@ -1134,8 +1211,8 @@ impl RollbackReport {
         }
     }
 
-    fn undo_error(self, path: &Path, err: &str) -> BatchError {
-        let message = self.format_undo_error(&file_label(path), err);
+    fn undo_error(self, failed_name: &str, err: &str) -> BatchError {
+        let message = self.format_undo_error(failed_name, err);
         if self.is_clean() {
             BatchError::Failed(message)
         } else {
@@ -1227,12 +1304,14 @@ pub(super) fn rollback_undo(
     back_str: &[(String, String)],
     twins: &CaseTwins,
     batch: &mut UndoBatch,
+    labels: &BatchLabels,
 ) -> RollbackReport {
     let mut report = RollbackReport::default();
     let mut rolled_back_ids: Vec<(PathBuf, Option<FileIdentity>)> = Vec::new();
     for entry in restored_disk.iter().rev() {
+        let label = labels.label(&entry.path);
         let Some(expected_id) = entry.undo_output_id.as_ref() else {
-            report.failed_files.push(file_label(&entry.path));
+            report.failed_files.push(label);
             continue;
         };
         let result = restore_written(&entry.path, expected_id, &entry.undo_output_bytes, &entry.pre_undo_bytes);
@@ -1244,12 +1323,12 @@ pub(super) fn rollback_undo(
                 rolled_back_ids.push((entry.path.clone(), restored.id));
                 report.kept_asides.extend(restored.kept_aside);
             }
-            Err(RestoreWrittenError::Changed) => report.skipped_modified.push(file_label(&entry.path)),
+            Err(RestoreWrittenError::Changed) => report.skipped_modified.push(label),
             Err(RestoreWrittenError::Failed(e)) => {
-                report.failed_files.push(format!("{}: {e}", file_label(&entry.path)));
+                report.failed_files.push(format!("{label}: {e}"));
             }
             Err(RestoreWrittenError::KeptAside(aside, e)) => {
-                report.failed_files.push(format!("{}: {e}", file_label(&entry.path)));
+                report.failed_files.push(format!("{label}: {e}"));
                 report.kept_asides.push(aside);
             }
         }
@@ -1382,6 +1461,19 @@ pub(super) fn undo_last_move_with_replacer(
         .map(|(f, t)| (t.to_string_lossy().into_owned(), f.to_string_lossy().into_owned()))
         .collect();
     let twins = CaseTwins::read_present(all_back_str.iter().map(|(from, _)| from));
+    let label_paths: Vec<PathBuf> = batch
+        .draft_undos
+        .iter()
+        .map(|r| PathBuf::from(twins.moved_path(&r.path.to_string_lossy(), &all_back_str)))
+        .chain(
+            batch
+                .writes
+                .iter()
+                .map(|r| PathBuf::from(twins.moved_path(&r.path.to_string_lossy(), &all_back_str))),
+        )
+        .chain(move_steps.iter().map(|(_, to, _, _)| to.clone()))
+        .collect();
+    let labels = BatchLabels::new(None, label_paths.iter().map(PathBuf::as_path));
 
     let inactive_back: Vec<(String, String)> = move_steps
         .iter()
@@ -1476,8 +1568,8 @@ pub(super) fn undo_last_move_with_replacer(
             continue;
         }
         if let Err(e) = relocate_path_checked(from, to, exp_id.as_ref()) {
-            let rb = rollback_undo(&done, &[], &all_back_str, &twins, batch);
-            return Err(if rb.is_clean() { e.into() } else { rb.undo_error(from, &e) });
+            let rb = rollback_undo(&done, &[], &all_back_str, &twins, batch, &labels);
+            return Err(if rb.is_clean() { e.into() } else { rb.undo_error(&labels.label(from), &e) });
         }
         done.push(DoneMoveEntry {
             from: from.clone(),
@@ -1579,8 +1671,8 @@ pub(super) fn undo_last_move_with_replacer(
                 }
             }
             RestoreFileResult::Failed(err) => {
-                let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch);
-                return Err(rb.undo_error(&now_path, &err));
+                let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch, &labels);
+                return Err(rb.undo_error(&labels.label(&now_path), &err));
             }
         }
     }
@@ -1623,8 +1715,8 @@ pub(super) fn undo_last_move_with_replacer(
                         restored_paths.push(now_path);
                     }
                     Err(err) => {
-                        let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch);
-                        return Err(rb.undo_error(&now_path, &err));
+                        let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch, &labels);
+                        return Err(rb.undo_error(&labels.label(&now_path), &err));
                     }
                 }
             }
@@ -1945,14 +2037,17 @@ pub(super) fn trash_entry_in(
         .into_owned();
     let parent = canon.parent().ok_or_else(|| t("无效路径"))?.to_path_buf();
 
+    let pre_names = if !is_index_name(&name) {
+        Some(Listings::default().folder_names(&parent, Some(&root_canon))?)
+    } else {
+        None
+    };
+
     recycle(&canon)?;
 
     if !is_index_name(&name) {
         if let Some(index) = find_index(&parent) {
-            let dir_names = Listings::default().names(&parent);
-            let names = FolderNames::new(
-                dir_names.iter().map(String::as_str).chain(std::iter::once(name.as_str())),
-            );
+            let names = pre_names.as_ref().expect("pre_names read when !is_index_name");
             let idx_key = path_key(&index.path.to_string_lossy());
             if let Some(dtext) = drafts.get(&idx_key) {
                 if let Some(next) = remove_entry_in(dtext, &names, &name) {

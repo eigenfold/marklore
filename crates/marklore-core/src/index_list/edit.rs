@@ -304,32 +304,61 @@ fn finish(scan: &IndexScan, mut lines: Vec<Row>, focus: Option<usize>) -> Option
     Some(IndexEdit { text: out, change, line: focus, entry_map })
 }
 
-/// Marks the lines owned by entry `i` itself (its heading line and its
-/// continuations, never lines inside a child entry). Blank lines between
-/// children that stay behind are left unmarked so they stay with those
-/// children.
-fn mark_own_lines(
+/// Marks the lines owned by moving entries in the subtree rooted at `root`
+/// (each moving entry's heading line and its continuations, never lines inside
+/// an entry that stays behind). Blank lines that only separate staying children
+/// remain unmarked. Own Markdown blocks between staying children move with all
+/// their inner blank lines.
+fn mark_subtree_lines(
     scan: &IndexScan,
-    i: usize,
-    stays: impl Fn(usize) -> bool,
+    root: usize,
+    moving: impl Fn(usize) -> bool,
     marked: &mut [bool],
 ) {
-    let entry = &scan.entries[i];
-    marked[entry.line] = true;
-    let mut saw_kept = false;
-    for (range, child) in scan.body_ranges(i) {
-        let kept = child.is_some_and(&stays);
-        let between = saw_kept && kept;
-        for k in range {
-            marked[k] = !between || !scan.lines[k].text.trim().is_empty();
+    let last = last_under(scan, root);
+    for item in &scan.entries[root..=last] {
+        if !moving(item.index) {
+            continue;
         }
-        if kept {
-            saw_kept = true;
+        marked[item.line] = true;
+        let mut saw_kept = false;
+        for (range, child) in scan.body_ranges(item.index) {
+            let kept = child.is_some_and(|c| !moving(c));
+            let between = saw_kept && kept;
+            if !between {
+                for k in range {
+                    marked[k] = true;
+                }
+            } else if let Some((first_own, last_own)) = scan.own_block_span(&range) {
+                let has_after_blank = last_own + 1 < range.end;
+                let take_from = if has_after_blank { range.start } else { first_own };
+                for k in take_from..=last_own {
+                    marked[k] = true;
+                }
+            }
+            if kept {
+                saw_kept = true;
+            }
         }
     }
 }
 
 impl IndexScan {
+    fn own_block_span(&self, range: &Range<usize>) -> Option<(usize, usize)> {
+        let mut span: Option<(usize, usize)> = None;
+        for blk in &self.blocks {
+            let s = blk.start.max(range.start);
+            let e = blk.end.min(range.end);
+            if s < e {
+                span = Some(match span {
+                    Some((lo, hi)) => (lo.min(s), hi.max(e - 1)),
+                    None => (s, e - 1),
+                });
+            }
+        }
+        span
+    }
+
     /// Continuations in source order, each before the indicated child (or
     /// after the last child). These are exactly the lines removed with the
     /// title. Blank separators between promoted children stay on the page.
@@ -347,24 +376,35 @@ impl IndexScan {
     }
 
     pub fn move_to(&self, i: usize, target: usize, place: Place) -> Option<IndexEdit> {
-        let from = self.entries.get(i)?;
+        let _ = self.entries.get(i)?;
         let goal = self.entries.get(target)?;
         if within(self, target, i) {
             return None;
         }
         let mut spot = placement(self, goal, place);
-        let mut lines = rows(self);
-        let block: Vec<_> = lines.drain(from.line..=from.end_line).collect();
-        if spot.at > from.line {
-            spot.at -= block.len();
+        let mut moving = vec![false; self.lines.len()];
+        mark_subtree_lines(self, i, |_| true, &mut moving);
+        let mut block = Vec::new();
+        let mut kept = Vec::new();
+        let mut removed_before = 0usize;
+        for row in rows(self) {
+            if moving[row.id] {
+                if row.id < spot.at {
+                    removed_before += 1;
+                }
+                block.push(row);
+            } else {
+                kept.push(row);
+            }
         }
-        let at = put(&mut lines, spot, block);
+        spot.at -= removed_before;
+        let at = put(&mut kept, spot, block);
         // A move keeps the page's final newline convention, even when the
         // former last line is now in the middle.
         if !self.source.ends_with(['\r', '\n']) {
-            lines.last_mut()?.eol.clear();
+            kept.last_mut()?.eol.clear();
         }
-        finish(self, lines, Some(at))
+        finish(self, kept, Some(at))
     }
 
     pub fn insert_at(&self, title: &str, href: &str, target: Option<usize>, place: Place, run: Option<usize>) -> Option<IndexEdit> {
@@ -388,7 +428,7 @@ impl IndexScan {
         let parent = self.layout[entry.line].item.as_ref()?.parent;
         let mut lines = rows(self);
         let mut removed = vec![false; lines.len()];
-        mark_own_lines(self, i, |_| true, &mut removed);
+        mark_subtree_lines(self, i, |k| k == i, &mut removed);
         for (range, child) in self.body_ranges(i) {
             for k in range {
                 if !removed[k] {
@@ -465,12 +505,16 @@ pub(crate) fn transfer_entry(
     destinations: &[DestMatch],
     rewrite: impl Fn(&str, DestKind) -> Option<String>,
 ) -> Option<(String, String)> {
+    if source_names.is_unreadable() || dest_names.is_unreadable() {
+        return None;
+    }
     let entry = &source.entries[root];
     let mut target = rows(dest);
     let spot = append_spot(dest, &mut target, None)?;
     let base = target.len();
     let mut from = rows(source);
     let last = last_under(source, root);
+    let dest_listed = dest_names.listed_ids(&dest.entries);
     let mut move_entry = vec![false; source.entries.len()];
     let mut accepted = HashSet::new();
     for item in &source.entries[root..=last] {
@@ -479,7 +523,8 @@ pub(crate) fn transfer_entry(
                 .find(name)
                 .and_then(|src_id| moving_files.get(&src_id).copied().map(|file| (src_id, file)))
                 .is_some_and(|(src_id, file)| {
-                    dest_names.entry_of(&dest.entries, file).is_none() && accepted.insert(src_id)
+                    dest_names.find(file).is_none_or(|id| !dest_listed.contains(&id))
+                        && accepted.insert(src_id)
                 }),
             None => move_entry[item.parent?],
         };
@@ -489,11 +534,7 @@ pub(crate) fn transfer_entry(
         move_entry[item.index] = moving;
     }
     let mut take = vec![false; from.len()];
-    for item in &source.entries[root..=last] {
-        if move_entry[item.index] {
-            mark_own_lines(source, item.index, |child| !move_entry[child], &mut take);
-        }
-    }
+    mark_subtree_lines(source, root, |k| move_entry[k], &mut take);
     // Resolve relative images and other destinations at their original
     // offsets, before any change of indentation or line endings.
     for d in destinations.iter().rev() {

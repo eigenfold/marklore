@@ -1859,10 +1859,13 @@ pub(super) fn resolve_explicit_index_file(
             }
         })
         .or_else(|| base_dir.and_then(|b| resolve_relative_local_path(b, href)));
-    let target = candidate.map(|p| {
-        marklore_core::library::resolve_path_on_disk(None, &p)
-            .one()
-            .unwrap_or(p)
+    let target = candidate.and_then(|p| {
+        match marklore_core::library::resolve_path_on_disk(None, &p) {
+            marklore_core::index_list::FolderMatch::One(real) => Some(real),
+            marklore_core::index_list::FolderMatch::None => Some(p),
+            marklore_core::index_list::FolderMatch::Ambiguous
+            | marklore_core::index_list::FolderMatch::Unreadable => None,
+        }
     });
     Some((idx_name, target))
 }

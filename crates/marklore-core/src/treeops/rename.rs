@@ -1543,6 +1543,7 @@ pub(super) fn execute_library_rename_with_hooks_continuing(
     let folder = plan.source.parent().ok_or_else(|| t("无效路径"))?;
     // What the folders held before anything moves, asked by every step below.
     let mut folders = Listings::default();
+    let _ = folders.folder_names(folder, root)?;
     enum RenameIndexTarget {
         Draft(PathBuf),
         Disk(SelectedIndex),
@@ -2015,7 +2016,7 @@ pub(super) fn execute_library_rename_with_hooks_continuing(
         Vec::new()
     };
 
-    let mut draft_undos = draft_undos_in(&mut folders, &draft_patches, &moves, backups)?;
+    let mut draft_undos = draft_undos_in(&mut folders, root, &draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
 
     let pre_undo = (!moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())
@@ -2102,10 +2103,11 @@ pub(super) fn execute_library_rename_with_hooks_continuing(
     let mut rewritten_count = 0usize;
     let mut disk_rewrites: Vec<(PathBuf, String, String)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let labels = BatchLabels::new(root, disk_writes.iter().map(|w| w.now_path.as_path()));
 
     for (w, result) in write_prepared_disk_chunks(&disk_writes, planned_backups, before_write_hook) {
         if let Err(ReplaceCheckedError::Drifted(_)) = &result {
-            let mut drift = roll_back_writes(file_label(&w.now_path), None, &written_entries);
+            let mut drift = roll_back_writes(labels.label(&w.now_path), None, &written_entries, &labels);
             let remaining = if moved {
                 roll_back_moves(&moves, std::slice::from_ref(&plan.source_id), &mut drift)
             } else {
@@ -2132,7 +2134,7 @@ pub(super) fn execute_library_rename_with_hooks_continuing(
             }));
         }
         let rec_res = result.map(Some).map_err(ReplaceCheckedError::into_message);
-        if let Some(rec) = kept(&mut failed, &w.now_path, rec_res) {
+        if let Some(rec) = kept_named(&mut failed, labels.label(&w.now_path), rec_res) {
             if w.counts_as_link_rewrite {
                 rewritten_paths.push(rec.path.clone());
                 rewritten_count += 1;
