@@ -452,8 +452,10 @@ mod suite {
             ed.update(cx, |e, cx| {
                 super::super::actions::apply_index_text_direct(e, text.to_string(), None, cx);
                 let pending = super::super::actions::pending_index_title_note_text(e);
-                let typed = text.contains("- [Note001](n001.md)")
-                    .then(|| text.replace("[Note001]", "[Typed]"));
+                let typed = ["[Note001]", "[Other]"]
+                    .into_iter()
+                    .find(|label| text.contains(&format!("- {label}(n001.md)")))
+                    .map(|label| text.replace(label, "[Typed]"));
                 assert_eq!(pending, typed);
                 then(e, window, cx);
             })
@@ -478,78 +480,79 @@ mod suite {
         e.list.viewport_bounds().contains(&field.center())
     }
 
+    /// Another entry came above it, or its own line has another label meanwhile.
     #[test]
-    fn a_typed_title_goes_to_its_own_entry_after_another_came_above() {
-        const TEXT: &str = "- [New](new.md)\n- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n";
-        fn take(e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>) {
-            take_title(e, quiet, window, cx);
-            assert_eq!(e.note_text(), TEXT.replace("[Note001]", "[Typed]"), "{quiet}");
-            assert!(e.title_edit().is_none());
-        }
-        for quiet in [false, true] {
-            for read_first in [false, true] {
-                let mut cx = TestAppContext::single();
-                let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
-                if !read_first {
-                    type_title_then_replace(vcx, &ed, TEXT, |e, window, cx| take(e, quiet, window, cx));
-                    continue;
+    fn a_typed_title_goes_to_its_own_entry() {
+        for (label, text) in [
+            ("Note001", "- [New](new.md)\n- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n"),
+            ("Other", "- [Note000](n000.md)\n- [Other](n001.md)\n- [Note002](n002.md)\n"),
+        ] {
+            let take = |e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>| {
+                take_title(e, quiet, window, cx);
+                assert_eq!(e.note_text(), text.replace(&format!("[{label}]"), "[Typed]"), "{label} {quiet}");
+                assert!(e.title_edit().is_none());
+            };
+            for quiet in [false, true] {
+                for read_first in [false, true] {
+                    let mut cx = TestAppContext::single();
+                    let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+                    if !read_first {
+                        type_title_then_replace(vcx, &ed, text, |e, window, cx| take(e, quiet, window, cx));
+                        continue;
+                    }
+                    type_title_then_replace(vcx, &ed, text, |_, _, _| {});
+                    vcx.run_until_parked();
+                    vcx.update(|window, cx| {
+                        ed.update(cx, |e, cx| {
+                            // The row has the title that is written, not the one being typed.
+                            let row = entry(e, label).ix_id.clone();
+                            let te = e.title_edit().expect("still being typed");
+                            assert!(te.is_in_row(&row));
+                            assert_eq!(te.text(), "Typed");
+                            take(e, quiet, window, cx);
+                        })
+                    });
                 }
-                type_title_then_replace(vcx, &ed, TEXT, |_, _, _| {});
-                vcx.run_until_parked();
-                vcx.update(|window, cx| {
-                    ed.update(cx, |e, cx| {
-                        // The row has the title that is written, not the one being typed.
-                        let row = entry(e, "Note001").ix_id.clone();
-                        let te = e.title_edit().expect("still being typed");
-                        assert!(te.is_in_row(&row));
-                        assert_eq!(te.text(), "Typed");
-                        take(e, quiet, window, cx);
-                    })
-                });
             }
         }
     }
 
-    /// Its title is another one meanwhile, or the entry is gone: nothing is written, the
-    /// words stay in the open field and go to the entry when it comes back.
+    /// The entry is gone meanwhile: nothing is written, the words stay in the open field and
+    /// go to the entry when it comes back.
     #[test]
     fn a_typed_title_waits_until_its_entry_is_back() {
-        for text in [
-            "- [Note000](n000.md)\n- [Other](n001.md)\n- [Note002](n002.md)\n",
-            "- [Note000](n000.md)\n- [Note002](n002.md)\n",
-        ] {
-            for quiet in [false, true] {
-                let mut cx = TestAppContext::single();
-                let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
-                let before = vcx.update(|_, cx| ed.read(cx).written_text());
-                type_title_then_replace(vcx, &ed, text, |e, window, cx| {
+        let text = "- [Note000](n000.md)\n- [Note002](n002.md)\n";
+        for quiet in [false, true] {
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+            let before = vcx.update(|_, cx| ed.read(cx).written_text());
+            type_title_then_replace(vcx, &ed, text, |e, window, cx| {
+                assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Held);
+                assert_eq!(e.note_text(), text);
+                assert!(e.img_insert.toast.is_some());
+                let te = e.title_edit().expect("the words stay");
+                assert_eq!(te.input().read(cx).text, "Typed");
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    assert_eq!(typed_title(e), Some(("Typed".to_string(), false)));
+                    assert!(!field_among_rows(e, cx), "the field stands above the list");
                     assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Held);
                     assert_eq!(e.note_text(), text);
-                    assert!(e.img_insert.toast.is_some());
-                    let te = e.title_edit().expect("the words stay");
-                    assert_eq!(te.input().read(cx).text, "Typed");
-                });
-                vcx.run_until_parked();
-                vcx.update(|window, cx| {
-                    ed.update(cx, |e, cx| {
-                        assert_eq!(typed_title(e), Some(("Typed".to_string(), false)));
-                        assert!(!field_among_rows(e, cx), "the field stands above the list");
-                        assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Held);
-                        assert_eq!(e.note_text(), text);
-                        super::super::actions::apply_index_text_direct(e, before.clone(), None, cx);
-                    })
-                });
-                vcx.run_until_parked();
-                vcx.update(|window, cx| {
-                    ed.update(cx, |e, cx| {
-                        assert_eq!(typed_title(e), Some(("Typed".to_string(), true)));
-                        assert!(field_among_rows(e, cx));
-                        assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Written);
-                        assert_eq!(e.note_text(), before.replace("[Note001]", "[Typed]"));
-                        assert_eq!(typed_title(e), None);
-                    })
-                });
-            }
+                    super::super::actions::apply_index_text_direct(e, before.clone(), None, cx);
+                })
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    assert_eq!(typed_title(e), Some(("Typed".to_string(), true)));
+                    assert!(field_among_rows(e, cx));
+                    assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Written);
+                    assert_eq!(e.note_text(), before.replace("[Note001]", "[Typed]"));
+                    assert_eq!(typed_title(e), None);
+                })
+            });
         }
     }
 
@@ -1852,15 +1855,27 @@ mod suite {
     }
 
     /// Clicks into the title being typed on `ed`.
-    fn click_title(vcx: &mut VisualTestContext, ed: &Entity<Editor>) {
+    fn click_title(vcx: &mut VisualTestContext, ed: &Entity<Editor>, case: &str) {
         let field = vcx.update(|_, cx| {
             let input = ed.read(cx).title_edit().expect("the title is open").input().clone();
             input.read(cx).bounds_for_script().expect("the title is painted")
         });
         vcx.simulate_click(field.center(), Modifiers::default());
         vcx.update(|w, cx| {
-            let input = ed.read(cx).title_edit().expect("the title is open").input().clone();
-            assert!(input.read(cx).is_focused(w));
+            let e = ed.read(cx);
+            let input = e.title_edit().expect("the title is open").input().clone();
+            let input = input.read(cx);
+            assert!(
+                input.is_focused(w),
+                "{case}: the click at {:?} went elsewhere: field {:?}, page {}, source {:?}, some {}, dialog {}, toast {:?}",
+                field.center(),
+                input.bounds_for_script(),
+                e.focus.is_focused(w),
+                e.modes.source_focus.as_ref().map(|f| f.is_focused(w)),
+                w.focused(cx).is_some(),
+                e.has_l3_modal(),
+                e.img_insert.toast,
+            );
         });
     }
 
@@ -1868,18 +1883,7 @@ mod suite {
     /// The core runs the same rows on its own.
     #[test]
     fn a_title_sequence_in_a_window_leaves_every_text_as_written_by_hand() {
-        struct RestoreSettingsOnDrop(crate::settings::Settings);
-        impl Drop for RestoreSettingsOnDrop {
-            fn drop(&mut self) {
-                crate::settings::set(self.0.clone());
-            }
-        }
         let _guard = crate::treedialogs::tree_write_test_guard();
-        let prev = crate::settings::current();
-        let _restore = RestoreSettingsOnDrop(prev.clone());
-        let mut split = prev;
-        split.edit_split = true;
-        crate::settings::set(split);
         let two_cases = {
             let dir = marklore_core::paths::canonical_temp_dir()
                 .join(format!("marklore-title-letter-case-{}", std::process::id()));
@@ -1898,13 +1902,28 @@ mod suite {
             }
             cases.last_mut().unwrap().1.push([action, on, with, field, after]);
         }
-        for (case, rows) in &cases {
-            if *case == "letter-case" && !two_cases {
-                eprintln!("{case}: not run, `New.md` and `new.md` are one file here");
-                continue;
-            }
-            run_title_sequence(case, rows);
-        }
+        // What a window keeps per thread goes by numbers that begin anew in every test app.
+        let failed: Vec<&str> = cases
+            .iter()
+            .filter(|(case, rows)| {
+                if *case == "letter-case" && !two_cases {
+                    eprintln!("{case}: not run, `New.md` and `new.md` are one file here");
+                    return false;
+                }
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let mut split = crate::settings::current();
+                        split.edit_split = true;
+                        crate::settings::set(split);
+                        run_title_sequence(case, rows);
+                    })
+                    .join()
+                    .is_err()
+                })
+            })
+            .map(|(case, _)| *case)
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     fn run_title_sequence(case: &str, rows: &[[&str; 5]]) {
@@ -1974,7 +1993,7 @@ mod suite {
                 }
                 "retry" => {
                     show_note(vcx, &shell, &page);
-                    click_title(vcx, &ed);
+                    click_title(vcx, &ed, &at);
                     vcx.simulate_keystrokes("ctrl-a");
                     vcx.simulate_input(with);
                     vcx.simulate_keystrokes("enter");
@@ -1993,7 +2012,7 @@ mod suite {
                 }
                 "escape" => {
                     show_note(vcx, &shell, &page);
-                    click_title(vcx, &ed);
+                    click_title(vcx, &ed, &at);
                     vcx.simulate_keystrokes("escape");
                     draw_title_frame(vcx);
                 }
