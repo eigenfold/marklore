@@ -16,6 +16,7 @@ pub(crate) struct MovedSince {
 enum TreeChange {
     Moved(Vec<(String, String)>, treeops::CaseTwins),
     Trashed(PathBuf, treeops::CaseTwins),
+    Saved(treeops::FileIdentity, treeops::FileIdentity),
 }
 
 impl MovedSince {
@@ -27,6 +28,21 @@ impl MovedSince {
 
     pub(crate) fn push_trashed(&mut self, path: &Path, twins: &treeops::CaseTwins) {
         self.changes.push(TreeChange::Trashed(path.to_path_buf(), twins.clone()));
+    }
+
+    /// The program saved a note: the file it was before and the one it is now.
+    pub(super) fn push_saved(&mut self, before: &treeops::FileIdentity, after: &treeops::FileIdentity) {
+        self.changes.push(TreeChange::Saved(before.clone(), after.clone()));
+    }
+
+    /// What the program's own saves made of the file `id`.
+    pub(super) fn saved(&self, mut id: treeops::FileIdentity) -> treeops::FileIdentity {
+        for change in &self.changes {
+            if let TreeChange::Saved(before, after) = change && *before == id {
+                id.clone_from(after);
+            }
+        }
+        id
     }
 
     /// The library roots when the job starts (the queue sets them).
@@ -59,6 +75,7 @@ impl MovedSince {
                         return true;
                     }
                 }
+                TreeChange::Saved(..) => {}
             }
         }
         false

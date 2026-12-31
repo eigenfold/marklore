@@ -1024,7 +1024,7 @@ pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         s.toast = None;
-                        s.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id, index_origin: None }, w, cx);
+                        s.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id }, w, cx);
                     }))
                     .child(t("撤销")),
             )

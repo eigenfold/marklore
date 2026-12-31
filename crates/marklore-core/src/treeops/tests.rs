@@ -1091,79 +1091,88 @@ mod suite {
         for row in rows.lines().skip(1) {
             let fields: Vec<_> = row.split('\t').collect();
             let [case, source, heading, index_label, typed, index_state, blocked, file, title, applied] = fields[..] else { panic!("{row}") };
-            let dir = crate::paths::canonical_temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            let root = dir.join("kb");
-            let copies = dir.join("copies");
-            fs::create_dir_all(&root).unwrap();
-            let note = if heading == "-" { "text\n".to_string() } else { format!("# {heading}\n") };
-            fs::write(root.join(source), &note).unwrap();
-            let page = format!("- [{index_label}]({source})\n");
-            let index_path = root.join("_目录.md");
-            match index_state {
-                "invalid-utf8" => fs::write(&index_path, b"\xff\xfe").unwrap(),
-                "missing" => {}
-                _ => fs::write(&index_path, &page).unwrap(),
-            }
-            fs::write(root.join("Linker.md"), format!("[link]({source})\n")).unwrap();
-            if blocked != "-" {
-                // Backups stand under the name after the move.
-                let path = root.join(blocked);
-                let before = fs::read(&path).unwrap_or_else(|_| fs::read(root.join(source)).unwrap());
-                fs::create_dir_all(backups::backup_path(&copies, &path, &before)).unwrap();
-            }
-            let mut drafts = HashMap::new();
-            let is_draft = matches!(index_state, "draft-ok" | "draft-conflict");
-            if is_draft {
-                drafts.insert(path_key(&index_path.to_string_lossy()), format!("{page}- [Extra](Extra.md)\n"));
-            }
-            let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
-            let plan = if index_state == "missing" {
-                test_plan_rename(&root, &root, source, typed, &drafts).unwrap()
-            } else {
-                let origin_text = drafts
-                    .get(&path_key(&index_path.to_string_lossy()))
-                    .cloned()
-                    .unwrap_or_else(|| page.clone());
-                let origin = IndexOrigin {
-                    page: index_path.clone(),
-                    scan: std::sync::Arc::new(scan_index(&origin_text)),
-                    entry: 0,
+            for from in ["page", "tree"] {
+                let dir = crate::paths::canonical_temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                let root = dir.join("kb");
+                let copies = dir.join("copies");
+                fs::create_dir_all(&root).unwrap();
+                let note = if heading == "-" { "text\n".to_string() } else { format!("# {heading}\n") };
+                fs::write(root.join(source), &note).unwrap();
+                let page = format!("- [{index_label}]({source})\n");
+                let index_path = root.join("_目录.md");
+                match index_state {
+                    "invalid-utf8" => fs::write(&index_path, b"\xff\xfe").unwrap(),
+                    "missing" => {}
+                    _ => fs::write(&index_path, &page).unwrap(),
+                }
+                fs::write(root.join("Linker.md"), format!("[link]({source})\n")).unwrap();
+                if blocked != "-" {
+                    // Backups stand under the name after the move.
+                    let path = root.join(blocked);
+                    let before = fs::read(&path).unwrap_or_else(|_| fs::read(root.join(source)).unwrap());
+                    fs::create_dir_all(backups::backup_path(&copies, &path, &before)).unwrap();
+                }
+                let mut drafts = HashMap::new();
+                let is_draft = matches!(index_state, "draft-ok" | "draft-conflict");
+                if is_draft {
+                    drafts.insert(path_key(&index_path.to_string_lossy()), format!("{page}- [Extra](Extra.md)\n"));
+                }
+                let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+                let plan = if from == "tree" {
+                    test_plan_rename(&root, &root, source, typed, &drafts).unwrap()
+                } else {
+                    let origin_text = drafts
+                        .get(&path_key(&index_path.to_string_lossy()))
+                        .cloned()
+                        .unwrap_or_else(|| page.clone());
+                    let origin = IndexOrigin {
+                        page: index_path.clone(),
+                        scan: std::sync::Arc::new(scan_index(&origin_text)),
+                        entry: 0,
+                    };
+                    plan_index_rename(&root, &root, source, typed, &drafts, scope, origin).unwrap()
                 };
-                plan_index_rename(&root, &root, source, typed, &drafts, scope, origin, None).unwrap()
-            };
-            let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
-            let effect = out.rename.unwrap();
-            let live_index = match index_state {
-                "draft-ok" => Some(out.draft_patches.iter().find(|p| p.path == index_path).unwrap().text.clone()),
-                "draft-conflict" => drafts.get(&path_key(&index_path.to_string_lossy())).cloned(),
-                _ => None,
-            };
-            let parts = effect.resolve(None, live_index.as_deref(), None, true);
-            assert_eq!(parts.achieved(), applied == "yes", "{case}: {parts:?}");
-            assert_eq!(parts.moved, source != file, "{case}: {parts:?}");
-            if heading != "-" {
-                assert_eq!(parts.heading.ok(), title == typed, "{case}: {parts:?}");
+                let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
+                let open: Vec<OpenCopy> = out
+                    .draft_patches
+                    .iter()
+                    .map(|patch| {
+                        let live = if index_state == "draft-conflict" {
+                            // The person changes the label while the files are written.
+                            patch.base_text.replacen(&format!("[{index_label}]"), "[Changed]", 1)
+                        } else {
+                            patch.base_text.clone()
+                        };
+                        let applied = apply_draft_patch_preserving_edits(&live, patch);
+                        let label = if index_state == "draft-conflict" { "Changed" } else { typed };
+                        assert_eq!(applied.text, format!("- [{label}]({file})\n- [Extra](Extra.md)\n"), "{case}");
+                        OpenCopy::new(patch, &applied)
+                    })
+                    .collect();
+                assert_eq!(open.len(), usize::from(is_draft), "{case}");
+                let parts = out.rename.unwrap().parts(&open);
+                // Only a rename from the page needs that page.
+                let needs_page = from == "page" || case != "moved-missing-index";
+                assert_eq!(parts.achieved(), applied == "yes" || !needs_page, "{case} from the {from}: {parts:?}");
+                assert_eq!(parts.moved, source != file, "{case}: {parts:?}");
+                if heading != "-" {
+                    assert_eq!(parts.heading.ok(), title == typed, "{case}: {parts:?}");
+                }
+                if blocked != "-" {
+                    assert_eq!(out.failed, vec![blocked], "{case}");
+                } else {
+                    assert!(out.failed.is_empty(), "{case}");
+                }
+                let want_note = if title == "-" { "text\n".to_string() } else { format!("# {title}\n") };
+                assert_eq!(fs::read_to_string(root.join(file)).unwrap(), want_note, "{case}");
+                let _ = fs::remove_dir_all(dir);
             }
-            if case == "moved-missing-index" {
-                assert!(effect.achieved(None, None, false), "sidebar rename without index page");
-            }
-            if case == "entry-only-missing-index" {
-                assert!(!effect.achieved(None, None, false), "entry-only rename requires an index page");
-            }
-            if blocked != "-" {
-                assert_eq!(out.failed, vec![blocked], "{case}");
-            } else {
-                assert!(out.failed.is_empty(), "{case}");
-            }
-            let want_note = if title == "-" { "text\n".to_string() } else { format!("# {title}\n") };
-            assert_eq!(fs::read_to_string(root.join(file)).unwrap(), want_note, "{case}");
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
     #[test]
-    fn index_rename_targets_originating_page_and_entry_and_merges_retry_undo() {
+    fn index_rename_targets_originating_page_and_entry_and_one_undo_takes_back_a_retry() {
         let dir = crate::paths::canonical_temp_dir().join(format!("marklore-origin-retry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
@@ -1180,17 +1189,18 @@ mod suite {
         let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
         let summary_scan = std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n"));
         let origin = IndexOrigin { page: summary_idx.clone(), scan: summary_scan, entry: 0 };
-        let plan = plan_index_rename(&root, &root, "Alpha.md", "Beta", &drafts, scope, origin, None).unwrap();
+        let plan = plan_index_rename(&root, &root, "Alpha.md", "Beta", &drafts, scope, origin).unwrap();
         let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
         let eff = out.rename.unwrap();
         assert_eq!(eff.index_path(), Some(summary_idx.as_path()));
         assert_eq!(fs::read_to_string(&summary_idx).unwrap(), "- [Beta](Beta.md)\n");
         // `_目录.md` is a normal note in scope when renaming from `SUMMARY.md`: href updates, label stays.
         assert_eq!(fs::read_to_string(&default_idx).unwrap(), "- [Alpha](Beta.md)\n");
-        assert!(eff.resolve(None, Some("- [Beta](Beta.md)\n"), None, true).achieved());
-        // Rare 2: live draft changed while disk write ran -> not achieved.
-        assert!(!eff.resolve(None, Some("- [Alpha](Alpha.md)\n"), None, true).achieved());
-        assert!(!eff.resolve(Some("# Alpha\n"), Some("- [Beta](Beta.md)\n"), None, true).achieved());
+        assert!(eff.parts(&[]).achieved());
+        // A copy that became a draft while the files were written did not take the new name.
+        let kept = |path: &Path, left_out| OpenCopy { path: path.to_path_buf(), left_out: vec![left_out] };
+        assert!(!eff.parts(&[kept(&summary_idx, 3..8)]).achieved());
+        assert!(!eff.parts(&[kept(&root.join("Beta.md"), 2..7)]).achieved());
 
         // 1b. Same-filename rename from `SUMMARY.md` leaves `_目录.md` completely untouched.
         fs::write(&default_idx, "- [Old](New.md)\n").unwrap();
@@ -1201,13 +1211,13 @@ mod suite {
             scan: std::sync::Arc::new(scan_index("- [Old](New.md)\n")),
             entry: 0,
         };
-        let plan_s = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin_s, None).unwrap();
+        let plan_s = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin_s).unwrap();
         let out_s = test_exec_rename(&root, &plan_s, true, &drafts, &copies).unwrap();
         let eff_s = out_s.rename.unwrap();
         assert_eq!(eff_s.index_path(), Some(summary_idx.as_path()));
         assert_eq!(fs::read_to_string(&summary_idx).unwrap(), "- [New](New.md)\n");
         assert_eq!(fs::read_to_string(&default_idx).unwrap(), "- [Old](New.md)\n");
-        assert!(eff_s.resolve(None, Some("- [New](New.md)\n"), None, true).achieved());
+        assert!(eff_s.parts(&[]).achieved());
 
         // 2. Multiple entries to the same file: entry 1 must match entry 1, not entry 0.
         let multi_before = "- [New](New.md)\n- [Old](New.md)\n";
@@ -1218,11 +1228,12 @@ mod suite {
             scan: std::sync::Arc::new(scan_index(multi_before)),
             entry: 1,
         };
-        let plan_m = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin1, None).unwrap();
+        let plan_m = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin1).unwrap();
         let out_m = test_exec_rename(&root, &plan_m, true, &drafts, &copies).unwrap();
         let eff_m = out_m.rename.unwrap();
-        assert!(eff_m.resolve(None, Some("- [New](New.md)\n- [New](New.md)\n"), None, true).achieved());
-        assert!(!eff_m.resolve(None, Some("- [New](New.md)\n- [Old](New.md)\n"), None, true).achieved());
+        assert_eq!(fs::read_to_string(&summary_idx).unwrap(), "- [New](New.md)\n- [New](New.md)\n");
+        assert!(eff_m.parts(&[kept(&summary_idx, 3..6)]).achieved(), "what the other entry kept does not count");
+        assert!(!eff_m.parts(&[kept(&summary_idx, 19..22)]).achieved());
 
         // 3. `index-backup` retry with old path reoccupied by another file updates only the entry.
         let sub = dir.join("reocc");
@@ -1240,31 +1251,22 @@ mod suite {
             scan: std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n- [Keep](Alpha.md)\n")),
             entry: 0,
         };
-        let plan1 = plan_index_rename(&sub, &sub, "Alpha.md", "Beta", &drafts, scope_sub, origin_r.clone(), None).unwrap();
+        let plan1 = plan_index_rename(&sub, &sub, "Alpha.md", "Beta", &drafts, scope_sub, origin_r.clone()).unwrap();
         let out1 = test_exec_rename(&sub, &plan1, true, &drafts, &copies).unwrap();
         let undo1 = out1.undo.expect("first undo");
         let _ = fs::remove_dir_all(&block);
         // Reoccupy old path with another note.
         fs::write(sub.join("Alpha.md"), "# Intruder\n").unwrap();
-        let plan2 = plan_index_rename(
-            &sub,
-            &sub,
-            "Beta.md",
-            "Beta",
-            &drafts,
-            scope_sub,
-            origin_r,
-            Some("Alpha.md".to_string()),
-        ).unwrap();
+        let plan2 = plan_index_rename(&sub, &sub, "Beta.md", "Beta", &drafts, scope_sub, origin_r).unwrap();
         let CommitRenameOutcome::Committed(out2) = execute_library_rename_continuing(
             &sub, scope_sub, &plan2, true, &drafts, &copies, None, Some(&undo1),
         ).unwrap() else { panic!("expected committed retry") };
-        assert!(out2.rename.unwrap().achieved(None, None, true));
+        assert!(out2.rename.unwrap().parts(&[]).achieved());
         assert_eq!(fs::read_to_string(&sub_idx).unwrap(), "- [Beta](Beta.md)\n- [Keep](Alpha.md)\n");
         assert_eq!(fs::read_to_string(sub.join("Alpha.md")).unwrap(), "# Intruder\n");
         assert_eq!(fs::read_to_string(sub.join("Beta.md")).unwrap(), "# Beta\n");
 
-        // 4. `moved-title-backup` retry merges into the first undo so one undo reverts everything.
+        // 4. After a `moved-title-backup` retry one undo reverts everything.
         let mv = dir.join("mv");
         fs::create_dir_all(&mv).unwrap();
         let mv_idx = mv.join("_目录.md");
@@ -1279,7 +1281,7 @@ mod suite {
             scan: std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n")),
             entry: 0,
         };
-        let p1 = plan_index_rename(&mv, &mv, "Alpha.md", "Beta", &drafts, scope_mv, orig_mv, None).unwrap();
+        let p1 = plan_index_rename(&mv, &mv, "Alpha.md", "Beta", &drafts, scope_mv, orig_mv).unwrap();
         let o1 = test_exec_rename(&mv, &p1, true, &drafts, &copies).unwrap();
         let u1 = o1.undo.expect("first moved undo");
         let _ = fs::remove_dir_all(&mv_block);
@@ -1288,18 +1290,180 @@ mod suite {
             scan: std::sync::Arc::new(scan_index("- [Beta](Beta.md)\n")),
             entry: 0,
         };
-        let p2 = plan_index_rename(&mv, &mv, "Beta.md", "Beta", &drafts, scope_mv, orig_mv2, Some("Beta.md".to_string())).unwrap();
+        let p2 = plan_index_rename(&mv, &mv, "Beta.md", "Beta", &drafts, scope_mv, orig_mv2).unwrap();
         let CommitRenameOutcome::Committed(o2) = execute_library_rename_continuing(
             &mv, scope_mv, &p2, true, &drafts, &copies, None, Some(&u1),
         ).unwrap() else { panic!("expected committed retry") };
-        let mut merged = o2.undo.expect("merged undo");
-        let (_, skipped) = undo_last_move_recoverable(&mut merged, &drafts, &copies).unwrap();
+        let mut both = o2.undo.expect("undo of both attempts");
+        let (undone, skipped) = undo_last_move_recoverable(&mut both, &drafts, &copies).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(undone.undo.is_none(), "{:?}", undone.notices);
         assert_eq!(fs::read_to_string(mv.join("Alpha.md")).unwrap(), "# Alpha\n");
         assert!(!mv.join("Beta.md").exists());
         assert_eq!(fs::read_to_string(&mv_idx).unwrap(), "- [Alpha](Alpha.md)\n");
         assert_eq!(fs::read_to_string(mv.join("Linker.md")).unwrap(), "[link](Alpha.md)\n");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rows of `title-rename-sequences.tsv`, each case run from its first row to its last. The
+    /// texts in it are written by hand: `*` marks one still unsaved in an open note.
+    #[test]
+    fn a_title_sequence_leaves_every_text_as_written_by_hand() {
+        let rows = include_str!("../../tests/fixtures/rules/title-rename-sequences.tsv");
+        let mut cases: Vec<(&str, Vec<[&str; 5]>)> = Vec::new();
+        for row in rows.lines().skip(1) {
+            let cells: Vec<&str> = row.split('\t').collect();
+            let [case, action, on, with, field, after] = cells[..] else { panic!("{row}") };
+            if cases.last().is_none_or(|(name, _)| *name != case) {
+                cases.push((case, Vec::new()));
+            }
+            cases.last_mut().unwrap().1.push([action, on, with, field, after]);
+        }
+        for (case, rows) in &cases {
+            run_title_sequence(case, rows);
+        }
+    }
+
+    fn run_title_sequence(case: &str, rows: &[[&str; 5]]) {
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-title-sequence-{case}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, copies) = (dir.join("kb"), dir.join("copies"));
+        fs::create_dir_all(&root).unwrap();
+        let page = root.join("_目录.md");
+        let roots = [root.clone()];
+        let scope = LinkScope { roots: &roots, excluded: &[] };
+        let key = |path: &Path| path_key(&path.to_string_lossy());
+        let mut drafts: HashMap<String, String> = HashMap::new();
+        let mut undo: Option<UndoBatch> = None;
+        let mut blocked = None;
+        let mut during = None;
+        // The title being typed: its entry, its file's name now, and whether the last change is its own.
+        let (mut entry, mut target, mut own_undo) = (0, String::new(), false);
+        let mut want: Vec<(&str, String, bool)> = Vec::new();
+        for &[action, on, with, field, after] in rows {
+            let at = format!("{case}: {action} {on} {with}");
+            if after != "=" {
+                want = after
+                    .split('|')
+                    .map(|file| {
+                        let (name, text) = file.split_once('=').unwrap();
+                        (name.trim_start_matches('*'), text.replace("\\n", "\n"), name.starts_with('*'))
+                    })
+                    .collect();
+            }
+            match action {
+                "files" => {
+                    for (name, text, _) in &want {
+                        let path = root.join(name);
+                        if path.exists() {
+                            // This disk cannot hold two names that differ only in letter case.
+                            let _ = fs::remove_dir_all(&dir);
+                            return;
+                        }
+                        fs::write(path, text).unwrap();
+                    }
+                }
+                "block" => {
+                    let path = root.join(on);
+                    let copy = backups::backup_path(&copies, &path, &fs::read(&path).unwrap());
+                    fs::create_dir_all(&copy).unwrap();
+                    blocked = Some(copy);
+                }
+                "unblock" => fs::remove_dir_all(blocked.take().unwrap()).unwrap(),
+                "type" => {
+                    let path = root.join(on);
+                    let live = drafts.entry(key(&path)).or_insert_with(|| fs::read_to_string(&path).unwrap());
+                    live.insert_str(live.trim_end().len(), with);
+                }
+                // What a page's own history does, with nothing else unsaved in it.
+                "undo-text" => assert!(drafts.remove(&key(&root.join(on))).is_some(), "{at}"),
+                "save" => {
+                    let path = root.join(on);
+                    let before = fs::read(&path).unwrap();
+                    let text = drafts.remove(&key(&path)).unwrap();
+                    fs::write(&path, &text).unwrap();
+                    if let Some(undo) = &mut undo {
+                        undo.record_saved(&path, Some(&before), text.as_bytes(), path_identity(&path), &copies);
+                    }
+                }
+                "during" => during = Some((root.join(on), with.split_once("=>").unwrap())),
+                "rename" | "retry" | "tree-rename" => {
+                    let from_page = action != "tree-rename";
+                    let planned = if from_page {
+                        let text = drafts.get(&key(&page)).cloned().unwrap_or_else(|| fs::read_to_string(&page).unwrap());
+                        let scan = scan_index(&text);
+                        if action == "rename" {
+                            entry = scan.entries.iter().position(|e| e.title == on).unwrap();
+                            target = scan.entries[entry].name.clone().unwrap();
+                            own_undo = false;
+                        }
+                        let origin = IndexOrigin { page: page.clone(), scan: std::sync::Arc::new(scan), entry };
+                        plan_index_rename(&root, &root, &target, with, &drafts, scope, origin)
+                    } else {
+                        plan_library_rename(&root, &root, on, with, &drafts, scope)
+                    };
+                    let plan = planned.unwrap();
+                    let earlier = undo.as_ref().filter(|_| from_page && own_undo);
+                    let CommitRenameOutcome::Committed(out) =
+                        execute_library_rename_continuing(&root, scope, &plan, true, &drafts, &copies, None, earlier).unwrap()
+                    else {
+                        panic!("{at}: the links changed")
+                    };
+                    if let Some((path, (old, new))) = during.take() {
+                        let live = drafts.get_mut(&key(&path)).unwrap();
+                        *live = live.replacen(old, new, 1);
+                    }
+                    let mut step = out.undo;
+                    let mut open = Vec::new();
+                    for patch in &out.draft_patches {
+                        let live = drafts.get_mut(&key(&patch.path)).unwrap();
+                        let applied = apply_draft_patch_preserving_edits(live, patch);
+                        if let Some(step) = &mut step {
+                            step.record_applied_draft_patch(&patch.path, live, &applied, &copies).unwrap();
+                        }
+                        open.push(OpenCopy::new(patch, &applied));
+                        *live = applied.text;
+                    }
+                    if step.is_some() {
+                        undo = step;
+                        own_undo = from_page;
+                    }
+                    if from_page {
+                        let achieved = out.rename.unwrap().parts(&open).achieved();
+                        assert_eq!(achieved, field == "closed", "{at}");
+                    }
+                    if from_page || target == on {
+                        target.clone_from(&plan.new_name);
+                    }
+                }
+                "escape" => {}
+                "undo" => {
+                    // As after a restart: the record goes through its file.
+                    let mut steps = UndoBatch::parse(&undo.take().unwrap().serialize()).unwrap();
+                    let (undone, skipped) = undo_last_move_recoverable(&mut steps, &drafts, &copies).unwrap();
+                    assert!(skipped.is_empty() && undone.undo.is_none(), "{at}: {skipped:?} {:?}", undone.notices);
+                    for patch in &undone.draft_patches {
+                        let live = drafts.get_mut(&key(&patch.path)).unwrap();
+                        *live = apply_draft_patch_preserving_edits(live, patch).text;
+                    }
+                }
+                _ => panic!("{at}"),
+            }
+            let mut names: Vec<String> =
+                fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            let mut wanted: Vec<&str> = want.iter().map(|(name, ..)| *name).collect();
+            wanted.sort();
+            assert_eq!(names, wanted, "{at}");
+            for (name, text, unsaved) in &want {
+                let path = root.join(name);
+                let live = drafts.get(&key(&path));
+                assert_eq!(live.is_some(), *unsaved, "{at}: {name}");
+                let now = live.cloned().unwrap_or_else(|| fs::read_to_string(&path).unwrap());
+                assert_eq!(now, *text, "{at}: {name}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1324,7 +1488,7 @@ mod suite {
                 let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
                 assert_eq!(plan.source, plan.target);
                 let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
-                assert_eq!(out.rename.unwrap().achieved(None, None, true), !blocked, "{source}");
+                assert_eq!(out.rename.unwrap().parts(&[]).achieved(), !blocked, "{source}");
                 let now = if blocked { page.clone() } else { page.replace("Old", typed) };
                 assert_eq!(fs::read_to_string(&index).unwrap(), now);
             }
@@ -1519,7 +1683,7 @@ mod suite {
         )
         .unwrap()
         .unwrap();
-        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_idx_id, &backups));
+        assert!(batch.record_saved(&idx, Some(b"# Index\n\n- [A](A.md)\n"), idx_patched.as_bytes(), saved_idx_id, &backups));
 
         // Externally replace index with identical bytes -> undo MUST refuse!
         let aside_idx = dir.join("aside_idx.md");
@@ -1726,7 +1890,7 @@ mod suite {
         // User typed before and after the link (including on the same line) while commit ran.
         let live = "# Note\n\nTyped above.\nSee hello [A](A.md). typed after\nFooter\n";
         let applied = apply_draft_patch_preserving_edits(live, &patch);
-        assert_eq!(applied.skipped_conflicts, 0);
+        assert_eq!(applied.skipped.len(), 0);
         assert_eq!(
             applied.text,
             "# Note\n\nTyped above.\nSee hello [B](B.md). typed after\nFooter\n"
@@ -1735,7 +1899,7 @@ mod suite {
         // Conflicting edit inside the patched link itself is skipped without clobbering user text.
         let conflict_live = "# Note\n\nSee [A](Custom.md).\nFooter\n";
         let conflict = apply_draft_patch_preserving_edits(conflict_live, &patch);
-        assert!(conflict.skipped_conflicts > 0);
+        assert!(!conflict.skipped.is_empty());
         assert!(conflict.text.contains("Custom.md"));
     }
 
@@ -1935,7 +2099,7 @@ mod suite {
         ] {
             let applied = apply_draft_patch_preserving_edits(live, &patch);
             assert_eq!(applied.text, expected);
-            assert_eq!(applied.skipped_conflicts, 1);
+            assert_eq!(applied.skipped.len(), 1);
             assert_eq!(patch.applied_links(live, &applied), changed_link);
         }
     }
@@ -1950,7 +2114,7 @@ mod suite {
         // while the second untouched link still updates cleanly.
         let live_mid = "# Note\n\nSee [L](X-mid-A.md) and [R](Keep.md).\n";
         let applied_mid = apply_draft_patch_preserving_edits(live_mid, &patch);
-        assert_eq!(applied_mid.skipped_conflicts, 1);
+        assert_eq!(applied_mid.skipped.len(), 1);
         assert_eq!(
             applied_mid.text,
             "# Note\n\nSee [L](X-mid-A.md) and [R](NewKeep.md).\n"
@@ -1959,7 +2123,7 @@ mod suite {
         // Prefix/suffix insertions at destination boundaries also conflict and skip the whole link.
         let live_prefix = "# Note\n\nSee [L](sub/A-mid-A.md) and [R](Keep.md).\n";
         let applied_prefix = apply_draft_patch_preserving_edits(live_prefix, &patch);
-        assert_eq!(applied_prefix.skipped_conflicts, 1);
+        assert_eq!(applied_prefix.skipped.len(), 1);
         assert_eq!(
             applied_prefix.text,
             "# Note\n\nSee [L](sub/A-mid-A.md) and [R](NewKeep.md).\n"
@@ -1967,7 +2131,7 @@ mod suite {
 
         let live_suffix = "# Note\n\nSee [L](A-mid-A.md#sec) and [R](Keep.md).\n";
         let applied_suffix = apply_draft_patch_preserving_edits(live_suffix, &patch);
-        assert_eq!(applied_suffix.skipped_conflicts, 1);
+        assert_eq!(applied_suffix.skipped.len(), 1);
         assert_eq!(
             applied_suffix.text,
             "# Note\n\nSee [L](A-mid-A.md#sec) and [R](NewKeep.md).\n"
@@ -2072,7 +2236,7 @@ mod suite {
         )
         .unwrap()
         .unwrap();
-        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_id, &backups));
+        assert!(batch.record_saved(&idx, Some(b"# Index\n\n- [A](A.md)\n"), idx_patched.as_bytes(), saved_id, &backups));
 
         // Fail when restoring the saved index draft -> B.md must roll back to B.md and batch must stay retryable.
         let err = undo_last_move_with_replacer(
@@ -2331,7 +2495,7 @@ mod suite {
         )
         .unwrap()
         .unwrap();
-        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_id, &backups));
+        assert!(batch.record_saved(&idx, Some(b"# Index\n\n- [A](A.md)\n"), idx_patched.as_bytes(), saved_id, &backups));
 
         // During undo, R1.md is restored first, then externally updated before idx restore fails.
         let r1_c = r1.clone();
@@ -2451,7 +2615,7 @@ mod suite {
         // Concurrent unrelated typing while commit ran:
         let live_during = "# Ref\n\nDraft start.\nTyped during commit.\nSee [A](A.md).\n";
         let applied = apply_draft_patch_preserving_edits(live_during, patch);
-        assert_eq!(applied.skipped_conflicts, 0);
+        assert_eq!(applied.skipped.len(), 0);
         assert!(batch.record_applied_draft_patch(&r, live_during, &applied, &backups).unwrap());
         assert_eq!(
             applied.text,
@@ -2496,7 +2660,7 @@ mod suite {
         )
         .unwrap()
         .unwrap();
-        assert!(batch2.record_saved_draft(&r2, live2_after.as_bytes(), saved_id, &backups));
+        assert!(batch2.record_saved(&r2, Some(b"# Ref2\n\nSee [A](A.md).\n"), live2_after.as_bytes(), saved_id, &backups));
         let (undone_disk, skipped_disk) = undo_last_move_recoverable(&mut batch2, &HashMap::new(), &backups).unwrap();
         assert!(skipped_disk.is_empty());
         assert!(undone_disk.rewritten_paths.iter().any(|p| same_path_ci(p, &r2)));
@@ -2631,11 +2795,11 @@ mod suite {
         );
 
         let with_title = apply_draft_patch_preserving_edits("# Ref\n\nSee [A](A.md \"Title\").\n", &patch);
-        assert_eq!(with_title.skipped_conflicts, 0);
+        assert_eq!(with_title.skipped.len(), 0);
         assert_eq!(with_title.text, "# Ref\n\nSee [A](B.md \"Title\").\n");
 
         let with_space = apply_draft_patch_preserving_edits("# Ref\n\nSee [A]( A.md).\n", &patch);
-        assert_eq!(with_space.skipped_conflicts, 0);
+        assert_eq!(with_space.skipped.len(), 0);
         assert_eq!(with_space.text, "# Ref\n\nSee [A]( B.md).\n");
 
         for changed in [
@@ -2646,7 +2810,7 @@ mod suite {
             "# Ref\n\nSee [A](A.md.\n",
         ] {
             let res = apply_draft_patch_preserving_edits(changed, &patch);
-            assert_eq!(res.skipped_conflicts, 1, "expected conflict for {changed:?}");
+            assert_eq!(res.skipped.len(), 1, "expected conflict for {changed:?}");
             assert_eq!(res.text, changed);
         }
     }
@@ -2676,7 +2840,7 @@ mod suite {
         let merge_patch = DraftPatch::from_texts(r.clone(), disk_before.clone(), disk_after.clone());
         let live_during = "# Ref\n\nTyped.\nSee [A](A.md).\n";
         let applied = apply_draft_patch_preserving_edits(live_during, &merge_patch);
-        assert_eq!(applied.skipped_conflicts, 0);
+        assert_eq!(applied.skipped.len(), 0);
         assert!(batch.record_applied_draft_patch(&r, live_during, &applied, &backups).unwrap());
 
         let mut drafts = HashMap::new();
@@ -2709,7 +2873,7 @@ mod suite {
         )
         .unwrap()
         .unwrap();
-        assert!(batch2.record_saved_draft(&r, applied2.text.as_bytes(), saved_id, &backups));
+        assert!(batch2.record_saved(&r, Some(d_after2.as_bytes()), applied2.text.as_bytes(), saved_id, &backups));
         let (_, skipped2) = undo_last_move_recoverable(&mut batch2, &HashMap::new(), &backups).unwrap();
         assert!(skipped2.is_empty());
         assert_eq!(fs::read_to_string(&r).unwrap(), live_during);
@@ -2878,14 +3042,14 @@ mod suite {
         let t0 = std::time::Instant::now();
         let res_single = apply_draft_patch_preserving_edits(&live, &single_patch);
         let single_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(res_single.skipped_conflicts, 0);
+        assert_eq!(res_single.skipped.len(), 0);
         assert_eq!(res_single.text, expected);
 
         let multi_patch = DraftPatch::from_edits(PathBuf::from("Note.md"), base, after, edits);
         let t1 = std::time::Instant::now();
         let res_multi = apply_draft_patch_preserving_edits(&live, &multi_patch);
         let multi_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(res_multi.skipped_conflicts, 0);
+        assert_eq!(res_multi.skipped.len(), 0);
         assert_eq!(res_multi.applied_edits.len(), 3000);
         assert_eq!(res_multi.text, expected);
 
@@ -5349,6 +5513,7 @@ mod suite {
             draft_undos: Vec::new(),
             links: true,
             anchors: Vec::new(),
+            earlier: None,
         };
         let (_, skipped) = test_undo(&partial, &HashMap::new(), &backups).unwrap();
         assert!(skipped.is_empty(), "unexpected: {skipped:?}");
@@ -5365,6 +5530,7 @@ mod suite {
             draft_undos: Vec::new(),
             links: true,
             anchors: Vec::new(),
+            earlier: None,
         }
     }
 
@@ -6845,6 +7011,7 @@ mod suite {
                 draft_undos: Vec::new(),
                 links: false,
                 anchors: Vec::new(),
+                earlier: None,
             }
         });
         assert!(matches!(inc_err, BatchError::Incomplete { .. }));

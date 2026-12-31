@@ -107,7 +107,7 @@ fn source_identity_through_editor_actions() {
                                         let patch = marklore_core::treeops::DraftPatch::from_texts(
                                             e.file.clone(), before.clone(), text.clone(),
                                         );
-                                        assert_eq!(e.apply_draft_patch(&patch, cx).skipped_conflicts, 0);
+                                        assert_eq!(e.apply_draft_patch(&patch, crate::editor::PatchUndo::Page, cx).skipped.len(), 0);
                                     }
                                     _ => unreachable!(),
                                 }
@@ -169,7 +169,7 @@ fn source_identity_through_editor_actions() {
                             check(e, to, op);
                         });
                         for (redo, expected) in [(false, &before), (true, &after)] {
-                            source.update(cx, |s, cx| s.edit_history(redo, None, cx));
+                            source.update(cx, |s, cx| s.edit_history(redo, cx));
                             assert_eq!(source.read(cx).text(), expected.as_str());
                             check(ed.read(cx), if redo { to } else { Some(from) }, op);
                         }
@@ -427,7 +427,7 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
                             swap_before.to_string(),
                             swap_after.to_string(),
                         );
-                        assert_eq!(e.apply_draft_patch(&patch, cx).skipped_conflicts, 0);
+                        assert_eq!(e.apply_draft_patch(&patch, crate::editor::PatchUndo::Page, cx).skipped.len(), 0);
                     }
                     _ => unreachable!(),
                 }
@@ -494,14 +494,14 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
                 let x1 = TextPath { block: 0, steps: vec![Step::List(1, 1)], cell: None };
                 assert!(e.is_code_wrapped(&x0) && !e.is_code_wrapped(&x1));
             });
-            source.update(cx, |s, cx| s.edit_history(false, None, cx));
+            source.update(cx, |s, cx| s.edit_history(false, cx));
             ed.update(cx, |e, _| {
                 assert_eq!(e.doc.duplicate_block_id(), None);
                 let x0 = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };
                 let x1 = TextPath { block: 0, steps: vec![Step::List(0, 3)], cell: None };
                 assert!(e.is_code_wrapped(&x0) && !e.is_code_wrapped(&x1));
             });
-            source.update(cx, |s, cx| s.edit_history(true, None, cx));
+            source.update(cx, |s, cx| s.edit_history(true, cx));
             ed.update(cx, |e, _| {
                 assert_eq!(e.doc.duplicate_block_id(), None);
                 let x0 = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };

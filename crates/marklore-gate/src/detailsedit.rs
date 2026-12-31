@@ -892,9 +892,7 @@ mod tests {
             // Edit back to saved text via footnote close refreshes dirty to false.
             ed.update(cx, |e, cx| {
                 e.open_raw_block(TextPath::top(1), w, cx);
-                let len = e.flat_cached(&TextPath::top(1)).unwrap().text.len();
-                e.caret = Caret { path: TextPath::top(1), at: len };
-                e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
+                e.select_all(&crate::editor::SelectAll, w, cx);
                 e.paste_text("[^n]: one\n\n    two\n\nthree", cx);
                 assert!(e.is_dirty(), "unindented edit marks dirty while footnote is open");
                 e.leave_raw_block();
@@ -913,6 +911,55 @@ mod tests {
         }).unwrap();
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), with_four);
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The indent of a footnote's paragraph is put in after the input method's text is taken, not
+    /// under it: saving and "save as" go the same way.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn saving_takes_a_composition_in_a_footnote_before_its_indent() {
+        fn compose_before(shell: &mut crate::shell::Shell, part: &str, rest: &str, w: &mut Window, cx: &mut Context<crate::shell::Shell>) {
+            use gpui::EntityInputHandler as _;
+            shell.editor().cloned().unwrap().update(cx, |e, cx| {
+                let focus = e.focus.clone();
+                w.focus(&focus, cx);
+                let note = TextPath::top(1);
+                e.open_raw_block(note.clone(), w, cx);
+                e.paste_text(&format!("\n\n{rest}"), cx);
+                let at = e.caret.at - rest.len();
+                e.move_to(Caret { path: note, at }, false, cx);
+                e.replace_and_mark_text_in_range(None, part, None, w, cx);
+                assert!(e.marked.is_some(), "`{part}` is being composed");
+            });
+        }
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-footnote-composition-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fn.md");
+        let copy = dir.join("fn-copy.md");
+        std::fs::write(&file, "Text[^n].\n\n[^n]: one\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![dir.clone()]), false);
+        shell.update(&mut cx, |s, w, cx| {
+            s.open_paths(vec![file.clone()], w, cx);
+            s.editor().cloned().unwrap().update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+            compose_before(s, "你", "好", w, cx);
+            s.save_active(w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Text[^n].\n\n[^n]: one\n\n    你好\n");
+        shell.update(&mut cx, |s, w, cx| {
+            compose_before(s, "再", "写", w, cx);
+            let id = s.editor().unwrap().entity_id();
+            let ix = s.index_of(id).unwrap();
+            s.enqueue_save_as_to(ix, &copy, None, None, w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "Text[^n].\n\n[^n]: one\n\n    你好\n\n    再写\n");
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }

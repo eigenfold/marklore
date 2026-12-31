@@ -63,7 +63,7 @@ pub use naming::{
 pub(crate) use naming::{is_md_punct, leading_heading_anchor_moves, replace_leading_heading_raw};
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
-    CaseRecoveryReport, CommitRenameOutcome, IndexOrigin, PartOutcome, PlannedLinkCheck,
+    CaseRecoveryReport, CommitRenameOutcome, IndexOrigin, OpenCopy, PartOutcome, PlannedLinkCheck,
     PreparedDiskWrite, RenameEffect, RenameParts, RenamePlan,
     execute_library_rename, execute_library_rename_continuing, execute_saved_heading_rename,
     folder_has_case_rename_temps, is_case_rename_temp_name, plan_index_rename,

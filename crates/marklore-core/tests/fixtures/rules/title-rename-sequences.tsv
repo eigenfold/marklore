@@ -1,0 +1,79 @@
+case	action	on	with	field	after
+both-on-disk	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText\n
+both-on-disk	block	_目录.md	-	-	=
+both-on-disk	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n\nText\n
+both-on-disk	type	Linker.md	1	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|*Linker.md=[link](Beta.md)\n\nText1\n
+both-on-disk	save	Linker.md	-	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n\nText1\n
+both-on-disk	unblock	-	-	open	=
+both-on-disk	retry	-	Gamma	closed	_目录.md=- [Gamma](Gamma.md)\n|Gamma.md=# Gamma\n|Linker.md=[link](Gamma.md)\n\nText1\n
+both-on-disk	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText1\n
+both-drafts	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText\n
+both-drafts	type	Linker.md	1	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|*Linker.md=[link](Alpha.md)\n\nText1\n
+both-drafts	block	_目录.md	-	closed	=
+both-drafts	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|*Linker.md=[link](Beta.md)\n\nText1\n
+both-drafts	type	Linker.md	2	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|*Linker.md=[link](Beta.md)\n\nText12\n
+both-drafts	unblock	-	-	open	=
+both-drafts	retry	-	Gamma	closed	_目录.md=- [Gamma](Gamma.md)\n|Gamma.md=# Gamma\n|*Linker.md=[link](Gamma.md)\n\nText12\n
+both-drafts	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|*Linker.md=[link](Alpha.md)\n\nText12\n
+disk-then-draft	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText\n
+disk-then-draft	block	_目录.md	-	-	=
+disk-then-draft	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n\nText\n
+disk-then-draft	type	Linker.md	1	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|*Linker.md=[link](Beta.md)\n\nText1\n
+disk-then-draft	unblock	-	-	open	=
+disk-then-draft	retry	-	Gamma	closed	_目录.md=- [Gamma](Gamma.md)\n|Gamma.md=# Gamma\n|*Linker.md=[link](Gamma.md)\n\nText1\n
+disk-then-draft	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|*Linker.md=[link](Alpha.md)\n\nText1\n
+draft-then-disk	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText\n
+draft-then-disk	type	Linker.md	1	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|*Linker.md=[link](Alpha.md)\n\nText1\n
+draft-then-disk	block	_目录.md	-	closed	=
+draft-then-disk	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|*Linker.md=[link](Beta.md)\n\nText1\n
+draft-then-disk	save	Linker.md	-	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n\nText1\n
+draft-then-disk	unblock	-	-	open	=
+draft-then-disk	retry	-	Gamma	closed	_目录.md=- [Gamma](Gamma.md)\n|Gamma.md=# Gamma\n|Linker.md=[link](Gamma.md)\n\nText1\n
+draft-then-disk	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n\nText1\n
+same-address	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n- [Alias](Alpha.md)\n\nText\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+same-address	type	_目录.md	1	closed	*_目录.md=- [Alpha](Alpha.md)\n- [Alias](Alpha.md)\n\nText1\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+same-address	during	_目录.md	Alpha=>Changed	closed	=
+same-address	rename	Alpha	Beta	open	*_目录.md=- [Changed](Beta.md)\n- [Beta](Beta.md)\n\nText1\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+same-address	retry	-	Beta	closed	*_目录.md=- [Beta](Beta.md)\n- [Beta](Beta.md)\n\nText1\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+same-address	undo	page	-	closed	*_目录.md=- [Changed](Alpha.md)\n- [Alias](Alpha.md)\n\nText1\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+target-saved	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n\nText\n|Linker.md=[link](Alpha.md)\n
+target-saved	block	_目录.md	-	-	=
+target-saved	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n\nText\n|Linker.md=[link](Beta.md)\n
+target-saved	type	Beta.md	1	open	_目录.md=- [Alpha](Alpha.md)\n|*Beta.md=# Beta\n\nText1\n|Linker.md=[link](Beta.md)\n
+target-saved	save	Beta.md	-	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n\nText1\n|Linker.md=[link](Beta.md)\n
+target-saved	unblock	-	-	open	=
+target-saved	retry	-	Beta	closed	_目录.md=- [Beta](Beta.md)\n|Beta.md=# Beta\n\nText1\n|Linker.md=[link](Beta.md)\n
+target-saved	undo	tree	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n\nText1\n|Linker.md=[link](Alpha.md)\n
+target-moved	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n
+target-moved	block	_目录.md	-	-	=
+target-moved	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n
+target-moved	tree-rename	Beta.md	Delta	open	_目录.md=- [Alpha](Alpha.md)\n|Delta.md=# Delta\n
+target-moved	unblock	-	-	open	=
+target-moved	retry	-	Beta	closed	_目录.md=- [Beta](Beta.md)\n|Beta.md=# Beta\n
+target-moved	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Delta.md=# Delta\n
+given-up-page	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+given-up-page	block	_目录.md	-	-	=
+given-up-page	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+given-up-page	escape	-	-	closed	=
+given-up-page	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+given-up-source	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+given-up-source	block	_目录.md	-	-	=
+given-up-source	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+given-up-source	escape	-	-	closed	=
+given-up-source	undo	source	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+given-up-tree	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+given-up-tree	block	_目录.md	-	-	=
+given-up-tree	rename	Alpha	Beta	open	_目录.md=- [Alpha](Alpha.md)\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+given-up-tree	escape	-	-	closed	=
+given-up-tree	undo	tree	-	closed	_目录.md=- [Alpha](Alpha.md)\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+typed-after	files	-	-	-	_目录.md=- [Alpha](Alpha.md)\n\nText\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+typed-after	rename	Alpha	Beta	closed	_目录.md=- [Beta](Beta.md)\n\nText\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+typed-after	type	_目录.md	1	closed	*_目录.md=- [Beta](Beta.md)\n\nText1\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+typed-after	undo-text	_目录.md	page	closed	_目录.md=- [Beta](Beta.md)\n\nText\n|Beta.md=# Beta\n|Linker.md=[link](Beta.md)\n
+typed-after	undo	page	-	closed	_目录.md=- [Alpha](Alpha.md)\n\nText\n|Alpha.md=# Alpha\n|Linker.md=[link](Alpha.md)\n
+letter-case	files	-	-	-	_目录.md=- [Upper](New.md)\n- [Lower](new.md)\n|New.md=# Upper\n|new.md=# Lower\n|Linker.md=[a](New.md) [b](new.md)\n
+letter-case	block	_目录.md	-	-	=
+letter-case	rename	Upper	Beta	open	_目录.md=- [Upper](New.md)\n- [Lower](new.md)\n|Beta.md=# Beta\n|new.md=# Lower\n|Linker.md=[a](Beta.md) [b](new.md)\n
+letter-case	unblock	-	-	open	=
+letter-case	retry	-	Beta	closed	_目录.md=- [Beta](Beta.md)\n- [Lower](new.md)\n|Beta.md=# Beta\n|new.md=# Lower\n|Linker.md=[a](Beta.md) [b](new.md)\n
+letter-case	undo	page	-	closed	_目录.md=- [Upper](New.md)\n- [Lower](new.md)\n|New.md=# Upper\n|new.md=# Lower\n|Linker.md=[a](New.md) [b](new.md)\n

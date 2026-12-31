@@ -4,7 +4,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
 use crate::i18n::{t, tf};
 use crate::library;
@@ -82,6 +81,9 @@ pub struct UndoBatch {
     pub draft_undos: Vec<DraftUndoRecord>,
     pub links: bool,
     pub anchors: Vec<AnchorMove>,
+    /// The step this one was done on top of for the same request (a rename tried again); undone
+    /// after this one.
+    pub earlier: Option<Box<UndoBatch>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +137,7 @@ impl DraftPatch {
         if !self.counts_as_link_rewrite || applied.applied_edits.is_empty() {
             return false;
         }
-        if applied.skipped_conflicts == 0 {
+        if applied.skipped.is_empty() {
             return true;
         }
         if is_index_path(&self.path) {
@@ -155,7 +157,8 @@ fn destinations_differ(old: &str, before: &[DestMatch], new: &str, after: &[Dest
 pub struct AppliedDraftPatch {
     pub text: String,
     pub applied_edits: Vec<TextPatchEdit>,
-    pub skipped_conflicts: usize,
+    /// Which of the patch's edits met text typed since, by their place in `DraftPatch::edits`.
+    pub skipped: Vec<usize>,
 }
 
 pub(super) fn split_line_byte_ranges(s: &str) -> Vec<(usize, usize)> {
@@ -538,7 +541,7 @@ pub fn apply_draft_patch_preserving_edits(live_text: &str, patch: &DraftPatch) -
         return AppliedDraftPatch {
             text: patch.text.clone(),
             applied_edits: patch.edits.clone(),
-            skipped_conflicts: 0,
+            skipped: Vec::new(),
         };
     }
     let base_dests = find_destinations(&patch.base_text);
@@ -562,10 +565,10 @@ pub fn apply_draft_patch_preserving_edits(live_text: &str, patch: &DraftPatch) -
         user_prefix_deltas.push(running_delta);
     }
     let mut mapped: Vec<TextPatchEdit> = Vec::with_capacity(patch.edits.len());
-    let mut skipped_conflicts = 0usize;
-    for edit in &patch.edits {
+    let mut skipped = Vec::new();
+    for (ix, edit) in patch.edits.iter().enumerate() {
         if user_edits.iter().any(|u| edits_conflict(u, edit)) {
-            skipped_conflicts += 1;
+            skipped.push(ix);
             continue;
         }
         if !destinations_unchanged_for_edit(
@@ -576,20 +579,20 @@ pub fn apply_draft_patch_preserving_edits(live_text: &str, patch: &DraftPatch) -
             &base_max_to,
             &live_dest_set,
         ) {
-            skipped_conflicts += 1;
+            skipped.push(ix);
             continue;
         }
         let delta = delta_before(&user_edits, &user_prefix_deltas, edit.start);
         let Some(ms) = edit.start.checked_add_signed(delta) else {
-            skipped_conflicts += 1;
+            skipped.push(ix);
             continue;
         };
         let Some(me) = edit.end.checked_add_signed(delta) else {
-            skipped_conflicts += 1;
+            skipped.push(ix);
             continue;
         };
         if live_text.get(ms..me) != Some(edit.old.as_str()) {
-            skipped_conflicts += 1;
+            skipped.push(ix);
             continue;
         }
         mapped.push(TextPatchEdit {
@@ -606,7 +609,7 @@ pub fn apply_draft_patch_preserving_edits(live_text: &str, patch: &DraftPatch) -
     AppliedDraftPatch {
         text: out,
         applied_edits: mapped,
-        skipped_conflicts,
+        skipped,
     }
 }
 
@@ -652,7 +655,9 @@ pub struct OpOutcome {
     pub case_twins: CaseTwins,
 }
 
+/// `source`: the entry being renamed, whose own name counts as free, in other letter case too.
 pub fn free_name(folder: &Path, wanted: &str, source: Option<&Path>) -> Result<String, String> {
+    let mut folders = Listings::default();
     for n in 1..1000 {
         let candidate = if n == 1 {
             wanted.to_string()
@@ -660,7 +665,7 @@ pub fn free_name(folder: &Path, wanted: &str, source: Option<&Path>) -> Result<S
             numbered_name(wanted, n)
         };
         let p = folder.join(&candidate);
-        if source.is_some_and(|s| same_path_ci(&p, s)) || fs::symlink_metadata(&p).is_err() {
+        if fs::symlink_metadata(&p).is_err() || source.is_some_and(|s| same_entry(&mut folders, s, &p)) {
             return Ok(candidate);
         }
     }

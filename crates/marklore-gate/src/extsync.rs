@@ -2033,7 +2033,7 @@ mod tests {
                 assert_eq!(ed.read(cx).note_text(), expected);
                 if !typed.is_empty() {
                     let src = ed.read(cx).modes.source.clone().unwrap();
-                    src.update(cx, |v, cx| v.edit_history(false, None, cx));
+                    src.update(cx, |v, cx| v.edit_history(false, cx));
                     assert_eq!(ed.read(cx).note_text(), "base\n");
                 }
             }).unwrap();

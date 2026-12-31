@@ -195,7 +195,7 @@ impl Action {
                 _ => None,
             };
             // The source transaction notifies its parent editor.
-            window.defer(cx, move |window, cx| {
+            window.defer(cx, move |_, cx| {
                 src.update(cx, |view, cx| {
                     if let Some(format) = self.source_format() {
                         view.format(format, cx);
@@ -206,7 +206,7 @@ impl Action {
                         return;
                     }
                     match self {
-                        Undo | Redo => view.edit_history(matches!(self, Redo), Some(window), cx),
+                        Undo | Redo => view.edit_history(matches!(self, Redo), cx),
                         BlockStyle(kind) => {
                             view.markdown_key(|b| Some(markdown::structure(b, kind)), cx);
                         }

@@ -9,6 +9,7 @@
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 
+mod renames;
 mod reports;
 mod queue;
 mod queued_paths;
@@ -612,18 +613,15 @@ pub enum NamePromptKind {
     Rename { old_name: String, is_dir: bool },
 }
 
+/// The page a title was handed in on, and what an attempt before this one left.
 #[derive(Debug, Clone)]
 pub struct IndexRenameOrigin {
     pub editor_id: gpui::EntityId,
     pub(crate) request: crate::indexview::RenameRequest,
     pub folder: PathBuf,
     pub page: PathBuf,
-    pub scan: std::sync::Arc<marklore_core::index_list::IndexScan>,
-    pub entry: usize,
-    pub index_old_name: Option<String>,
     pub file_id: Option<treeops::FileIdentity>,
     pub undo_move_id: Option<u64>,
-    pub focus_line: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1497,7 +1495,7 @@ impl Shell {
             self.sync_dialog_modal_flag(false, window, cx);
             let answering = matches!(dlg, TreeDialog::AskLinks { .. });
             if let TreeDialog::AskLinks { pending: PendingLinkOp::Rename(_, Some(orig)), .. } = dlg {
-                self.fail_index_rename(orig, Some(t("已取消改名")), None, window, cx);
+                self.fail_index_rename(orig, Some(t("已取消改名")), crate::indexview::RenameEnd::Failed, window, cx);
             } else {
                 self.restore_focus_origin(window, cx);
             }
@@ -1684,12 +1682,19 @@ impl Shell {
     pub(crate) fn record_marklore_save(
         &mut self,
         path: &Path,
+        previous: &str,
         saved_text: &str,
+        over: Option<treeops::FileIdentity>,
         id: Option<treeops::FileIdentity>,
+        cx: &mut Context<Self>,
     ) {
+        if let (Some(before), Some(after)) = (&over, &id) {
+            renames::follow_save(self, before, after, cx);
+        }
         if let Some(batch) = self.tree_queue.last_move_mut()
-            && let Err(e) = batch.record_saved_draft_and_save(
+            && let Err(e) = batch.record_saved_and_save(
                 path,
+                Some(previous.as_bytes()),
                 saved_text.as_bytes(),
                 id,
                 &crate::backups_dir(),
@@ -2524,10 +2529,10 @@ impl Shell {
                 continue;
             }
             if let Some(ed) = tab.editor().cloned() {
-                let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
-                conflicts += applied.skipped_conflicts;
+                let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, crate::editor::PatchUndo::Page, cx));
+                conflicts += applied.skipped.len();
             } else if let Some((_, applied)) = tab.apply_lazy_draft_patch(patch) {
-                conflicts += applied.skipped_conflicts;
+                conflicts += applied.skipped.len();
                 lazy_changed |= !applied.applied_edits.is_empty();
             }
         }
@@ -2633,7 +2638,7 @@ impl Shell {
             mut pending_updates,
             mut updated_keys,
             mut lazy_changed,
-            mut applied_edits,
+            mut open_copies,
         } = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
         let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
             .disk_rewrites
@@ -2657,10 +2662,11 @@ impl Shell {
                 match queue::classify_rewritten_open_note(has_changes, patched_keys.contains(&key), saved_matches) {
                     queue::RewrittenOpenNoteAction::ReloadAndClearId => {
                         if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
-                            if ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, Some(before), text, cx)) {
+                            if ed_ent.update(cx, |ed, cx| queue::take_rewrite(ed, path, before, text, cx)) {
                                 self.disk.clear_conflict_and_reread(ed_id);
                             } else if ed_ent.read(cx).saved_text() != text {
                                 skipped_conflicts += 1;
+                                open_copies.extend(renames::untouched_copy(1, rewrite));
                             }
                         } else {
                             let expected = ed_ent.read(cx).written_text();
@@ -2681,19 +2687,14 @@ impl Shell {
                             let live_before = ed_ent.read(cx).page_text();
                             let patch = treeops::DraftPatch::from_texts(p.clone(), before_t.to_string(), after_t.to_string());
                             let applied = ed_ent.update(cx, |ed, cx| {
-                                let applied = ed.apply_draft_patch(&patch, cx);
+                                let applied = ed.apply_draft_patch(&patch, crate::editor::PatchUndo::Tree, cx);
                                 ed.mark_saved_external(after_t.to_string());
                                 cx.notify();
                                 applied
                             });
-                            skipped_conflicts += applied.skipped_conflicts;
+                            skipped_conflicts += applied.skipped.len();
                             self.disk.accept_text(ed_id);
-                            if !applied.applied_edits.is_empty() {
-                                applied_edits.insert(
-                                    key.clone(),
-                                    (live_before.clone(), applied.applied_edits.clone()),
-                                );
-                            }
+                            open_copies.push(treeops::OpenCopy::new(&patch, &applied));
                             if undo.is_some() && !applied.applied_edits.is_empty() && updated_keys.insert(key) {
                                 pending_updates.push(PendingDraftUndoUpdate { path: p.clone(), live_before, applied });
                             }
@@ -2701,13 +2702,18 @@ impl Shell {
                     }
                     queue::RewrittenOpenNoteAction::Skip => {
                         let after = rewrite.map(|(_, _, after)| after);
-                        skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                        let left = queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                        skipped_conflicts += left;
+                        open_copies.extend(renames::untouched_copy(left, rewrite));
                     }
                 }
             } else if rewritten_keys.contains(&key) {
                 // Something is being typed: the note keeps its text and the reader is told.
-                let after = disk_rewrite_map.get(&key).map(|(_, _, after)| *after);
-                skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                let rewrite = disk_rewrite_map.get(&key).copied();
+                let after = rewrite.map(|(_, _, after)| after);
+                let left = queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                skipped_conflicts += left;
+                open_copies.extend(renames::untouched_copy(left, rewrite));
             } else if let Some((path, text)) = reload
                 && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
             {
@@ -2727,12 +2733,23 @@ impl Shell {
             undo.is_some(),
             &mut updated_keys,
             &mut pending_updates,
+            &mut open_copies,
         );
         skipped_conflicts += lazy_conflicts;
         lazy_changed |= lazy_rw;
         if lazy_changed {
             self.schedule_session_save(cx);
             cx.notify();
+        }
+        // Open notes that had to take no edit hold what the rename asked for.
+        for path in outcome.rename.iter().flat_map(|e| std::iter::once(e.note_path()).chain(e.index_path())) {
+            let key = treeops::path_key(&path.to_string_lossy());
+            let open = |t: &crate::tabs::Tab| {
+                treeops::path_key(&t.path.to_string_lossy()) == key && t.in_memory_text(cx).is_some()
+            };
+            if !patched_keys.contains(&key) && !open_copies.iter().any(|c| c.path == path) && self.tabs.iter().any(open) {
+                open_copies.push(treeops::OpenCopy { path: path.to_path_buf(), left_out: Vec::new() });
+            }
         }
         self.relist_after_moves(&outcome.moves, &outcome.case_twins, cx);
         // Only drafts were to change and none did: the record from before stays, and goes back to
@@ -2754,7 +2771,7 @@ impl Shell {
             skipped_conflicts,
             recorded_move,
             deferred_undo,
-            applied_edits,
+            open_copies,
             failed: outcome.failed,
             unchecked: outcome.unchecked,
             notices: outcome.notices,
@@ -2812,35 +2829,22 @@ impl Shell {
         &mut self,
         editor_id: gpui::EntityId,
         request: crate::indexview::RenameRequest,
-        folder: &Path,
-        page: &Path,
-        scan: std::sync::Arc<marklore_core::index_list::IndexScan>,
-        entry: usize,
-        old_name: &str,
-        index_old_name: Option<String>,
-        file_id: Option<treeops::FileIdentity>,
-        undo_move_id: Option<u64>,
-        new_title: &str,
-        shown: &str,
-        focus_line: usize,
+        rename: &crate::indexview::Rename,
+        page: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.tree_root_for(folder).is_none() { return false; }
+        let Some(folder) = rename.path.parent().filter(|f| self.tree_root_for(f).is_some()) else { return false };
         let origin = IndexRenameOrigin {
             editor_id,
             request,
             folder: folder.to_path_buf(),
-            page: page.to_path_buf(),
-            scan,
-            entry,
-            index_old_name,
-            file_id,
-            undo_move_id,
-            focus_line,
+            page,
+            file_id: rename.file_id.clone(),
+            undo_move_id: rename.undo_move_id,
         };
         let job = TreeOpJob::plan_rename(
-            folder.join(old_name), new_title.to_string(), shown.to_string(), Some(origin), cx,
+            rename.path.clone(), rename.next.clone(), rename.shown.clone(), Some(origin), cx,
         );
         queue::enqueue_tree_op(self, job, window, cx);
         true
@@ -2893,25 +2897,8 @@ impl Shell {
             self.show_toast(t("没有可撤销的改名或移动"), false, cx);
             return false;
         };
-        self.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id, index_origin: None }, window, cx);
+        self.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id }, window, cx);
         true
-    }
-
-    pub(crate) fn undo_index_rename(
-        &mut self,
-        ed_id: gpui::EntityId,
-        pending: crate::indexview::PendingIndexRename,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.last_move_token() != Some(pending.move_id) {
-            return;
-        }
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::UndoLastMove { move_id: pending.move_id, index_origin: Some((ed_id, pending)) },
-            window,
-            cx,
-        );
     }
 
     /// An index create, recycle or restore changed what is at `path`: notes

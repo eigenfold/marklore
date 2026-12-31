@@ -1070,6 +1070,7 @@ pub(super) fn execute_library_move_with_io(
         draft_undos: draft_undos.clone(),
         links: update_links,
         anchors: Vec::new(),
+        earlier: None,
     };
     let prev_last_move = UndoBatch::save_ahead(last_move_path, Some(&pre_undo))?;
 
@@ -1082,6 +1083,7 @@ pub(super) fn execute_library_move_with_io(
         draft_undos: Vec::new(),
         links: update_links,
         anchors: Vec::new(),
+        earlier: None,
     };
     relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {})?;
 
@@ -1103,6 +1105,7 @@ pub(super) fn execute_library_move_with_io(
         draft_undos,
         links: update_links,
         anchors: Vec::new(),
+        earlier: None,
     });
     let notices = keep_last_move(last_move_path, true, undo.as_ref(), prev_last_move);
 
@@ -1381,6 +1384,8 @@ pub fn undo_last_move_recoverable(
     )
 }
 
+/// Undoes the steps of `batch`, the last one first. When an earlier step fails, what was undone
+/// stays undone: the outcome's `undo` then holds the steps left, and a notice says why.
 pub(super) fn undo_last_move_with_replacer(
     batch: &mut UndoBatch,
     drafts: &HashMap<String, String>,
@@ -1388,6 +1393,123 @@ pub(super) fn undo_last_move_with_replacer(
     mut write_disk_draft: impl FnMut(&Path, &[u8], Option<&FileIdentity>, &[u8]) -> Result<Option<FileIdentity>, String>,
     lookup_rewrite_identity: impl Fn(&File) -> std::io::Result<Option<FileIdentity>>,
 ) -> Result<(OpOutcome, Vec<String>), BatchError> {
+    let (mut all, mut skipped, mut restored) =
+        undo_step(batch, drafts, backups, &mut write_disk_draft, &lookup_rewrite_identity)?;
+    let mut rest = batch.earlier.take();
+    if rest.is_none() {
+        return Ok((all, skipped));
+    }
+    let mut drafts = drafts.clone();
+    let (mut moves, mut twins) = (all.moves.clone(), all.case_twins.clone());
+    let mut patches = all.draft_patches.clone();
+    while let Some(mut step) = rest {
+        for entry in &restored {
+            step.record_saved(
+                &entry.path,
+                Some(&entry.pre_undo_bytes),
+                &entry.undo_output_bytes,
+                entry.undo_output_id.clone(),
+                backups,
+            );
+        }
+        let moved: Vec<(String, String)> = moves
+            .iter()
+            .map(|(from, to)| (path_key(&from.to_string_lossy()), path_key(&to.to_string_lossy())))
+            .collect();
+        drafts = drafts.into_iter().map(|(key, text)| (path_key(&twins.moved_path(&key, &moved)), text)).collect();
+        for patch in patches {
+            drafts.insert(path_key(&patch.path.to_string_lossy()), patch.text);
+        }
+        match undo_step(&mut step, &drafts, backups, &mut write_disk_draft, &lookup_rewrite_identity) {
+            Ok((outcome, names, now_restored)) => {
+                (moves, twins) = (outcome.moves.clone(), outcome.case_twins.clone());
+                patches = outcome.draft_patches.clone();
+                restored = now_restored;
+                rest = step.earlier.take();
+                join_undone(&mut all, outcome);
+                for name in names {
+                    if !skipped.contains(&name) {
+                        skipped.push(name);
+                    }
+                }
+            }
+            Err(e) => {
+                all.notices.push(e.to_string());
+                if let BatchError::Incomplete { moves, case_twins, .. } = e {
+                    join_moves(&mut all, moves, &case_twins);
+                }
+                all.undo = Some(*step);
+                break;
+            }
+        }
+    }
+    Ok((all, skipped))
+}
+
+/// `moves`, done after those of `all`, joined so that each entry goes once from where it was
+/// before the first to where it is after the last. `twins`: read after `moves`.
+fn join_moves(all: &mut OpOutcome, moves: Vec<(PathBuf, PathBuf)>, twins: &CaseTwins) {
+    let strings = |moves: &[(PathBuf, PathBuf)]| -> Vec<(String, String)> {
+        moves.iter().map(|(from, to)| (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())).collect()
+    };
+    let later = strings(&moves);
+    let follow = |path: &mut PathBuf| *path = PathBuf::from(twins.moved_path(&path.to_string_lossy(), &later));
+    let earlier_back: Vec<(String, String)> = strings(&all.moves).into_iter().rev().map(|(from, to)| (to, from)).collect();
+    let mut joined = std::mem::take(&mut all.moves);
+    let went_on: Vec<PathBuf> = joined.iter().map(|(_, to)| to.clone()).collect();
+    joined.iter_mut().for_each(|(_, to)| follow(to));
+    for (from, to) in moves {
+        if !went_on.contains(&from) {
+            let first = PathBuf::from(all.case_twins.moved_path(&from.to_string_lossy(), &earlier_back));
+            joined.push((first, to));
+        }
+    }
+    joined.retain(|(from, to)| from != to);
+    all.case_twins = CaseTwins::read(joined.iter().map(|(from, _)| from));
+    all.moves = joined;
+    follow(&mut all.target_path);
+    all.rewritten_paths.iter_mut().for_each(&follow);
+    all.draft_patches.iter_mut().for_each(|patch| follow(&mut patch.path));
+    all.disk_rewrites.iter_mut().for_each(|(path, _, _)| follow(path));
+}
+
+/// `next`, undone right after what `all` holds, joined to it: one patch and one rewrite a file,
+/// from its text before the first to its text after the last.
+fn join_undone(all: &mut OpOutcome, next: OpOutcome) {
+    join_moves(all, next.moves, &next.case_twins);
+    if !next.target_path.as_os_str().is_empty() {
+        all.target_path = next.target_path;
+    }
+    for path in next.rewritten_paths {
+        if !all.rewritten_paths.contains(&path) {
+            all.rewritten_paths.push(path);
+        }
+    }
+    for patch in next.draft_patches {
+        match all.draft_patches.iter_mut().find(|p| p.path == patch.path) {
+            Some(first) => {
+                let base = std::mem::take(&mut first.base_text);
+                *first = DraftPatch::from_texts(patch.path, base, patch.text);
+            }
+            None => all.draft_patches.push(patch),
+        }
+    }
+    for (path, before, after) in next.disk_rewrites {
+        match all.disk_rewrites.iter_mut().find(|(p, _, _)| *p == path) {
+            Some(first) => first.2 = after,
+            None => all.disk_rewrites.push((path, before, after)),
+        }
+    }
+    all.notices.extend(next.notices);
+}
+
+fn undo_step(
+    batch: &mut UndoBatch,
+    drafts: &HashMap<String, String>,
+    backups: &Path,
+    write_disk_draft: &mut impl FnMut(&Path, &[u8], Option<&FileIdentity>, &[u8]) -> Result<Option<FileIdentity>, String>,
+    lookup_rewrite_identity: &impl Fn(&File) -> std::io::Result<Option<FileIdentity>>,
+) -> Result<(OpOutcome, Vec<String>, Vec<RestoredDiskEntry>), BatchError> {
     if !batch.writes.is_empty() || !batch.draft_undos.is_empty() {
         prepare_backups(backups)?;
     }
@@ -1524,12 +1646,12 @@ pub(super) fn undo_last_move_with_replacer(
                     DraftPatch::from_texts(now_path, dtext.clone(), before_text)
                 };
                 planned_draft_undos.push(PlannedDraftUndo::Draft(patch));
-            } else if let Some(patch) = plan_inverse_draft_patch(
-                &now_path,
-                dtext,
-                rec.after_backup.as_deref(),
-                &rec.inverse_edits,
-            ) {
+            } else if let Some(patch) = rec
+                .after_backup
+                .as_deref()
+                .and_then(|kept| library::read_text_capped(kept).ok())
+                .and_then(|after| plan_inverse_draft_patch(&now_path, dtext, after, &rec.backup, &rec.inverse_edits))
+            {
                 planned_draft_undos.push(PlannedDraftUndo::Draft(patch));
             } else {
                 return Err(tf!("无法撤销：“{name}”在改名后又有修改，未改动任何文件", name => name).into());
@@ -1616,27 +1738,37 @@ pub(super) fn undo_last_move_with_replacer(
                 }
                 continue;
             } else {
-                let Some(patch) = plan_inverse_draft_patch(
-                    &now_path,
-                    dtext,
-                    rec.after_backup.as_deref(),
-                    &rec.inverse_edits,
-                ) else {
+                let on_disk = read_file_with_identity(&now_path).ok();
+                let still_there = on_disk.as_ref().is_some_and(|(bytes, _)| backups::sha256_hex(bytes) == rec.after);
+                let after = match rec.after_backup.as_deref() {
+                    Some(kept) => library::read_text_capped(kept).ok(),
+                    None => on_disk.as_ref().filter(|_| still_there).and_then(|(bytes, _)| library::decode_note_bytes(bytes.clone()).ok()),
+                };
+                let Some(patch) = after
+                    .and_then(|after| plan_inverse_draft_patch(&now_path, dtext, after, &rec.backup, &rec.inverse_edits))
+                else {
                     let label = file_label(&now_path);
                     if !skipped_names.iter().any(|s| s == &label) {
                         skipped_names.push(label);
                     }
                     continue;
                 };
+                if !still_there && on_disk.is_some_and(|(_, id)| Some(&id) == rec.after_id.as_ref()) {
+                    // Saved from the open draft on top of a later step: that draft alone takes
+                    // this step back, and its next save brings it to the disk.
+                    draft_undo_draft_keys.insert(now_key);
+                    planned_draft_undos.push(PlannedDraftUndo::Draft(patch));
+                    continue;
+                }
                 Some(patch)
             }
         } else {
             None
         };
         let restored = if rec.after_id.is_none() {
-            restore_file_legacy(&now_path, rec, backups, &lookup_rewrite_identity)
+            restore_file_legacy(&now_path, rec, backups, lookup_rewrite_identity)
         } else {
-            let opened = open_rewrite_file_with(&now_path, &lookup_rewrite_identity);
+            let opened = open_rewrite_file_with(&now_path, lookup_rewrite_identity);
             restore_file_checked(&now_path, rec, backups, opened)
         };
         match restored {
@@ -1776,35 +1908,42 @@ pub(super) fn undo_last_move_with_replacer(
             unchecked: Vec::new(),
         },
         skipped_names,
+        restored_disk,
     ))
+}
+
+/// What takes a step back in the text it left, `after`: its recorded edits, or, for a file written
+/// as a whole, what tells that text from the backup.
+pub(super) fn reverse_patch(
+    path: &Path,
+    after: String,
+    before_backup: &Path,
+    inverse_edits: &[TextPatchEdit],
+) -> Option<DraftPatch> {
+    if inverse_edits.is_empty() {
+        let before = library::read_text_capped(before_backup).ok()?;
+        return Some(DraftPatch::from_texts(path.to_path_buf(), after, before));
+    }
+    let mut before = after.clone();
+    for e in inverse_edits.iter().rev() {
+        if before.get(e.start..e.end) != Some(e.old.as_str()) {
+            return None;
+        }
+        before.replace_range(e.start..e.end, &e.new);
+    }
+    Some(DraftPatch::from_edits(path.to_path_buf(), after, before, inverse_edits.to_vec()))
 }
 
 pub(super) fn plan_inverse_draft_patch(
     now_path: &Path,
     dtext: &str,
-    after_backup: Option<&Path>,
+    after: String,
+    before_backup: &Path,
     inverse_edits: &[TextPatchEdit],
 ) -> Option<DraftPatch> {
-    let ab_path = after_backup?;
-    if inverse_edits.is_empty() {
-        return None;
-    }
-    let after_base = library::read_text_capped(ab_path).ok()?;
-    let mut before_text = after_base.clone();
-    for e in inverse_edits.iter().rev() {
-        if before_text.get(e.start..e.end) != Some(e.old.as_str()) {
-            return None;
-        }
-        before_text.replace_range(e.start..e.end, &e.new);
-    }
-    let inv_patch = DraftPatch::from_edits(
-        now_path.to_path_buf(),
-        after_base,
-        before_text,
-        inverse_edits.to_vec(),
-    );
+    let inv_patch = reverse_patch(now_path, after, before_backup, inverse_edits)?;
     let applied = apply_draft_patch_preserving_edits(dtext, &inv_patch);
-    (applied.skipped_conflicts == 0 && !applied.applied_edits.is_empty()).then(|| {
+    (applied.skipped.is_empty() && !applied.applied_edits.is_empty()).then(|| {
         DraftPatch::from_edits(
             now_path.to_path_buf(),
             dtext.to_string(),

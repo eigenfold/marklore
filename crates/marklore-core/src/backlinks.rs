@@ -1002,6 +1002,7 @@ pub fn repair_create_note_with_undo(
         draft_undos: Vec::new(),
         links: false,
         anchors: Vec::new(),
+        earlier: None,
     };
     Ok((body, batch))
 }

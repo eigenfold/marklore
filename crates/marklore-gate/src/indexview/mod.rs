@@ -15,7 +15,7 @@ mod load;
 mod render;
 mod slots;
 mod title;
-pub(crate) use title::{RenameFollow, RenameRequest, TitleEditState};
+pub(crate) use title::{PageEdit, Rename, RenameEnd, RenameRequest, TitleEditState};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "shot"))]
@@ -573,20 +573,6 @@ pub(crate) struct IxDragState {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PendingIndexRename {
-    pub(crate) move_id: u64,
-    pub(crate) doc_rev: u64,
-    pub(crate) text: String,
-    pub(crate) line: usize,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct JustUndidIndexRename {
-    pub(crate) doc_rev: u64,
-    pub(crate) text: String,
-}
-
-#[derive(Clone, Debug)]
 pub(super) struct ClickedRowTarget {
     pub(super) ix_id: String,
     pub(super) entry_index: usize,
@@ -676,8 +662,6 @@ pub(crate) struct IndexViewState {
     pub(crate) focus_line_after: Option<usize>,
     pub(crate) new_page: Option<NewPageState>,
     pub(crate) last_edit_delta: Option<(u64, u64, index_list::TextChange)>,
-    pub(crate) pending_rename: Option<PendingIndexRename>,
-    pub(crate) just_undid_rename: Option<JustUndidIndexRename>,
     pub(crate) drag: Option<IxDragState>,
     /// The index's own rows that can be edited, by row id.
     pub(crate) row_bounds: HitMap<HashMap<String, PaintedRowBound>>,
@@ -762,8 +746,6 @@ impl IndexViewState {
             focus_line_after: None,
             new_page: None,
             last_edit_delta: None,
-            pending_rename: None,
-            just_undid_rename: None,
             drag: None,
             row_bounds: HitMap::default(),
             folder_task: None,
@@ -823,8 +805,6 @@ impl IndexViewState {
     pub(crate) fn on_document_replaced(&mut self) {
         self.close_relocate();
         self.last_edit_delta = None;
-        self.pending_rename = None;
-        self.just_undid_rename = None;
         // The rows on hand are the old document's: a scroll position to
         // restore waits for the new ones.
         self.mark_dirty();
@@ -1762,7 +1742,7 @@ impl Editor {
     ) {
         let (index_page_op, index_line, cur_line) =
             (snap.index_page_op.clone(), snap.index_line, self.index_focused_entry_line());
-        let before = self.is_index_view().then(|| self.written_text());
+        let before = self.title_edit().is_some().then(|| self.written_text());
         let keep_unlisted = self.has_unfinished_index_title();
         self.clear_image_on_history(cx);
         self.restore(snap, cx);
@@ -2705,34 +2685,6 @@ impl Editor {
         load::invalidate_index_from_changes(self, changes, cx);
     }
 
-    pub(crate) fn try_index_rename_history(
-        &mut self,
-        redo: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.index_view.is_none() || self.is_diff() {
-            return false;
-        }
-        if redo {
-            self.try_redo_index_rename_guard(cx)
-        } else {
-            self.try_undo_index_rename(window, cx)
-        }
-    }
-
-    pub(crate) fn try_undo_index_rename(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        actions::try_undo_index_rename(self, window, cx)
-    }
-
-    pub(crate) fn try_redo_index_rename_guard(&mut self, cx: &mut Context<Self>) -> bool {
-        actions::try_redo_index_rename_guard(self, cx)
-    }
-
     pub(crate) fn restore_index_snapshot(
         &mut self,
         raw_text: String,
@@ -2867,22 +2819,22 @@ impl Editor {
 
     pub(crate) fn reconcile_title_edit_after_replace(
         &mut self,
+        edit: PageEdit<'_>,
         keep_unlisted: bool,
         cx: &mut Context<Self>,
     ) {
-        actions::reconcile_title_edit_after_replace(self, keep_unlisted, cx);
+        actions::reconcile_title_edit_after_replace(self, edit, keep_unlisted, cx);
     }
 
     pub(crate) fn settle_index_rename(
         &mut self,
         request: &RenameRequest,
-        committed: bool,
+        end: RenameEnd,
         focus_field: bool,
-        follow: Option<RenameFollow<'_>>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        actions::settle_index_rename(self, request, committed, focus_field, follow, window, cx)
+        actions::settle_index_rename(self, request, end, focus_field, window, cx)
     }
 
     /// The title being typed whose entry is not in the list, for the place above the list.
