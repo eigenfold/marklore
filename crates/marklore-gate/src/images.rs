@@ -2710,10 +2710,6 @@ impl ImageStore {
     pub(crate) fn test_committed_bytes(&self) -> usize {
         self.cache.borrow().anim_budget.committed()
     }
-
-    pub(crate) fn test_decoded_bytes(&self) -> usize {
-        self.cache.borrow().decoded_bytes()
-    }
 }
 
 #[cfg(test)]
