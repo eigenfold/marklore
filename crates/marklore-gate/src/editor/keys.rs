@@ -1029,6 +1029,7 @@ impl Editor {
     fn page_scroll(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_ctx_menu(true, window, cx);
         self.dismiss_link_tooltip(false, cx);
+        self.end_navigation_before_scroll();
         self.note_manual_scroll(cx);
         let view = f32::from(self.list.viewport_bounds().size.height);
         if view <= 0.0 {

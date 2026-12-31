@@ -807,7 +807,7 @@ impl Render for TreeListView {
                         pointer_scroll.set(Some(window.mouse_position()));
                     }
                     if let Some(shell) = scroll_shell.upgrade() {
-                        shell.update(cx, |s, cx| s.on_sidebar_tree_scrolled(cx));
+                        shell.update(cx, |s, cx| s.on_sidebar_list_scrolled(cx));
                     }
                 })),
             ))

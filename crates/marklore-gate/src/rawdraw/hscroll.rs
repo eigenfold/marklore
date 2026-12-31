@@ -253,6 +253,13 @@ pub(crate) fn h_thumb_metrics(
     Some((travel * f, thumb_w))
 }
 
+/// The bar puts its box at `left`; that `page` moved is told as after a wheel.
+fn drag_sideways(handle: &ScrollHandle, left: Pixels, page: gpui::EntityId, cx: &mut App) {
+    if crate::smooth_scroll::place_sideways(handle, f32::from(left)) {
+        crate::smooth_scroll::note_view_scroll(page, cx);
+    }
+}
+
 #[derive(IntoElement)]
 pub(crate) struct HScrollbar {
     pub id: ElementId,
@@ -331,6 +338,7 @@ impl RenderOnce for HScrollbar {
                 let Some((thumb_rect, max_x, view, hitbox)) = prepaint else {
                     return;
                 };
+                let page = window.current_view();
                 window.set_cursor_style(gpui::CursorStyle::Arrow, &hitbox);
                 let st = drag.get();
                 let hovered = hitbox.is_hovered(window) && {
@@ -364,14 +372,13 @@ impl RenderOnce for HScrollbar {
                             window.refresh();
                         } else {
                             let step = view * PAGE_FRACTION;
-                            let mut off = handle.offset();
-                            let next_x = if ev.position.x < thumb_rect.left() {
-                                off.x + step
+                            let left = -handle.offset().x;
+                            let next = if ev.position.x < thumb_rect.left() {
+                                left - step
                             } else {
-                                off.x - step
+                                left + step
                             };
-                            off.x = next_x.clamp(-max_x, px(0.0));
-                            handle.set_offset(off);
+                            drag_sideways(&handle, next.clamp(px(0.0), max_x), page, cx);
                             window.refresh();
                         }
                     }
@@ -391,9 +398,7 @@ impl RenderOnce for HScrollbar {
                                     (bounds.size.width - px(sizes.inset * 2.0) - thumb_w).max(px(1.0));
                                 let f = ((ev.position.x - dx - bounds.left() - px(sizes.inset)) / travel)
                                     .clamp(0.0, 1.0);
-                                let mut off = handle.offset();
-                                off.x = -(max_x * f);
-                                handle.set_offset(off);
+                                drag_sideways(&handle, max_x * f, page, cx);
                                 window.refresh();
                             } else {
                                 drag.set(HScrollDrag { grab: None, ..st });
@@ -455,16 +460,8 @@ impl RenderOnce for TableScrollFrame {
             .read(cx)
             .clone();
 
-        let viewport = div()
-            .id(scroll_id.clone())
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .overflow_x_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&handle)
-            .child(inner);
+        let viewport = div().id(scroll_id.clone()).w_full().flex().flex_col();
+        let viewport = crate::smooth_scroll::scroll_sideways(viewport, &handle).child(inner);
 
         let bar = HScrollbar {
             id: (scroll_id, "hscroll").into(),
