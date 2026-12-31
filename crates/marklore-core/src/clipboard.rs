@@ -109,6 +109,14 @@ pub(crate) fn inline_ref_links_in_block(block: &mut Block, defs: &Arc<RefDefs>) 
     if defs.is_empty() {
         return false;
     }
+    let table_updated = match &*block {
+        Block::Raw { source, kind: RawKind::Table, .. } => crate::cell::inline_table_ref_links(source, defs),
+        _ => None,
+    };
+    if let Some(updated) = table_updated {
+        block.replace_raw_source(None, &updated);
+        return true;
+    }
     match block {
         Block::Paragraph(inl) | Block::Heading { content: inl, .. } => inline_ref_links(inl, defs),
         Block::List { items, .. } => {
@@ -141,14 +149,6 @@ pub(crate) fn inline_ref_links_in_block(block: &mut Block, defs: &Arc<RefDefs>) 
                 }
             }
             changed
-        }
-        Block::Raw { source, kind: RawKind::Table, .. } => {
-            if let Some(updated) = crate::cell::inline_table_ref_links(source, defs) {
-                *source = updated;
-                true
-            } else {
-                false
-            }
         }
         _ => false,
     }
@@ -2064,8 +2064,7 @@ impl Document {
         }
         let cells = self.cell_trees.get(&original).unwrap_or(&generated.cells);
         let cells = (cells != &carried.cells).then(|| cells.clone());
-        let Block::Raw { source, .. } = self.node_mut(path)? else { return None };
-        *source = written.clone();
+        self.node_mut(path)?.replace_raw_source(None, &written)?;
         if let Some(cells) = cells {
             self.cell_trees.insert(written.clone(), cells);
         } else {

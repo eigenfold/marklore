@@ -6,6 +6,111 @@ use std::hash::Hash;
 /// GPU texture dimension ceiling shared by image decodes, SVG rasters, and diagrams.
 pub(crate) const MAX_GPU_TEXTURE_DIM: u32 = 4096;
 
+/// The frames a cache was drawn in, and the screens they showed.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameClock {
+    frame: u64,
+    /// Grows whenever a frame shows another screen than the one before.
+    screen: u64,
+    signature: Option<u64>,
+}
+
+impl FrameClock {
+    fn new() -> Self {
+        Self { frame: 1, screen: 0, signature: None }
+    }
+
+    fn advance(&mut self, signature: u64) {
+        self.frame = self.frame.saturating_add(1);
+        if self.signature.is_some_and(|last| last != signature) {
+            self.screen = self.screen.saturating_add(1);
+        }
+        self.signature = Some(signature);
+    }
+
+    pub(crate) fn current(self) -> u64 {
+        self.frame
+    }
+
+    /// Whether what was drawn in `frame` (0: never) is on the screen: drawn in
+    /// the current frame or the one before.
+    pub(crate) fn is_pinned(self, frame: u64) -> bool {
+        frame > 0 && self.frame.saturating_sub(frame) <= 1
+    }
+}
+
+/// What a cache dropped for the screen now shown. Asking for it again on that
+/// screen is a fault of the cache: test builds count it, script runs stop.
+/// Release builds keep nothing.
+pub(crate) struct Evictions<K> {
+    #[cfg(any(feature = "shot", test))]
+    at: HashMap<K, FrameClock>,
+    #[cfg(any(feature = "shot", test))]
+    repeated: u64,
+    #[cfg(not(any(feature = "shot", test)))]
+    _key: std::marker::PhantomData<K>,
+}
+
+impl<K: Eq + Hash> Evictions<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(any(feature = "shot", test))]
+            at: HashMap::new(),
+            #[cfg(any(feature = "shot", test))]
+            repeated: 0,
+            #[cfg(not(any(feature = "shot", test)))]
+            _key: std::marker::PhantomData,
+        }
+    }
+
+    /// Forgets what was dropped for earlier screens.
+    pub(crate) fn prune(&mut self, _frames: FrameClock) {
+        #[cfg(any(feature = "shot", test))]
+        self.at.retain(|_, dropped| dropped.screen == _frames.screen);
+    }
+
+    pub(crate) fn record(&mut self, _key: &K, _frames: FrameClock)
+    where
+        K: Clone,
+    {
+        #[cfg(any(feature = "shot", test))]
+        self.at.insert(_key.clone(), _frames);
+    }
+
+    pub(crate) fn forget(&mut self, _key: &K) {
+        #[cfg(any(feature = "shot", test))]
+        self.at.remove(_key);
+    }
+
+    pub(crate) fn note_miss(&mut self, _key: &K, _frames: FrameClock, _label: &str) {
+        #[cfg(any(feature = "shot", test))]
+        if let Some(dropped) = self.at.remove(_key)
+            && dropped.screen == _frames.screen
+        {
+            self.repeated += 1;
+            #[cfg(all(feature = "shot", not(test)))]
+            {
+                let msg = format!(
+                    "cache thrash in {_label}: evicted on-screen entry re-requested (frame={}, evict_frame={}, screen={})",
+                    _frames.frame, dropped.frame, _frames.screen
+                );
+                crate::log(&msg);
+                assert!(false, "{msg}");
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        #[cfg(any(feature = "shot", test))]
+        self.at.clear();
+    }
+
+    #[cfg(any(feature = "shot", test))]
+    pub(crate) fn repeated(&self) -> u64 {
+        self.repeated
+    }
+}
+
 struct Bitmap<B> {
     image: B,
     bytes: usize,
@@ -19,13 +124,9 @@ pub(crate) struct RasterCache<P, S, B> {
     clock: u64,
     bytes: usize,
     budget: usize,
-    paint_frame: u64,
-    screen_epoch: u64,
+    frames: FrameClock,
     budget_exceeded_logged: bool,
-    #[cfg(any(feature = "shot", test))]
-    evicted_at: HashMap<(P, S), (u64, u64)>,
-    #[cfg(any(feature = "shot", test))]
-    thrash: u64,
+    evictions: Evictions<(P, S)>,
 }
 
 impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
@@ -35,13 +136,9 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
             clock: 0,
             bytes: 0,
             budget,
-            paint_frame: 1,
-            screen_epoch: 0,
+            frames: FrameClock::new(),
             budget_exceeded_logged: false,
-            #[cfg(any(feature = "shot", test))]
-            evicted_at: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            thrash: 0,
+            evictions: Evictions::new(),
         }
     }
 
@@ -49,19 +146,15 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         self.bytes
     }
 
-    pub(crate) fn begin_frame(&mut self, screen_epoch: u64) {
-        self.paint_frame = self.paint_frame.saturating_add(1);
-        self.screen_epoch = screen_epoch;
-        #[cfg(any(feature = "shot", test))]
-        {
-            let frame = self.paint_frame;
-            self.evicted_at
-                .retain(|_, &mut (ef, ep)| ef == frame || ep == screen_epoch);
-        }
+    /// Starts a frame that shows the screen `signature` stands for.
+    pub(crate) fn begin_frame(&mut self, signature: u64) {
+        self.frames.advance(signature);
+        self.evictions.prune(self.frames);
     }
 
-    pub(crate) fn is_pinned_frame(&self, frame: u64) -> bool {
-        frame > 0 && self.paint_frame.saturating_sub(frame) <= 1
+    /// The clock of this cache, and of whatever else its owner keeps by frame.
+    pub(crate) fn frames(&self) -> FrameClock {
+        self.frames
     }
 
     pub(crate) fn has_picture(&self, picture: &P) -> bool {
@@ -73,7 +166,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
             self.clock += 1;
             bitmap.used = self.clock;
             bitmap.painted = true;
-            bitmap.painted_frame = self.paint_frame;
+            bitmap.painted_frame = self.frames.current();
         }
     }
 
@@ -82,7 +175,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         self.clock += 1;
         bitmap.used = self.clock;
         bitmap.painted = true;
-        bitmap.painted_frame = self.paint_frame;
+        bitmap.painted_frame = self.frames.current();
         Some(bitmap.image.clone())
     }
 
@@ -95,7 +188,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         self.clock += 1;
         bitmap.used = self.clock;
         bitmap.painted = true;
-        bitmap.painted_frame = self.paint_frame;
+        bitmap.painted_frame = self.frames.current();
         Some(bitmap.image.clone())
     }
 
@@ -105,7 +198,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         S: Clone,
     {
         #[cfg(any(feature = "shot", test))]
-        self.evicted_at.remove(&(picture.clone(), size.clone()));
+        self.evictions.forget(&(picture.clone(), size.clone()));
         // A completed raster can stand in immediately. A bitmap actually
         // painted more recently still takes precedence until this one is used.
         let variants = self.pictures.entry(picture).or_default();
@@ -125,30 +218,17 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
     }
 
     #[cfg(any(feature = "shot", test))]
-    pub(crate) fn note_miss(&mut self, picture: &P, size: &S, _label: &str)
+    pub(crate) fn note_miss(&mut self, picture: &P, size: &S, label: &str)
     where
         P: Clone,
         S: Clone,
     {
-        if let Some((evict_frame, evict_epoch)) = self.evicted_at.remove(&(picture.clone(), size.clone()))
-            && (evict_frame == self.paint_frame || evict_epoch == self.screen_epoch)
-        {
-            self.thrash += 1;
-            #[cfg(all(feature = "shot", not(test)))]
-            {
-                let msg = format!(
-                    "cache thrash in {_label}: evicted on-screen bitmap re-requested (frame={}, evict_frame={evict_frame}, epoch={evict_epoch})",
-                    self.paint_frame
-                );
-                crate::log(&msg);
-                assert!(false, "{msg}");
-            }
-        }
+        self.evictions.note_miss(&(picture.clone(), size.clone()), self.frames, label);
     }
 
     #[cfg(any(feature = "shot", test))]
     pub(crate) fn thrash_count(&self) -> u64 {
-        self.thrash
+        self.evictions.repeated()
     }
 
     pub(crate) fn trim(
@@ -161,6 +241,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         P: Clone,
         S: Clone,
     {
+        let frames = self.frames;
         while self.bytes > self.budget {
             let victim = self
                 .pictures
@@ -170,20 +251,19 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
                     variants.iter().map(move |(size, bitmap)| (picture, size, bitmap))
                 })
                 .filter(|(picture, size, bitmap)| {
-                    keep != Some((picture, size)) && !self.is_pinned_frame(bitmap.painted_frame)
+                    keep != Some((picture, size)) && !frames.is_pinned(bitmap.painted_frame)
                 })
                 .min_by_key(|(_, _, bitmap)| bitmap.used)
                 .map(|(picture, size, _)| (picture.clone(), size.clone()));
-            let Some((picture, size)) = victim else { break };
-            let variants = self.pictures.get_mut(&picture).unwrap();
-            let bitmap = variants.remove(&size).unwrap();
+            let Some(victim) = victim else { break };
+            let (picture, size) = &victim;
+            let variants = self.pictures.get_mut(picture).unwrap();
+            let bitmap = variants.remove(size).unwrap();
             self.bytes -= bitmap.bytes;
             if variants.is_empty() {
-                self.pictures.remove(&picture);
+                self.pictures.remove(picture);
             }
-            #[cfg(any(feature = "shot", test))]
-            self.evicted_at
-                .insert((picture.clone(), size.clone()), (self.paint_frame, self.screen_epoch));
+            self.evictions.record(&victim, frames);
             drop_image(bitmap.image);
         }
         if self.bytes > self.budget {
@@ -215,8 +295,7 @@ impl<P: Eq + Hash, S: Eq + Hash, B: Clone> RasterCache<P, S, B> {
         }
         self.bytes = 0;
         self.budget_exceeded_logged = false;
-        #[cfg(any(feature = "shot", test))]
-        self.evicted_at.clear();
+        self.evictions.clear();
     }
 }
 
@@ -420,11 +499,11 @@ mod tests {
         cache.begin_frame(10);
         cache.insert(99, 100, "pin", 4);
         cache.mark_painted(&99, &100);
-        // Now frame 2 was 2 frames ago -> entry 1 is evicted on screen_epoch 10.
+        // Now frame 2 was 2 frames ago -> entry 1 is evicted on screen 10.
         cache.trim("test", None, |_| false, |_| {});
         assert!(!cache.has_picture(&1));
 
-        // Re-requesting on the same screen_epoch counts as thrash.
+        // Re-requesting on the same screen counts as thrash.
         cache.note_miss(&1, &100, "test");
         assert_eq!(cache.thrash_count(), 1);
 

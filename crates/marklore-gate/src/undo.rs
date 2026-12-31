@@ -426,9 +426,7 @@ impl UndoLog {
             };
             if matches_old {
                 let entry = sb.make_owned_mut(doc);
-                if let Block::Raw { source, .. } = &mut entry.block {
-                    *source = new_fm.to_string();
-                }
+                entry.block.replace_raw_source(None, new_fm);
             }
         }
     }

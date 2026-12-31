@@ -11,7 +11,7 @@ use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
 use marklore_core::{
     Block, Document, Entry, RawKind, backlinks, breadcrumb, codeblock, export, export_multi,
-    images, index_list, library, rawview, treeops,
+    footnotes, htmltarget, images, index_list, library, rawview, slug, treeops,
 };
 
 fn no_twins() -> CaseTwins {
@@ -245,9 +245,10 @@ fn index_children() {
         let index = format!("- [x]({href})\n");
         fs::write(dir.join("_目录.md"), &index).unwrap();
         // Moving an entry with what is under it, and removing it.
+        let child_names = index_list::FolderNames::new(children.iter().copied());
         for name in children {
-            assert_eq!(treeops::remove_entry(&index, name).is_some(), name == child, "{href}: {name}");
-            assert_eq!(!treeops::subtree_of(&index, name).is_empty(), name == child, "{href}: {name}");
+            assert_eq!(treeops::remove_entry_in(&index, &child_names, name).is_some(), name == child, "{href}: {name}");
+            assert_eq!(!treeops::subtree_in(&index_list::scan_index(&index), &child_names, name).is_empty(), name == child, "{href}: {name}");
         }
         // The child an entry names comes first; else the folder `aa` does.
         let first = if child.is_empty() { "aa" } else { child };
@@ -391,6 +392,8 @@ fn index_entries() {
         for entry in &scan.entries {
             assert_eq!(entry.parent, above(entry.index).first().copied(), "{what}: {}", entry.title);
         }
+        let entry_names: Vec<&str> = want.iter().filter(|e| !e.1.is_empty()).map(|e| e.1).collect();
+        let entry_folder = index_list::FolderNames::new(entry_names.iter().copied());
         // Moving an entry with what is under it.
         for i in (0..want.len()).filter(named) {
             let under = (i..want.len()).filter(|&k| k == i || above(k).contains(&i)).filter(named);
@@ -401,7 +404,7 @@ fn index_entries() {
                     parent: above(k).into_iter().filter(|_| k != i).find(named).map(|up| want[up].1.to_string()),
                 })
                 .collect();
-            assert_eq!(treeops::subtree_of(text, want[i].1), under, "{what}: {}", want[i].2);
+            assert_eq!(treeops::subtree_in(&scan, &entry_folder, want[i].1), under, "{what}: {}", want[i].2);
         }
         // A new address leaves everything else as it is.
         for i in 0..want.len() {
@@ -489,13 +492,13 @@ fn index_entries() {
             exp[i].1 = "renamed-target.md".to_string();
             exp[i].2 = "Renamed".to_string();
             assert_eq!(r_names, exp, "rename {what}: {renamed}");
-            let by_name = treeops::remove_entry(text, target)
-                .unwrap_or_else(|| panic!("treeops::remove_entry {what} ({target}) returned None"));
-            let exact_idx = index_list::FolderNames::default().entry_of(&scan.entries, target).unwrap();
+            let by_name = treeops::remove_entry_in(text, &entry_folder, target)
+                .unwrap_or_else(|| panic!("treeops::remove_entry_in {what} ({target}) returned None"));
+            let exact_idx = entry_folder.entry_of(&scan.entries, target).unwrap();
             assert_eq!(
                 by_name,
                 index_list::remove_entry(text, exact_idx).unwrap().text,
-                "treeops::remove_entry bytes {what} ({target})"
+                "treeops::remove_entry_in bytes {what} ({target})"
             );
         }
         // The check for missing notes.
@@ -551,9 +554,11 @@ fn whole_index_edits() {
     let dir = fresh("index-edits");
     let root = dir.join("lib");
     fs::create_dir(&root).unwrap();
-    for name in ["a.md", "b.md", "c.md", "d.md", "new.md"] {
+    let edit_files = ["a.md", "b.md", "c.md", "d.md", "new.md"];
+    for name in edit_files {
         fs::write(root.join(name), "").unwrap();
     }
+    let edit_folder = index_list::FolderNames::new(edit_files.iter().copied());
     for row in rows(include_str!("fixtures/rules/index-edits.tsv")) {
         let [before, name, action, after, outline] = row[..] else { panic!("{row:?}") };
         for eol in ["\n", "\r\n"] {
@@ -562,7 +567,7 @@ fn whole_index_edits() {
                 let text = page(before);
                 let want = page(after);
                 let scan = index_list::scan_index(&text);
-                let at = |n| index_list::FolderNames::default().entry_of(&scan.entries, n).unwrap();
+                let at = |n| edit_folder.entry_of(&scan.entries, n).unwrap();
                 let i = at(name);
                 use index_list::Place;
                 let edit = match action {
@@ -592,8 +597,8 @@ fn whole_index_edits() {
                 let tree = match action {
                     "title" => treeops::rename_in_index(&text, &root, name, name, &no_twins(), Some("New")),
                     "address" => treeops::rename_in_index(&text, &root, name, "new.md", &no_twins(), Some("A")),
-                    "remove" => treeops::remove_entry(&text, name),
-                    "insert" => treeops::insert_entry(&text, "new.md", false, Some("New"), Some(name)),
+                    "remove" => treeops::remove_entry_in(&text, &edit_folder, name),
+                    "insert" => treeops::insert_entry_in(&text, &edit_folder, "new.md", false, Some("New"), Some(name)),
                     _ => {
                         let op = match action {
                             "in" => treeops::IndexEdit::Indent,
@@ -620,14 +625,16 @@ fn index_moves() {
     let dir = fresh("rule-index-moves");
     let (root, backups) = (dir.join("lib"), dir.join("backups"));
     fs::create_dir(&root).unwrap();
-    for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
+    let move_files = ["a.md", "b.md", "c.md", "d.md", "e.md"];
+    for name in move_files {
         fs::write(root.join(name), "x\n").unwrap();
     }
+    let move_folder = index_list::FolderNames::new(move_files.iter().copied());
     for row in rows(table) {
         let [text, name, how, other, after, outline] = row[..] else { panic!("{row:?}") };
         let (text, after) = (&written(text), written(after));
         let entries = index_list::scan_index(text).entries;
-        let at = |name| index_list::FolderNames::default().entry_of(&entries, name).unwrap();
+        let at = |name| move_folder.entry_of(&entries, name).unwrap();
         let i = at(name);
         let (page, tree) = match how {
             "up" => (index_list::shift_entry(text, i, -1), treeops::IndexEdit::Shift { up: true }),
@@ -781,6 +788,38 @@ fn a_move_leaves_the_links_to_a_name_in_other_letter_case() {
     assert_eq!(moved.unwrap().moves, [(dir.join("A.md"), done.join("A.md"))]);
     let two = if sensitive { "a.md" } else { "Done/A.md" };
     assert_eq!(fs::read_to_string(&main).unwrap(), format!("[one](Done/A.md) [two]({two})\n"));
+}
+
+#[test]
+fn ambiguous_and_unreadable_folder_names_never_match_or_rewrite() {
+    let names = index_list::FolderNames::new(["A.md", "a.md", "B.md"]);
+    let page = "- [甲](A.md)\n  - [B](B.md)\n- [待定](a.MD)\n";
+    let scan = index_list::scan_index(page);
+    assert_eq!(names.entry_of(&scan.entries, "A.md"), Some(0));
+    assert_eq!(names.entry_of(&scan.entries, "a.md"), None);
+    assert_eq!(names.entry_of(&scan.entries, "a.MD"), None);
+    assert_eq!(names.entry_of(&scan.entries, "missing.md"), None);
+    assert_eq!(
+        treeops::subtree_in(&scan, &names, "A.md"),
+        vec![
+            treeops::SubtreeItem { name: "A.md".into(), title: "甲".into(), parent: None },
+            treeops::SubtreeItem { name: "B.md".into(), title: "B".into(), parent: Some("A.md".into()) },
+        ]
+    );
+    let lib = Path::new("/lib");
+    let twins = no_twins().with(lib, "a.md");
+    let renamed = treeops::rename_in_index(page, lib, "A.md", "C.md", &twins, Some("丙")).unwrap();
+    assert_eq!(renamed, "- [丙](C.md)\n  - [B](B.md)\n- [待定](a.MD)\n");
+    let steps = [("/lib/A.md".to_string(), "/lib/Sub/A.md".to_string())];
+    let rewritten = treeops::rewrite_links("[甲](A.md) [乙](a.md) [待定](a.MD)", "/lib/main.md", "/lib/main.md", &steps, &twins, &[]);
+    assert_eq!(rewritten.text, "[甲](Sub/A.md) [乙](a.md) [待定](a.MD)");
+    assert_eq!(rewritten.count, 1);
+
+    let unread = index_list::FolderNames::unreadable();
+    assert_eq!(unread.entry_of(&scan.entries, "A.md"), None);
+    assert_eq!(treeops::insert_entry_in(page, &unread, "New.md", false, None, None), None);
+    assert_eq!(treeops::remove_entry_in(page, &unread, "A.md"), None);
+    assert!(treeops::subtree_in(&scan, &unread, "A.md").is_empty());
 }
 
 /// A note that mixes the three line ends, with links to `note`.
@@ -1470,9 +1509,10 @@ fn html_anchors() {
     let (mut notes, mut links) = (Vec::new(), Vec::new());
     // The note, the name a link uses, the `id` of the exported element.
     let mut targets: Vec<(usize, String, String)> = Vec::new();
+    let mut old_targets: Vec<(usize, String, String)> = Vec::new();
     let mut none: Vec<(usize, String)> = Vec::new();
     for (ix, row) in rows(include_str!("fixtures/rules/html-anchors.tsv")).enumerate() {
-        let [what, md, line, wanted, no, preview] = row[..] else { panic!("{row:?}") };
+        let [what, md, line, wanted, no, preview, old] = row[..] else { panic!("{row:?}") };
         let (md, line) = (written(md), line.parse::<usize>().unwrap());
         let wanted: Vec<(&str, &str)> = wanted
             .split(' ')
@@ -1509,10 +1549,24 @@ fn html_anchors() {
             );
             none.push((ix, no.to_string()));
         }
+        if old != "-" {
+            assert!(!taken.contains(old), "{what}: old {old} is taken");
+            assert_eq!(placed(old), None, "{what}: old {old} listed as primary");
+            let id = places.by_old_name(old).expect("old name resolves").id.clone();
+            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            old_targets.push((ix, old.to_string(), id.clone()));
+            links.push(format!("[ol{}](r{ix}.md#{enc})", old_targets.len() - 1));
+        }
         // A note's own links, in its own page.
         let own: String = wanted.iter().map(|(name, _)| format!(" [to {name}](#{name})")).collect();
+        let own_old = if old != "-" {
+            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            format!(" [to-old](#{enc})")
+        } else {
+            String::new()
+        };
         let html = export::export_html_document(
-            &format!("{md}\n\nlinks{own}\n"),
+            &format!("{md}\n\nlinks{own}{own_old}\n"),
             &export::ExportOptions { name: "main.md".into(), ..Default::default() },
             &mut export::PlainFormulaRenderer,
             &export::NoopHighlighter,
@@ -1524,6 +1578,13 @@ fn html_anchors() {
             assert!(
                 html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to {name}</a>")),
                 "{what}: link to {name} in {html}"
+            );
+        }
+        if old != "-" {
+            let id = places.by_old_name(old).unwrap().id.as_str();
+            assert!(
+                html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to-old</a>")),
+                "{what}: old link {old} in {html}"
             );
         }
         let path = src_dir.join(format!("r{ix}.md"));
@@ -1561,6 +1622,10 @@ fn html_anchors() {
         assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "one page: id {id} in {html}");
         assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">l{n}</a>")), "one page: r{ix}#{name} in {html}");
     }
+    for (n, (ix, old, id)) in old_targets.iter().enumerate() {
+        let id = format!("n{}-{id}", ix + 1);
+        assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">ol{n}</a>")), "one page: r{ix}#{old} in {html}");
+    }
     for (ix, no) in &none {
         assert!(!html.contains(&format!(" id=\"n{}-{no}\"", ix + 1)), "one page: r{ix}#{no} in {html}");
     }
@@ -1588,6 +1653,59 @@ fn html_anchors() {
             links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">l{n}</a>")),
             "folder: r{ix}#{name} in {links_html}"
         );
+    }
+    for (n, (ix, old, id)) in old_targets.iter().enumerate() {
+        assert!(
+            links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">ol{n}</a>")),
+            "folder: r{ix}#{old} in {links_html}"
+        );
+    }
+}
+
+#[test]
+fn html_places_table() {
+    let format_path = |p: &marklore_core::edit::TextPath| -> String {
+        if p.steps.is_empty() {
+            return p.block.to_string();
+        }
+        let steps: Vec<String> = p
+            .steps
+            .iter()
+            .map(|s| format!("{s:?}").replace(' ', ""))
+            .collect();
+        format!("{}/{}", p.block, steps.join("/"))
+    };
+    for row in rows(include_str!("fixtures/rules/html-places.tsv")) {
+        let [what, md_raw, target, want_path, entries_raw] = row[..] else {
+            panic!("{row:?}");
+        };
+        let md = written(md_raw);
+        let doc = Document::open(&md);
+        let headings = slug::HeadingTable::from_doc(&doc);
+        let fn_index = footnotes::FootnoteIndex::build(&doc);
+        let places = htmltarget::HtmlTargets::of_with_footnotes(&doc, &fn_index);
+        let found = match places.spot(&headings, target) {
+            Some(htmltarget::Spot::Element(p)) => format_path(&p.path),
+            other => panic!("{what}: expected element {target}, got {other:?}"),
+        };
+        assert_eq!(found, want_path, "{what}: window path");
+        let lines = htmltarget::TargetLines::of_with(&doc, &md, &headings, &fn_index);
+        let got: Vec<String> = lines
+            .targets
+            .iter()
+            .flat_map(|t| {
+                t.target.names().map(|name| {
+                    format!(
+                        "{name}@{}|{}|{}",
+                        t.line,
+                        t.heading.as_deref().unwrap_or(""),
+                        t.label
+                    )
+                })
+            })
+            .collect();
+        let want: Vec<&str> = entries_raw.split(';').collect();
+        assert_eq!(got, want, "{what}: target lines");
     }
 }
 

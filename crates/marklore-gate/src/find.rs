@@ -1768,7 +1768,7 @@ impl Editor {
         let has_query = !input.read(cx).text.is_empty();
         if has_query {
             self.refresh_find(true, cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
         } else if let Some(f) = &mut self.find {
             f.navigated = false;
         }
@@ -1808,7 +1808,7 @@ impl Editor {
         window.focus(&focus, cx);
         if !query.is_empty() {
             self.refresh_find(true, cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
         }
         self.notify_source_view(cx);
         cx.notify();
@@ -2016,7 +2016,7 @@ impl Editor {
         let vis_blocks = incremental::visible_find_blocks(self);
         if vis_blocks.len() >= self.doc.blocks.len() {
             let (changed, _) = self.refresh_find_inner(true, &vis_blocks, cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
             self.notify_find_bar(cx);
             if !changed.is_empty() || self.has_pending_reveal() {
                 cx.notify();
@@ -2050,6 +2050,7 @@ impl Editor {
             cx.notify();
         }
 
+        let find_nav_gen = self.note_find_navigation();
         let wait_ms = incremental::debounce_ms_for_query(&query);
         let weak = cx.weak_entity();
         let any_win = window.window_handle();
@@ -2069,9 +2070,10 @@ impl Editor {
                     let vis_now = incremental::visible_find_blocks(ed);
                     let (changed, cur_after) = ed.refresh_find_inner(true, &vis_now, cx);
                     let cur_changed = cur_after != prev_cur;
-                    let needs_scroll = cur_changed || !ed.current_match_is_drawn();
+                    let may_scroll = ed.is_nav_gen(find_nav_gen);
+                    let needs_scroll = may_scroll && (cur_changed || !ed.current_match_is_drawn());
                     if needs_scroll {
-                        ed.scroll_to_current_match(window);
+                        ed.scroll_to_current_match(window, cx);
                     }
                     ed.notify_find_bar(cx);
                     if !changed.is_empty() || needs_scroll {
@@ -2123,7 +2125,7 @@ impl Editor {
             if win.start == 0 && win.end == text.len() {
                 drop(text);
                 self.refresh_find(true, cx);
-                self.scroll_to_current_match(window);
+                self.scroll_to_current_match(window, cx);
                 self.notify_find_bar(cx);
                 self.notify_source_view(cx);
                 return;
@@ -2165,6 +2167,7 @@ impl Editor {
             self.notify_source_view(cx);
         }
 
+        let find_nav_gen = self.note_find_navigation();
         let wait_ms = incremental::debounce_ms_for_query(query);
         let weak = cx.weak_entity();
         let any_win = window.window_handle();
@@ -2205,8 +2208,8 @@ impl Editor {
                         })
                         .unwrap_or_default();
                     let cur_changed = new_cur != prev_cur;
-                    if cur_changed {
-                        ed.scroll_to_current_match(window);
+                    if cur_changed && ed.is_nav_gen(find_nav_gen) {
+                        ed.scroll_to_current_match(window, cx);
                     }
                     ed.notify_find_bar(cx);
                     if new_in_win != prev_in_win || cur_changed {
@@ -2328,7 +2331,7 @@ impl Editor {
         let _ = f.toggle_current_flag(next, true);
         f.navigated = true;
         let source_target = f.source_target;
-        self.scroll_to_current_match(window);
+        self.scroll_to_current_match(window, cx);
         if source_target {
             self.notify_source_view(cx);
         }
@@ -2353,7 +2356,7 @@ impl Editor {
             return;
         }
         self.refresh_find(true, cx);
-        self.scroll_to_current_match(window);
+        self.scroll_to_current_match(window, cx);
         if self.find.as_ref().is_some_and(|f| f.source_target) {
             self.notify_source_view(cx);
         }
@@ -2553,7 +2556,7 @@ impl Editor {
                 f.current = Some(next);
                 f.toggle_current_flag(next, true);
                 f.navigated = true;
-                self.scroll_to_current_match(window);
+                self.scroll_to_current_match(window, cx);
                 cx.notify();
             }
             return;
@@ -2603,7 +2606,7 @@ impl Editor {
             self.anchor = None;
             self.settle();
             self.refresh_find(true, cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
             cx.notify();
         }
     }
@@ -2718,14 +2721,14 @@ impl Editor {
         }
     }
 
-    pub(crate) fn scroll_to_current_match(&mut self, window: &mut Window) {
+    pub(crate) fn scroll_to_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = self.find.as_mut().filter(|f| f.source.is_some()) {
             f.source_reveal = crate::source::next_find_reveal();
             window.refresh();
             return;
         }
         if let Some(req) = self.current_match_reveal() {
-            self.queue_reveal(req, window, None);
+            self.queue_reveal(req, window, cx);
         }
     }
 
@@ -2734,32 +2737,13 @@ impl Editor {
         let f = self.find.as_ref()?;
         let cur_idx = f.current?;
         let m = f.matches.get(cur_idx)?;
-        let asker = crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx };
-        let doc_rev = self.doc_rev();
-        if self.modes.is_read() && self.footnotes.is_def_path(m.path()) {
-            return self.footnotes.entry_by_def_path(m.path()).map(|entry| crate::links::RevealRequest {
-                asker,
-                doc_rev,
-                target: crate::links::RevealTarget::FootnoteDef { num: entry.num, align_top: false },
-                tries: 0,
-                max_tries: MAX_REVEAL_TRIES,
-            });
-        }
-        let path = m.text_path(&self.doc);
-        let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
-        Some(crate::links::RevealRequest {
-            asker,
-            doc_rev,
-            target: crate::links::RevealTarget::TextRange {
-                path,
-                spans: m.spans().to_vec(),
-                index_slot: m.raw_slot(),
-                block_fallback,
-                align_top: false,
-            },
-            tries: 0,
-            max_tries: MAX_REVEAL_TRIES,
-        })
+        let target = self.resolve_find_match_target(m)?;
+        Some(crate::links::RevealRequest::new(
+            crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx },
+            self.doc_rev(),
+            target,
+            MAX_REVEAL_TRIES,
+        ))
     }
 
     fn current_match_is_drawn(&self) -> bool {
@@ -2822,7 +2806,7 @@ impl Editor {
         }
         if self.find.as_ref().is_some_and(|f| f.source.is_some()) {
             self.select_source_match_at_caret(cx);
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
         } else if let Some((block, k)) = target {
             let want = self.find.as_ref().and_then(|f| {
                 let first = f.matches.iter().position(|m| m.block == block)?;
@@ -2836,14 +2820,14 @@ impl Editor {
                 f.current = Some(want);
                 f.toggle_current_flag(want, true);
                 f.navigated = true;
-                self.scroll_to_current_match(window);
+                self.scroll_to_current_match(window, cx);
             } else {
                 self.reveal_path_for_navigation(&TextPath::top(block));
                 self.scroll_block_to_reveal(block);
                 window.refresh();
             }
         } else if !term.is_empty() {
-            self.scroll_to_current_match(window);
+            self.scroll_to_current_match(window, cx);
         } else if let Some(f) = &mut self.find {
             f.navigated = false;
         }

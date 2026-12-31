@@ -8,6 +8,7 @@
 
 
 mod actions;
+pub(crate) use actions::index_slot_top_pad;
 mod create;
 mod hover;
 mod load;
@@ -218,7 +219,7 @@ impl FolderInfo {
             unlisted_meta_loaded: true,
             folder_path,
             children: Vec::new(),
-            by_name: FolderNames::default(),
+            by_name: FolderNames::unreadable(),
             excerpts: HashMap::new(),
             asked: HashSet::new(),
             statuses: HashMap::new(),
@@ -254,7 +255,7 @@ impl FolderInfo {
         match &self.statuses.get(key)?.probe {
             TargetProbe::Found { .. } => Some(true),
             TargetProbe::Missing => Some(false),
-            TargetProbe::Ambiguous => None,
+            TargetProbe::Ambiguous | TargetProbe::Unreadable => None,
         }
     }
 
@@ -306,7 +307,7 @@ impl SubfolderInfo {
             index_scan: None,
             live_scan: None,
             items: Vec::new(),
-            by_name: FolderNames::default(),
+            by_name: FolderNames::unreadable(),
             seeded_tree_gen: None,
             stale: false,
         }
@@ -358,6 +359,7 @@ pub(crate) struct EntryRowData {
     pub(crate) is_folder: bool,
     pub(crate) missing: bool,
     pub(crate) ambiguous: bool,
+    pub(crate) unreadable: bool,
     pub(crate) can_create_missing: bool,
     pub(crate) can_unify: bool,
     pub(crate) expandable: bool,
@@ -1329,6 +1331,7 @@ pub(super) enum EntryMatchState {
     Present,
     Missing,
     Ambiguous,
+    Unreadable,
 }
 
 pub(super) struct MatchedEntry<'a> {
@@ -1360,8 +1363,10 @@ fn match_entry<'a>(
     });
     let ambiguous = matches!(direct, Some(index_list::FolderMatch::Ambiguous))
         || info.and_then(|f| f.statuses.get(key)).is_some_and(|o| o.probe == TargetProbe::Ambiguous);
+    let unreadable = matches!(direct, Some(index_list::FolderMatch::Unreadable))
+        || info.and_then(|f| f.statuses.get(key)).is_some_and(|o| o.probe == TargetProbe::Unreadable);
     let checked_missing = info.and_then(|f| f.present(key)) == Some(false);
-    let missing = entry.address.target.place == Place::Relative && !ambiguous && (
+    let missing = entry.address.target.place == Place::Relative && !ambiguous && !unreadable && (
         if explicit_folder_index_name(&entry.href).is_some() {
             checked_missing || (listing.is_some() && entry.name.is_some() && child.is_none())
         } else if let Some(name) = &entry.name {
@@ -1373,6 +1378,8 @@ fn match_entry<'a>(
     let is_folder = index_list::folder_entry(&entry.href, |_| child.is_some_and(|c| c.directory));
     let state = if ambiguous {
         EntryMatchState::Ambiguous
+    } else if unreadable {
+        EntryMatchState::Unreadable
     } else if missing {
         EntryMatchState::Missing
     } else {
@@ -1381,24 +1388,36 @@ fn match_entry<'a>(
     MatchedEntry { child, state, is_folder }
 }
 
-/// Three-way result of probing an index-page link target on disk.
+/// Four-way result of probing an index-page link target on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetProbe {
     Found { path: PathBuf, is_dir: bool },
     Ambiguous,
+    Unreadable,
     Missing,
 }
 
 /// Evaluates an index-page link target on disk using `folders`, keeping
-/// `Ambiguous` distinct from `Missing`.
+/// `Ambiguous` and `Unreadable` distinct from `Missing`.
 pub(crate) fn probe_index_link_target_in(
     folders: &mut treeops::Listings,
     library_root: Option<&Path>,
     path: &Path,
     file_only: bool,
 ) -> TargetProbe {
-    match resolve_library_path_in(folders, library_root, path) {
+    probe_index_link_target_with(folders, library_root, path, file_only, false)
+}
+
+pub(crate) fn probe_index_link_target_with(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    path: &Path,
+    file_only: bool,
+    allow_fast: bool,
+) -> TargetProbe {
+    match marklore_core::library::resolve_path_on_disk_with(folders, library_root, path, allow_fast) {
         index_list::FolderMatch::Ambiguous => TargetProbe::Ambiguous,
+        index_list::FolderMatch::Unreadable => TargetProbe::Unreadable,
         index_list::FolderMatch::None => TargetProbe::Missing,
         index_list::FolderMatch::One(valid) => match fs::symlink_metadata(&valid) {
             Ok(m) if !marklore_core::library::link(&m) && (!file_only || m.is_file()) => {
@@ -1713,6 +1732,7 @@ impl Editor {
 
     pub(crate) fn remeasure_doc_block(&mut self, block_ix: usize) {
         if let Some(item_ix) = self.block_to_list_item(block_ix) {
+            self.invalidate_drawn_layout();
             self.list.remeasure_items(item_ix..item_ix + 1);
         }
     }
@@ -2740,14 +2760,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         actions::scroll_to_index_outline(self, path, window, cx);
-    }
-
-    pub(crate) fn step_index_outline_target(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        actions::step_index_outline_target(self, window, cx);
     }
 
     pub(crate) fn request_create_index_for_generated(

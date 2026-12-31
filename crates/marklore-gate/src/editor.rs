@@ -152,9 +152,6 @@ pub struct Editor {
     pub list: ListState,
     pub scrollbar: Rc<crate::scrollbar::Scrollbar>,
     pub smooth_scroll: Rc<crate::smooth_scroll::SmoothScroller>,
-    /// Bring the caret into view at the next paint (2: set this frame; 1:
-    /// the caret's block was not painted, reveal the block instead).
-    pub reveal: u8,
     /// The caret sits at the end of a wrapped line rather than at the start
     /// of the next (after End): the same offset, shown upstream.
     pub upstream: bool,
@@ -283,7 +280,6 @@ pub struct Editor {
     outline_touch: Option<crate::sections::EditTouch>,
     last_spy_sent: Option<(u64, Option<usize>)>,
     pub(crate) breadcrumb: crate::breadcrumb::BreadcrumbState,
-    pub(crate) outline_target: Option<OutlineJump>,
     last_show_breadcrumb: bool,
     last_cjk_emphasis: bool,
     /// The full-window diagram viewer, when open (`diagram_view.rs`).
@@ -291,7 +287,7 @@ pub struct Editor {
     /// Read, Edit or Source, and the folds of Read mode (`modes.rs`).
     pub(crate) modes: crate::modes::ModeState,
     source_list: Option<(gpui::EntityId, ListState)>,
-    pending_index_scroll: Option<crate::history::NavAnchor>,
+    pending_index_scroll: Option<(crate::history::NavAnchor, bool)>,
     pub(crate) footnotes: std::sync::Arc<marklore_core::footnotes::FootnoteIndex>,
     pub(crate) footnotes_rev: u64,
     sel_edge: crate::quoteedit::SelEdge,
@@ -452,7 +448,6 @@ impl Editor {
             dragging: false,
             autoscroll: None,
             autoscroll_frame: false,
-            reveal: 0,
             upstream: false,
             places,
             marked: None,
@@ -539,7 +534,6 @@ impl Editor {
                 last_title_cache: bc_title,
                 ..Default::default()
             },
-            outline_target: None,
             last_show_breadcrumb: crate::settings::current().show_breadcrumb,
             last_cjk_emphasis: crate::settings::current().cjk_emphasis,
             diagram_viewer: None,
@@ -762,7 +756,8 @@ impl Editor {
         }
         self.bubble.clear_shown();
         self.stop_drag();
-        self.outline_target = None;
+        self.clear_pressed_mark();
+        self.cancel_reveal();
         self.outline_dirty = true;
         if self.stop_scrolling() {
             cx.notify();
@@ -825,6 +820,9 @@ impl Editor {
     pub(crate) fn shell_modal_open(&self) -> bool { self.shell_modal_open }
 
     pub(crate) fn sync_shell_modal(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.clear_pressed_mark();
+        }
         if self.shell_modal_open != open {
             self.shell_modal_open = open;
             cx.notify();
@@ -860,7 +858,7 @@ impl Editor {
         self.body_size = body_size;
         self.style.size = px(body_size as f32);
         self.active = None;
-        self.outline_target = None;
+        self.cancel_reveal();
         self.outline_dirty = true;
         self.stop_scrolling();
         if self.is_index_view() {
@@ -912,7 +910,7 @@ impl Editor {
             self.reparse_for_cjk_emphasis(cx);
         }
         if layout_changed {
-            self.outline_target = None;
+            self.cancel_reveal();
             self.outline_dirty = true;
             self.stop_scrolling();
             if self.is_index_view() {
@@ -960,7 +958,7 @@ impl Editor {
     /// in view. `from_block` is where the edit started, before it.
     pub(crate) fn edited(&mut self, from_block: usize, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(false, cx);
-        self.outline_target = None;
+        self.cancel_reveal_for_edit();
         self.bump_rev();
         if self.composition_before.is_none() {
             self.mark_dirty();
@@ -993,25 +991,29 @@ impl Editor {
         }
     }
 
-    /// Keeps the caret in view: the painted caret block scrolls just enough
-    /// (`Editor::step_pending_reveal`); a block out of view is brought in first, by a
-    /// short glide when it lies just past the edge (the frame after the list
-    /// paints starts it, [`Editor::near_reveal_shift`]), else at once.
+    /// Keeps the caret in view through the single reveal owner: no list
+    /// scrolling runs before a frame is painted with valid places.
     pub(crate) fn request_reveal(&mut self) {
         if self.dragging {
             return;
         }
-        self.outline_target = None;
+        self.zoom_pin = None;
+        self.clear_reading_pin();
         // A held arrow key repeats faster than the follow glide settles:
         // stopping it at each repeat held the view still for that frame.
-        if !self.smooth_scroll.following_caret() {
+        let keep_glide = self.smooth_scroll.following_caret();
+        if !keep_glide {
             self.smooth_scroll.cancel();
         }
-        self.reveal = 2;
-        let ix = self.block_to_list_item(self.caret.path.block).unwrap_or(self.caret.path.block);
-        let off_screen = self.list.item_is_above_viewport(ix) == Some(true) || self.list.item_is_below_viewport(ix) == Some(true);
-        if off_screen && self.near_reveal_shift().is_none() {
-            self.list.scroll_to_reveal_item(ix);
+        let req = crate::links::RevealRequest::new(
+            crate::links::RevealAsker::Caret,
+            self.doc_rev(),
+            crate::links::RevealTarget::Caret { smooth_near: true },
+            6,
+        );
+        let id = self.drag_state_mut().reveal.set(req);
+        if keep_glide {
+            self.smooth_scroll.rebind_caret_reveal(id);
         }
     }
 
@@ -1895,7 +1897,7 @@ impl Editor {
             }
             crate::find::input_drag::EdgeStep::Wait => {}
             crate::find::input_drag::EdgeStep::Scrolled { more } => {
-                self.outline_target = None;
+                self.cancel_reveal();
                 self.outline_dirty = true;
                 self.drag.pending_drag_sample = Some(pos);
                 cx.notify();
@@ -2349,7 +2351,7 @@ impl Editor {
         if !self.editable {
             self.clear_raw_block_open();
         }
-        self.outline_target = None;
+        self.cancel_reveal();
         self.outline_dirty = true;
         self.stop_scrolling();
         if gap.is_none() {
@@ -2426,7 +2428,7 @@ impl Editor {
             };
         }
         if self.is_index_view()
-            && let Some(anchor) = &self.pending_index_scroll
+            && let Some((anchor, _)) = &self.pending_index_scroll
         {
             return crate::history::NavAnchor { target_id, ..anchor.clone() };
         }
@@ -2460,7 +2462,7 @@ impl Editor {
         self.restore_nav_anchor_opts(anchor, false, window, cx);
     }
 
-    fn restore_nav_anchor_opts(
+    pub(super) fn restore_nav_anchor_opts(
         &mut self,
         anchor: &crate::history::NavAnchor,
         expand: bool,
@@ -2470,14 +2472,14 @@ impl Editor {
         if self.is_index_view() && anchor.target_id.is_none()
             && !self.index_view.as_ref().is_some_and(crate::indexview::index_slots_ready)
         {
-            self.pending_index_scroll = Some(anchor.clone());
+            self.pending_index_scroll = Some((anchor.clone(), expand));
             cx.notify();
             return;
         }
         self.pending_index_scroll = None;
         let Some(converted) = self.anchor_for_mode(anchor, cx) else { return };
         let anchor = converted.as_ref();
-        self.outline_target = None;
+        self.cancel_reveal();
         self.outline_dirty = true;
         self.stop_scrolling();
         if self.modes.is_source()
@@ -2523,16 +2525,33 @@ impl Editor {
         if let Some(id) = &anchor.target_id {
             self.scroll_to_heading_internal(id, false, window, cx);
         } else if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.doc.blocks.len()) {
-            if expand {
-                let target_path = self.nav_anchor_reveal_path(anchor, off.item_ix);
-                self.reveal_path_for_navigation(&target_path);
-                if !target_path.steps.is_empty() && anchor.offset_y <= 0.5 {
-                    self.settle_at_heading(target_path, 4);
-                }
+            let expand_path = expand.then(|| self.nav_anchor_reveal_path(anchor, off.item_ix));
+            if let Some(path) = &expand_path {
+                self.reveal_path_for_navigation(path);
             }
             self.list.scroll_to(off);
             window.refresh();
             cx.notify();
+            if let Some(path) = expand_path.filter(|path| !path.steps.is_empty() && anchor.offset_y <= 0.5) {
+                // The rows on screen are still those of the place left.
+                self.forget_paint();
+                self.queue_reveal(
+                    crate::links::RevealRequest::new(
+                        crate::links::RevealAsker::History,
+                        self.doc_rev(),
+                        crate::links::RevealTarget::TextRange {
+                            path,
+                            spans: Vec::new(),
+                            index_slot: None,
+                            block_fallback: false,
+                            align_top: true,
+                        },
+                        4,
+                    ),
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -2562,23 +2581,6 @@ impl Editor {
         if stamped == cur {
             return;
         }
-        if self.modes.is_source() {
-            if let Some(src) = self.modes.source.clone() {
-                src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
-            }
-            if let Some(front) = marklore_core::properties::split_front(&stamped) {
-                if self.doc.has_frontmatter() {
-                    self.doc
-                        .set_frontmatter_source(&TextPath::top(0), front.source.to_string());
-                }
-            }
-            if self.modes.verbatim.is_some() {
-                self.modes.verbatim = Some(stamped);
-            }
-            self.bump_rev_keep_redo();
-            cx.notify();
-            return;
-        }
         if let Some(front) = marklore_core::properties::split_front(&stamped) {
             let new_fm = front.source.to_string();
             let old_fm = self
@@ -2591,10 +2593,18 @@ impl Editor {
                 self.undo.update_frontmatter_snapshots(&self.doc, old, &new_fm);
             }
         }
+        let source = self.modes.source.clone().filter(|_| self.modes.is_source());
+        if let Some(src) = &source {
+            src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
+        }
         if self.modes.verbatim.is_some() {
             self.modes.verbatim = Some(stamped);
         }
         self.bump_rev_keep_redo();
+        if self.modes.is_source() {
+            cx.notify();
+            return;
+        }
         if !self.doc.blocks.is_empty() {
             self.note_height_row(0, false);
         }
@@ -2746,7 +2756,7 @@ impl Editor {
     }
 
     pub(crate) fn has_outline_target(&self) -> bool {
-        self.outline_target.is_some()
+        self.drag_state().reveal.is_outline()
     }
 
     /// Scrolled by hand: an outline entry clicked is no longer kept marked
@@ -2754,8 +2764,10 @@ impl Editor {
     pub(crate) fn note_manual_scroll(&mut self, cx: &mut Context<Self>) {
         self.pending_index_scroll = None;
         self.last_spy_sent = None;
-        self.clear_pending_reveal();
-        if self.outline_target.take().is_some() {
+        self.zoom_pin = None;
+        self.clear_reading_pin();
+        let had_reveal = self.drag_state_mut().reveal.cancel();
+        if had_reveal || self.smooth_scroll.has_reveal_id() {
             self.smooth_scroll.cancel();
         }
         self.drag.pending_pin = None;
@@ -2764,6 +2776,25 @@ impl Editor {
             self.drag.follows_page = true;
         }
         self.emit_event(EditorEvent::ManualScroll, cx);
+    }
+
+    /// Jumps to a document `TextPath` (footnote backref, edit-mode footnote
+    /// definition), always converting to a list item on index pages.
+    pub(crate) fn scroll_to_doc_outline_path(
+        &mut self,
+        path: &TextPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.jump_outline_in_source(path, window, cx) || path.block >= self.doc.blocks.len() {
+            return;
+        }
+        self.scroll_to_outline_place(
+            crate::links::OutlinePlace::DocPath(path.clone()),
+            Some(path),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn scroll_to_outline_path(
@@ -2775,81 +2806,65 @@ impl Editor {
         if self.is_index_view() {
             return self.scroll_to_index_outline(path, window, cx);
         }
-        if self.jump_outline_in_source(path, window, cx) || path.block >= self.doc.blocks.len() {
-            return;
-        }
-        let unfolded = self.reveal_path_for_navigation(path);
-        // Electron's `jump` records the place left and the heading in the
-        // reading history (`readingHistory.visit`), as a link to a heading does.
-        if self.has_shell_host() {
-            let origin = self.nav_anchor(None);
-            let dest = crate::history::NavAnchor {
-                block: path.block,
-                in_source: false,
-                offset_y: 0.0,
-                caret_path: Some(path.clone()),
-                caret_at: 0,
-                target_id: None,
-            };
-            self.emit_event(EditorEvent::HeadingJump { origin, dest }, cx);
-        }
-        // Electron's `jump` (`select: true`): in Edit mode the caret goes to
-        // the heading's start. Set without a reveal, which would cut the glide.
-        if self.marked.is_none() && self.flat_cached(path).is_some() {
-            self.cells.sel = None;
-            self.anchor = None;
-            self.block_gap = None;
-            self.quote_gap = None;
-            if self.caret.path != *path {
-                self.active = None;
+        self.scroll_to_doc_outline_path(path, window, cx);
+    }
+
+    pub(crate) fn scroll_to_outline_place(
+        &mut self,
+        place: crate::links::OutlinePlace,
+        doc_path: Option<&TextPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = doc_path {
+            if path.block >= self.doc.blocks.len() {
+                return;
             }
-            self.caret = Caret { path: path.clone(), at: 0 };
-            self.settle();
-            cx.notify();
+            if self.has_shell_host() {
+                let origin = self.nav_anchor(None);
+                let item_ix = self.block_to_list_item(path.block).unwrap_or(path.block);
+                let dest = crate::history::NavAnchor {
+                    block: item_ix,
+                    in_source: false,
+                    offset_y: 0.0,
+                    caret_path: Some(path.clone()),
+                    caret_at: 0,
+                    target_id: None,
+                };
+                self.emit_event(EditorEvent::HeadingJump { origin, dest }, cx);
+            }
+            // Electron's `jump` (`select: true`): in Edit mode the caret goes to
+            // the heading's start. Set without a reveal, which would cut the glide.
+            if self.marked.is_none() && self.flat_cached(path).is_some() {
+                self.cells.sel = None;
+                self.anchor = None;
+                self.block_gap = None;
+                self.quote_gap = None;
+                if self.caret.path != *path {
+                    self.active = None;
+                }
+                self.caret = Caret { path: path.clone(), at: 0 };
+                self.settle();
+                cx.notify();
+            }
         }
-        self.reveal = 0;
-        self.zoom_pin = None;
-        self.smooth_scroll.cancel();
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
-            self.smooth_scroll.request_reveal_frame(window);
-            return;
-        }
-        let span = self
-            .list
-            .item_span(path.block)
-            .map(|(y, h)| (f32::from(y), f32::from(h)));
-        let painted_y = self.painted.get(path).map(|(b, _)| f32::from(b.origin.y));
-        let sa = self.places.get(path.block).map_or(0.0, |p| p.space_above)
-            + if path.block == 0 { f32::from(self.note_top_inset) } else { 0.0 };
-        let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
-        let (delta, exact_now) = outline_initial_delta(
-            unfolded,
-            path.steps.is_empty(),
-            painted_y,
-            span,
-            sa,
-            f32::from(view.top() + self.block_jump_inset()) - OUTLINE_TOP_OFFSET,
-            f32::from(est_offset),
-            f32::from(est_content),
-            path.block,
-            self.doc.blocks.len(),
+        self.queue_reveal(
+            crate::links::RevealRequest::new(
+                crate::links::RevealAsker::Outline,
+                self.doc_rev(),
+                crate::links::RevealTarget::Outline {
+                    place,
+                    unfolded: false,
+                    glide_started: false,
+                    smooth_gen: 0,
+                    last_adjust_top: None,
+                    repainted_once: false,
+                },
+                outline_step::OUTLINE_MAX_SETTLE_STEPS,
+            ),
+            window,
+            cx,
         );
-        let short_limit = (f32::from(view.size.height) * 2.0).max(1200.0);
-        let is_short = !unfolded && delta.abs() <= short_limit && (exact_now || path.steps.is_empty());
-        let motion = if is_short { crate::smooth_scroll::Motion::Wheel } else { crate::smooth_scroll::Motion::Drag };
-        if crate::smooth_scroll::is_instant(motion, cx) {
-            let offset_in_item = outline_block_offset(path.steps.is_empty(), sa, self.block_jump_inset());
-            self.list.scroll_to(gpui::ListOffset { item_ix: path.block, offset_in_item });
-        } else if delta.abs() > 1.0 {
-            self.smooth_scroll.clone().scroll_for_outline(delta, !is_short, window, cx);
-        }
-        self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
-        if !self.smooth_scroll.is_animating() {
-            cx.notify();
-            self.smooth_scroll.request_reveal_frame(window);
-        }
     }
 
     pub(crate) fn is_at_doc_bottom(&self, view: gpui::Bounds<Pixels>) -> bool {
@@ -2857,7 +2872,7 @@ impl Editor {
         self.list.bounds_for_item(last).is_some_and(|b| b.bottom() <= view.bottom() + px(1.0))
     }
 
-    fn scroll_up_exact(&self, current_top: gpui::ListOffset, need: Pixels) {
+    pub(crate) fn scroll_up_exact(&self, current_top: gpui::ListOffset, need: Pixels) {
         let next = walk_back_offset(current_top, need, |ix| {
             if self.folded_away(ix) {
                 Some(px(0.0))
@@ -2866,96 +2881,6 @@ impl Editor {
             }
         });
         self.list.scroll_to(next);
-    }
-
-    pub(crate) fn step_outline_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_index_view() {
-            return self.step_index_outline_target(window, cx);
-        }
-        let Some(mut target) = self.outline_target.clone() else {
-            return;
-        };
-        let smooth_gen = self.smooth_scroll.generation();
-        if smooth_gen != target.smooth_gen || target.path.block >= self.doc.blocks.len() {
-            self.outline_target = None;
-        self.outline_dirty = true;
-            return;
-        }
-        if self.smooth_scroll.is_animating() {
-            return;
-        }
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            return;
-        }
-        let shown = self.drawn_text(&target.path);
-        if shown.is_none() && self.reveal_path_for_navigation(&target.path) {
-            cx.notify();
-            self.smooth_scroll.request_reveal_frame(window);
-            return;
-        }
-        if shown.as_ref().is_some_and(|shown| crate::rawdraw::hscroll::reveal_match(self, &target.path, shown, &[])) {
-            self.smooth_scroll.request_reveal_frame(window);
-        }
-        let painted_y = shown.map(|shown| f32::from(shown.bounds.origin.y));
-        let block_overlaps_view = self
-            .list
-            .bounds_for_item(target.path.block)
-            .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom());
-        let current_top = self.list.logical_scroll_top();
-        let at_bottom = self.is_at_doc_bottom(view);
-        match decide_outline_step(
-            &target,
-            smooth_gen,
-            false,
-            painted_y,
-            block_overlaps_view,
-            f32::from(view.top() + self.block_jump_inset()) - OUTLINE_TOP_OFFSET,
-            current_top,
-            at_bottom,
-        ) {
-            OutlineStep::Wait => {}
-            OutlineStep::Done => {
-                self.outline_target = None;
-        self.outline_dirty = true;
-            }
-            OutlineStep::Adjust(delta) => {
-                target.tries -= 1;
-                target.last_adjust_top = Some(current_top);
-                target.repainted_once = false;
-                self.outline_target = Some(target);
-                if delta > 0.0 {
-                    self.list.scroll_by(px(delta));
-                } else {
-                    self.scroll_up_exact(current_top, px(-delta));
-                }
-                cx.notify();
-                self.smooth_scroll.request_reveal_frame(window);
-            }
-            OutlineStep::Repaint => {
-                target.tries -= 1;
-                target.repainted_once = true;
-                target.last_adjust_top = None;
-                self.outline_target = Some(target);
-                cx.notify();
-                self.smooth_scroll.request_reveal_frame(window);
-            }
-            OutlineStep::ScrollToBlock => {
-                target.tries -= 1;
-                target.last_adjust_top = None;
-                target.repainted_once = false;
-                let block = target.path.block;
-                let sa = self.places.get(block).map_or(0.0, |p| p.space_above);
-                let offset = outline_block_offset(target.path.steps.is_empty(), sa, self.block_jump_inset());
-                self.outline_target = Some(target);
-                self.list.scroll_to(gpui::ListOffset {
-                    item_ix: block,
-                    offset_in_item: offset,
-                });
-                cx.notify();
-                self.smooth_scroll.request_reveal_frame(window);
-            }
-        }
     }
 
     pub(crate) fn spy_needs_update(&self) -> bool {
@@ -2981,7 +2906,7 @@ mod outline_jump_tests {
     use crate::indexview::index_slots_ready;
 
     fn target(epoch: u64) -> OutlineJump {
-        OutlineJump::new(TextPath::top(10), epoch)
+        OutlineJump { smooth_gen: epoch, tries: OUTLINE_MAX_SETTLE_STEPS, last_adjust_top: None, repainted_once: false }
     }
 
     fn off(item_ix: usize, offset: f32) -> gpui::ListOffset {

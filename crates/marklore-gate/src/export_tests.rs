@@ -704,4 +704,23 @@ mod suite {
         let want = "<div><pre><details>text</details></pre><details open><summary>Real</summary><p>ok</p></details></div>\n";
         assert_eq!(export_markdown_with_live_folds(&doc), want);
     }
+
+    #[test]
+    fn live_fold_after_deep_html_table_and_invalid_tag_guard() {
+        let open_q = "<blockquote>".repeat(marklore_core::quote::MAX_QUOTE_DEPTH - 1);
+        let close_q = "</blockquote>".repeat(marklore_core::quote::MAX_QUOTE_DEPTH - 1);
+        let src = format!(
+            "<div>{open_q}<table><tr><td>a</td></tr></table>{close_q}<details><summary>S</summary><p>b</p></details></div>\n"
+        );
+        let mut doc = marklore_core::Document::open(&src);
+        assert!(doc.toggle_html_details(&top(0), 0, false));
+        let live = export_markdown_with_live_folds(&doc);
+        assert_eq!(live, src.replacen("<details>", "<details open>", 1));
+        assert!(render_document(&live, &export_options_for(None, &Settings::default(), 1.0)).is_ok());
+
+        for bad in ["", "<details", "<table>", "<div>"] {
+            assert_eq!(set_details_open(bad, true), None, "{bad:?}");
+            assert_eq!(set_details_open(bad, false), None, "{bad:?}");
+        }
+    }
 }

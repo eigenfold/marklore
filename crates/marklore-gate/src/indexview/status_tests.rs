@@ -336,16 +336,42 @@ mod suite {
             info.status_targets[&key].3
         });
 
-        // Invalidate the in-flight check by clearing and re-queueing before the first task finishes.
+        // Invalidate the in-flight check AFTER it has actually probed `Found`.
         fs::write(&target, "# X\n").unwrap();
+        let (probed_tx, probed_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
         cx.update(|cx| {
             ed.update(cx, |ed, cx| {
                 let ix = ed.index_view.as_mut().unwrap();
                 assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
-                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
-                fs::remove_file(&target).unwrap();
+                assert!(ix.folder.as_mut().unwrap().checking.insert(key.clone()));
+                ix.status_queue.push_back((key.clone(), target.clone(), false));
+                super::super::load::pump_status_queue_gated(ed, cx, probed_tx, release_rx);
+            });
+        });
+        let seen = smol_wait_probe(&mut cx, &probed_rx);
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(seen[0].probe, TargetProbe::Found { .. }), "first probe must see Found: {seen:?}");
+
+        // Now remove the target, invalidate, release the stale Found result, and re-queue.
+        fs::remove_file(&target).unwrap();
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
                 let ix = ed.index_view.as_mut().unwrap();
                 assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                let _ = release_tx.try_send(());
+                let _ = cx;
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(false), "stale Found result must be dropped");
+            assert_eq!(info.status_targets[&key].3, obs_gen2);
+        });
+
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
                 super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
             });
         });
@@ -354,6 +380,90 @@ mod suite {
             let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
             assert_eq!(info.present(&key), Some(false));
             assert!(info.status_targets[&key].3 > obs_gen2);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    fn smol_wait_probe(
+        cx: &mut gpui::TestAppContext,
+        rx: &async_channel::Receiver<Vec<super::super::load::StatusCheckOutcome>>,
+    ) -> Vec<super::super::load::StatusCheckOutcome> {
+        for _ in 0..200 {
+            if let Ok(res) = rx.try_recv() {
+                return res;
+            }
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("timed out waiting for background status probe");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn removing_link_prunes_its_status_target_and_watch() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-ixstatus-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("x.md");
+        let keep = sub.join("k.md");
+        fs::write(&target, "# X\n").unwrap();
+        fs::write(&keep, "# K\n").unwrap();
+        let index_text = "- [x](Sub/x.md)\n- [k](Sub/k.md)\n";
+        fs::write(dir.join("_目录.md"), index_text).unwrap();
+        let x_key = status_check_key(&dir, "Sub/x.md");
+        let k_key = status_check_key(&dir, "Sub/k.md");
+
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window(
+            dir.join("_目录.md"),
+            index_text,
+            &mut cx,
+            |ed, _| {
+                let mut info = FolderInfo::new(dir.clone());
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                info.unlisted_meta_loaded = true;
+                let mut ix = IndexViewState::new();
+                ix.folder = Some(info);
+                ed.library_root = Some(dir.clone());
+                ed.index_view = Some(ix);
+            },
+        );
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                super::super::load::sync_index_view(ed, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let ed = ed.read(cx);
+            let info = ed.index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert!(info.status_targets.contains_key(&x_key));
+            assert!(info.status_targets.contains_key(&k_key));
+            assert_eq!(ed.index_link_targets().len(), 2);
+        });
+
+        // Remove `Sub/x.md` from the page and sync; it must be pruned immediately.
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                super::super::actions::apply_index_text_direct(ed, "- [k](Sub/k.md)\n".to_string(), None, cx);
+                super::super::load::sync_index_view(ed, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let ed = ed.read(cx);
+            let ix = ed.index_view.as_ref().unwrap();
+            let info = ix.folder.as_ref().unwrap();
+            assert!(!info.status_targets.contains_key(&x_key));
+            assert!(!info.statuses.contains_key(&x_key));
+            assert!(!info.checking.contains(&x_key));
+            assert!(info.status_targets.contains_key(&k_key));
+            assert_eq!(ed.index_link_targets().len(), 1);
+            assert_eq!(ed.index_link_targets()[0].0, keep);
         });
         let _ = fs::remove_dir_all(&dir);
     }

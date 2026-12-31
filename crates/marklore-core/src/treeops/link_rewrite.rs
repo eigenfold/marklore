@@ -41,6 +41,13 @@ struct Directory {
     error: Option<std::io::Error>,
 }
 
+impl Directory {
+    /// The entries named `name` up to letter case.
+    fn alike(&self, name: &OsStr) -> &[OsString] {
+        self.by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[][..], Vec::as_slice)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static READ_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -111,14 +118,25 @@ impl Listings {
             .or_insert_with(|| crate::library::file_leading_heading(path)).clone()
     }
 
-    /// The names in `folder`.
-    pub(super) fn names(&mut self, folder: &Path) -> Vec<String> {
-        self.list(folder).by_lower.values().flatten().filter_map(|name| name.to_str().map(str::to_string)).collect()
+    /// Whether `folder` was already listed in this `Listings` instance.
+    pub(crate) fn has_listed(&self, folder: &Path) -> bool {
+        self.folders.contains_key(folder)
     }
 
-    /// The entries of `folder` named `name` up to letter case.
-    fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
-        self.list(folder).by_lower.get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
+    #[cfg(test)]
+    pub(crate) fn inject_error(&mut self, folder: &Path, err: std::io::Error) {
+        self.folders.insert(
+            folder.to_owned(),
+            Directory { by_lower: HashMap::new(), error: Some(err) },
+        );
+    }
+
+    /// Reads the complete directory listing into a [`FolderNames`], failing
+    /// with a localized message naming `folder` when enumeration fails.
+    pub(crate) fn folder_names(&mut self, folder: &Path, root: Option<&Path>) -> Result<FolderNames, String> {
+        let raw = self.read_names(folder).map_err(|e| folder_read_error(folder, root, &e))?;
+        let owned: Vec<String> = raw.into_iter().map(|n| n.to_string_lossy().into_owned()).collect();
+        Ok(FolderNames::new(owned.iter().map(String::as_str)))
     }
 
     /// Which entry in `path`'s folder `path` means ([`FolderNames::resolve`]),
@@ -127,7 +145,16 @@ impl Listings {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return FolderMatch::None;
         };
-        let alike = self.alike(folder, name);
+        let dir = self.list(folder);
+        if let Some(err) = &dir.error {
+            if err.kind() == std::io::ErrorKind::NotFound
+                || std::fs::symlink_metadata(folder).is_ok_and(|m| !m.is_dir())
+            {
+                return FolderMatch::None;
+            }
+            return FolderMatch::Unreadable;
+        }
+        let alike = dir.alike(name);
         let names: Vec<String> = alike.iter().map(|listed| listed.to_string_lossy().into_owned()).collect();
         FolderNames::new(names.iter().map(String::as_str))
             .resolve(&name.to_string_lossy())
@@ -141,20 +168,112 @@ impl Listings {
     }
 }
 
+pub(crate) fn folder_read_error(folder: &Path, root: Option<&Path>, err: &std::io::Error) -> String {
+    let label = match root {
+        Some(r) => {
+            let stripped = folder.strip_prefix(r).ok().map(Path::to_path_buf).or_else(|| {
+                let fc = crate::paths::strip_verbatim_path(folder);
+                let rc = crate::paths::strip_verbatim_path(r);
+                fc.strip_prefix(&rc).ok().map(Path::to_path_buf)
+            });
+            match stripped {
+                Some(p) if !p.as_os_str().is_empty() => {
+                    crate::paths::display_path(&p).replace('\\', "/")
+                }
+                Some(_) => file_label(folder),
+                None => crate::paths::display_path(folder).replace('\\', "/"),
+            }
+        }
+        None => crate::paths::display_path(folder).replace('\\', "/"),
+    };
+    crate::i18n::tf!("无法读取文件夹“{folder}”的内容：{e}", folder => label, e => err)
+}
+
+/// Labels paths in one batch operation: bare file name when unique in the
+/// batch, or relative path (inside `root` or the batch's common parent folder)
+/// when two or more paths share the same file name.
+pub(super) struct BatchLabels {
+    base: Option<PathBuf>,
+    counts: HashMap<String, usize>,
+}
+
+impl BatchLabels {
+    pub(super) fn new<'a>(root: Option<&Path>, paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut collected: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            *counts.entry(file_label(p).to_lowercase()).or_insert(0) += 1;
+            collected.push(p.to_path_buf());
+        }
+        let base = if let Some(r) = root {
+            Some(r.to_path_buf())
+        } else {
+            let mut common: Option<SplitPath> = None;
+            for p in &collected {
+                let Some(parent) = p.parent() else { continue };
+                let sp = split_path(&parent.to_string_lossy());
+                common = match common {
+                    None => Some(sp),
+                    Some(mut acc) => {
+                        if acc.root.to_lowercase() != sp.root.to_lowercase() {
+                            acc.parts.clear();
+                            Some(acc)
+                        } else {
+                            let len = acc
+                                .parts
+                                .iter()
+                                .zip(&sp.parts)
+                                .take_while(|(a, b)| a.to_lowercase() == b.to_lowercase())
+                                .count();
+                            acc.parts.truncate(len);
+                            Some(acc)
+                        }
+                    }
+                };
+            }
+            common
+                .filter(|c| !c.root.is_empty() || !c.parts.is_empty())
+                .map(|c| PathBuf::from(join_split(&c)))
+        };
+        Self { base, counts }
+    }
+
+    pub(super) fn label(&self, path: &Path) -> String {
+        let name = file_label(path);
+        if self.counts.get(&name.to_lowercase()).copied().unwrap_or(0) <= 1 {
+            return name;
+        }
+        if let Some(base) = &self.base {
+            let stripped = path.strip_prefix(base).ok().map(Path::to_path_buf).or_else(|| {
+                let pc = crate::paths::strip_verbatim_path(path);
+                let bc = crate::paths::strip_verbatim_path(base);
+                pc.strip_prefix(&bc).ok().map(Path::to_path_buf)
+            });
+            if let Some(rel) = stripped.filter(|p| !p.as_os_str().is_empty()) {
+                return crate::paths::display_path(&rel).replace('\\', "/");
+            }
+        }
+        crate::paths::display_path(path).replace('\\', "/")
+    }
+}
+
 /// Entries whose path equals that of a moved or trashed entry, or of a
 /// folder above it, up to letter case but that are distinct on disk (a
 /// case-sensitive folder): `(path_key of their folder, exact name)`. Read on
 /// the thread that moved or trashed them, so matching later (`under`,
 /// `moved_path`) never touches the disk. A path spelled with other letter
 /// case follows the move or trash unless one of its differing components
-/// names such an entry: where case is ignored there is none, and the
-/// spelling meant the moved entry itself.
+/// names such an entry or its folder could not be read: where case is ignored
+/// there is none, and the spelling meant the moved entry itself.
 ///
 /// Which paths go along with a move is asked here only. There is no value
 /// for "nobody looked": where nothing moved, `read` of no entries has
 /// nothing to look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaseTwins(Vec<(String, String)>);
+pub struct CaseTwins {
+    twins: Vec<(String, String)>,
+    unreadable: Vec<String>,
+}
 
 impl CaseTwins {
     /// `read` for entries that are still there: one named with other letter
@@ -178,6 +297,7 @@ impl CaseTwins {
     /// `read` from what the operation listed before.
     pub(super) fn listed<P: AsRef<Path>>(folders: &mut Listings, entries: impl IntoIterator<Item = P>) -> Self {
         let mut twins = Vec::new();
+        let mut unreadable = Vec::new();
         let mut asked = HashSet::new();
         for entry in entries {
             for level in entry.as_ref().ancestors() {
@@ -187,25 +307,39 @@ impl CaseTwins {
                 if !asked.insert(level.to_path_buf()) {
                     continue;
                 }
-                for other in folders.alike(parent, name).iter().filter(|other| *other != name) {
+                let dir = folders.list(parent);
+                if let Some(err) = &dir.error {
+                    if err.kind() != std::io::ErrorKind::NotFound
+                        && !std::fs::symlink_metadata(parent).is_ok_and(|m| !m.is_dir())
+                    {
+                        unreadable.push(path_key(&parent.to_string_lossy()));
+                    }
+                    continue;
+                }
+                for other in dir.alike(name).iter().filter(|other| *other != name) {
                     twins.push((path_key(&parent.to_string_lossy()), other.to_string_lossy().into_owned()));
                 }
             }
         }
         twins.sort();
         twins.dedup();
-        Self(twins)
+        unreadable.sort();
+        unreadable.dedup();
+        Self { twins, unreadable }
     }
 
     /// A twin named `name` in `folder` (as test fixtures describe one).
     pub fn with(mut self, folder: &Path, name: &str) -> Self {
-        self.0.push((path_key(&folder.to_string_lossy()), name.to_string()));
+        self.twins.push((path_key(&folder.to_string_lossy()), name.to_string()));
         self
     }
 
     /// These twins and those of other moves.
     pub fn extend(&mut self, other: &Self) {
-        self.0.extend_from_slice(&other.0);
+        self.twins.extend_from_slice(&other.twins);
+        self.unreadable.extend_from_slice(&other.unreadable);
+        self.unreadable.sort();
+        self.unreadable.dedup();
     }
 
     /// Whether `p` names `entry` itself on disk, not something inside it.
@@ -238,12 +372,22 @@ impl CaseTwins {
         p.root.to_lowercase() == folder.root.to_lowercase()
             && p.parts.len() >= folder.parts.len()
             && folder.parts.iter().zip(&p.parts).enumerate().all(|(i, (moved, named))| {
-                moved == named
-                    || moved.to_lowercase() == named.to_lowercase() && {
-                        let above = SplitPath { root: folder.root.clone(), parts: folder.parts[..i].to_vec() };
-                        let key = join_split(&above).to_lowercase();
-                        !self.0.iter().any(|(k, n)| *k == key && n == named)
-                    }
+                if moved == named {
+                    return true;
+                }
+                if moved.to_lowercase() != named.to_lowercase() {
+                    return false;
+                }
+                let above = SplitPath { root: folder.root.clone(), parts: folder.parts[..i].to_vec() };
+                let key = join_split(&above).to_lowercase();
+                if self.unreadable.iter().any(|u| u == &key) {
+                    return false;
+                }
+                FolderNames::matches_unique(
+                    moved,
+                    self.twins.iter().filter(|(k, _)| k == &key).map(|(_, n)| n.as_str()),
+                    named,
+                )
             })
     }
 

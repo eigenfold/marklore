@@ -416,7 +416,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                 if !arg.is_empty() {
                     ed.find_input.update(cx, |f, cx| f.set_text(arg, cx));
                     ed.refresh_find(true, cx);
-                    ed.scroll_to_current_match(window);
+                    ed.scroll_to_current_match(window, cx);
                 }
                 let count = ed.find.as_ref().map(|f| f.count()).unwrap_or(0);
                 let cur = ed.find.as_ref().and_then(|f| f.current).map(|i| i + 1).unwrap_or(0);

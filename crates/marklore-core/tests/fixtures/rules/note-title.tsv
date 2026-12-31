@@ -17,5 +17,6 @@ another in a quote	# T␊␊> # U	0	yes	T
 only in a quote	> # T	-	no	file
 picture	# ![p](p.png)	0	yes	p
 picture tag	# <img src="p.png">	0	yes	file
+picture tag with alt	# <img src="p.png" alt="Logo">	0	yes	Logo
 none	x	-	no	file
 front matter alone	---␊title: F␊---␊␊x	-	no	F

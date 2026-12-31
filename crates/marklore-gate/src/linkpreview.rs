@@ -62,7 +62,7 @@ pub(crate) use self::list_peek::{ContentsRow, ContentsSurface, ListPeek, content
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
-pub(crate) use self::render::{PreviewHost, wrap_preview_target};
+pub(crate) use self::render::{FootnoteDrawn, PreviewHost, wrap_preview_target};
 #[cfg(all(test, feature = "shot"))]
 pub(crate) use self::{interact::PaintedFlats, render::PreviewCard};
 

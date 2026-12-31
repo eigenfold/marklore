@@ -457,6 +457,7 @@ fn open_diagram_viewer_with_content(ed: &mut Editor, content: ViewerContent, win
     ed.stop_drag();
     ed.cancel_index_drag(cx);
     ed.stop_source_scrolling(cx);
+    ed.clear_pressed_mark();
     let prev_focus = window.focused(cx);
     let editor = cx.weak_entity();
     let mut focus_out = None;

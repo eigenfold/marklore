@@ -396,12 +396,14 @@ impl gpui::Render for ScrollbarView {
                         // As a move back to this point will count it.
                         let thumb = g.under(ev.position.y, bounds);
                         if on_thumb {
+                            smooth.note_editor_manual_scroll(cx);
                             smooth.hold_thumb(thumb);
                             sb.held.set(Some(Grab { glide: smooth.generation(), ..g }));
                             cx.notify(view_id);
                         } else {
                             // The press names a place in the whole page, so the
                             // page counts from where it is in the whole.
+                            smooth.note_editor_manual_scroll(cx);
                             let (offset, content, view) = estimated_metrics(&list);
                             smooth.hold_track(
                                 thumb,

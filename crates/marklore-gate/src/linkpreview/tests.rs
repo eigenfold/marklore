@@ -4237,6 +4237,117 @@ mod suite {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn first_block_diagram_picture_and_formula_stay_at_top_and_diagram_zoom_keeps_top_edge() {
+        use crate::editor::Editor;
+        use crate::modes::Mode;
+        use gpui::{Entity, TestAppContext, VisualTestContext};
+        use std::path::PathBuf;
+
+        fn open_read<'a>(
+            cx: &'a mut TestAppContext,
+            file: PathBuf,
+            text: String,
+        ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                Editor::from_text(
+                    file,
+                    text,
+                    None,
+                    crate::editor::state_tests::test_style(),
+                    "test",
+                    18,
+                    PathBuf::new(),
+                    cx,
+                )
+            });
+            vcx.simulate_resize(size(px(1000.0), px(500.0)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx)));
+            vcx.run_until_parked();
+            (ed, vcx)
+        }
+
+        fn pump(vcx: &mut VisualTestContext, frames: usize) {
+            for _ in 0..frames {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.draw(cx).clear(cx);
+                });
+            }
+            vcx.run_until_parked();
+        }
+
+        let tail = "After.\n\n".repeat(60);
+        // 1. First-block diagram
+        {
+            let note = format!("```mermaid\ngraph TD\nTopA-->TopB\nTopB-->TopC\n```\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, PathBuf::from("Note.md"), note);
+            pump(vcx, 6);
+            vcx.update(|_, cx| {
+                let top = ed.read(cx).list.logical_scroll_top();
+                assert_eq!(top, gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "diagram first block must stay at top");
+            });
+            let before_top_y = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.top())
+            });
+            vcx.update(|_, cx| {
+                crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(0), Some(2.0), cx);
+            });
+            pump(vcx, 4);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                if let (Some(y0), Some(y1)) = (before_top_y, e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.top())) {
+                    assert!((f32::from(y1 - y0)).abs() <= 1.0, "diagram zoom moved top edge: {y0:?} -> {y1:?}");
+                }
+            });
+        }
+        // 2. First-block display formula
+        {
+            let note = format!("$$\n\\sum_{{i=1}}^{{n}} i = \\frac{{n(n+1)}}{{2}}\n$$\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, PathBuf::from("Note.md"), note);
+            pump(vcx, 4);
+            vcx.update(|_, cx| {
+                assert_eq!(ed.read(cx).list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "formula first block must stay at top");
+            });
+        }
+        // 3. First-block picture (real PNG so async decode notes row 0's height)
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "marklore-t642q-pic-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let img = image::RgbaImage::from_fn(600, 480, |x, y| {
+                image::Rgba([(x % 255) as u8, (y % 255) as u8, 128, 255])
+            });
+            let mut png_bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .expect("encode png");
+            std::fs::write(dir.join("pic.png"), png_bytes).expect("write png");
+            let note_path = dir.join("pic.md");
+            let note = format!("![pic](pic.png)\n\n{tail}");
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_read(&mut cx, note_path, note);
+            pump(vcx, 8);
+            vcx.update(|_, cx| {
+                assert_eq!(ed.read(cx).list.logical_scroll_top(), gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }, "picture first block must stay at top");
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn for_window_equal_width_updates_cached_diagram_row() {
         let diag = "```mermaid\ngraph TD\nP1-->P2\nP2-->P3\n```";

@@ -341,8 +341,11 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
                 hit
             });
             if hit {
-                // A tag in code is none: leave such a line to the full parse.
-                let in_code = row.contains('`') || row.starts_with("    ") || row.starts_with('\t');
+                // A tag in code or in a footnote definition is left to the full parse.
+                let in_code = row.contains('`')
+                    || row.starts_with("    ")
+                    || row.starts_with('\t')
+                    || row.trim_start().starts_with("[^");
                 return (!in_code).then_some(AnchorHit::Line(line_ix));
             }
             // So are the lines a tag or a comment goes on over.
