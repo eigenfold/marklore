@@ -83,7 +83,8 @@ pub(crate) struct AppliedOutcome {
     pub skipped_conflicts: usize,
     pub recorded_move: bool,
     pub deferred_undo: Option<DeferredUndo>,
-    pub applied_edits: std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
+    /// What the open copies made of the operation's changes to them.
+    pub open_copies: Vec<marklore_core::treeops::OpenCopy>,
     pub(super) failed: Vec<String>,
     pub(super) unchecked: Vec<String>,
     pub(super) notices: Vec<String>,

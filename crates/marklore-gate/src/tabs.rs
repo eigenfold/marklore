@@ -260,11 +260,15 @@ impl Tab {
             changed: false,
             skipped_conflicts: 0,
             undo_update: None,
+            open_copy: None,
         };
         if self.untitled || !self.is_lazy() || crate::diffview::is_diff(&self.path) {
             return out;
         }
         let is_index = self.is_index_page();
+        let untouched = |rewrite: Option<(&PathBuf, &str, &str)>| {
+            rewrite.map(|(p, before, after)| marklore_core::treeops::OpenCopy::untouched(p.clone(), before, after))
+        };
         let (new_dirty, new_heading) = match &mut self.body {
             TabBody::Lazy(st) if st.generated => return out,
             TabBody::Lazy(st) if st.file_draft.is_none() => {
@@ -293,6 +297,7 @@ impl Tab {
                                 out.changed = true;
                             } else if fd.base != after_t {
                                 out.skipped_conflicts = 1;
+                                out.open_copy = untouched(rewrite);
                             }
                         }
                     }
@@ -322,7 +327,8 @@ impl Tab {
                             if !st.has_unsaved_draft() {
                                 st.file_draft = None;
                             }
-                            out.skipped_conflicts = applied.skipped_conflicts;
+                            out.skipped_conflicts = applied.skipped.len();
+                            out.open_copy = Some(marklore_core::treeops::OpenCopy::new(&patch, &applied));
                             out.undo_update = (!applied.applied_edits.is_empty())
                                 .then_some((p.clone(), live_before, applied));
                             out.changed = true;
@@ -330,7 +336,10 @@ impl Tab {
                     }
                     _ => {
                         let after = rewrite.map(|(_, _, after)| after);
-                        out.skipped_conflicts = usize::from(!was_patched && after != Some(fd.base.as_str()));
+                        if !was_patched && after != Some(fd.base.as_str()) {
+                            out.skipped_conflicts = 1;
+                            out.open_copy = untouched(rewrite);
+                        }
                     }
                 }
                 (st.has_unsaved_draft(), next_heading)
@@ -462,6 +471,7 @@ pub(crate) struct LazyRewriteOutcome {
     pub changed: bool,
     pub skipped_conflicts: usize,
     pub undo_update: Option<(PathBuf, String, marklore_core::treeops::AppliedDraftPatch)>,
+    pub open_copy: Option<marklore_core::treeops::OpenCopy>,
 }
 
 pub(crate) enum StripEntry {
@@ -480,8 +490,7 @@ pub(crate) struct DraftsPatched {
     /// The notes that stand in `pending_updates`, by `path_key`.
     pub updated_keys: HashSet<String>,
     pub lazy_changed: bool,
-    /// The text before and the edits made in it, by `path_key`.
-    pub applied_edits: std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
+    pub open_copies: Vec<marklore_core::treeops::OpenCopy>,
 }
 
 impl Shell {
@@ -497,10 +506,7 @@ impl Shell {
         let mut pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate> = Vec::new();
         let mut updated_keys = HashSet::new();
         let mut patched_keys = HashSet::with_capacity(patches.len());
-        let mut applied_edits: std::collections::HashMap<
-            String,
-            (String, Vec<marklore_core::treeops::TextPatchEdit>),
-        > = std::collections::HashMap::new();
+        let mut open_copies = Vec::new();
         let mut lazy_changed = false;
         for patch in patches {
             let key = marklore_core::treeops::path_key(&patch.path.to_string_lossy());
@@ -512,16 +518,17 @@ impl Shell {
                 }
                 let applied_pair = if let Some(ed_ent) = tab.editor().cloned() {
                     let live_before = ed_ent.read(cx).page_text();
-                    let applied = ed_ent.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
-                    skipped_conflicts += applied.skipped_conflicts;
+                    let applied = ed_ent.update(cx, |ed, cx| ed.apply_draft_patch(patch, crate::editor::PatchUndo::Tree, cx));
+                    skipped_conflicts += applied.skipped.len();
                     Some((live_before, applied))
                 } else if let Some((live_before, applied)) = tab.apply_lazy_draft_patch(patch) {
-                    skipped_conflicts += applied.skipped_conflicts;
+                    skipped_conflicts += applied.skipped.len();
                     lazy_changed |= !applied.applied_edits.is_empty();
                     Some((live_before, applied))
                 } else {
                     None
                 };
+                open_copies.extend(applied_pair.iter().map(|(_, applied)| marklore_core::treeops::OpenCopy::new(patch, applied)));
                 if let Some((live_before, applied)) = applied_pair
                     && live_before_and_applied.as_ref().is_none_or(|(_, kept)| kept.applied_edits.is_empty())
                 {
@@ -536,15 +543,13 @@ impl Shell {
                     marklore_core::treeops::AppliedDraftPatch {
                         text,
                         applied_edits: Vec::new(),
-                        skipped_conflicts: 0,
+                        skipped: Vec::new(),
                     },
                 )
             });
             if !applied.applied_edits.is_empty() {
                 patched_count += 1;
                 patched_links += usize::from(patch.applied_links(&live_before, &applied));
-                applied_edits
-                    .insert(key.clone(), (live_before.clone(), applied.applied_edits.clone()));
             }
             if has_undo
                 && (applied.applied_edits.is_empty() || live_before != patch.base_text)
@@ -565,7 +570,7 @@ impl Shell {
             pending_updates,
             updated_keys,
             lazy_changed,
-            applied_edits,
+            open_copies,
         }
     }
 
@@ -577,6 +582,7 @@ impl Shell {
         has_undo: bool,
         updated_keys: &mut HashSet<String>,
         pending_updates: &mut Vec<crate::treedialogs::PendingDraftUndoUpdate>,
+        open_copies: &mut Vec<marklore_core::treeops::OpenCopy>,
     ) -> (usize, bool) {
         let mut skipped_conflicts = 0usize;
         let mut lazy_changed = false;
@@ -594,6 +600,7 @@ impl Shell {
             );
             skipped_conflicts += out.skipped_conflicts;
             lazy_changed |= out.changed;
+            open_copies.extend(out.open_copy);
             if has_undo
                 && let Some((path, live_before, applied)) = out.undo_update
                 && updated_keys.insert(key)

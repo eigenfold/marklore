@@ -1070,7 +1070,7 @@ mod suite {
                 src.update(cx, |s, cx| match what {
                     "moved" => s.go(far, false, cx),
                     "typed" => s.replace_text_in_range(None, "new ", w, cx),
-                    _ => s.edit_history(false, None, cx),
+                    _ => s.edit_history(false, cx),
                 })
             });
             settle(&mut *vcx);

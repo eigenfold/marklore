@@ -701,46 +701,6 @@ mod suite {
     }
 
     #[test]
-    fn pending_rename_eligibility_checks_rev_text_and_move_id() {
-        let pending = PendingIndexRename {
-            move_id: 5,
-            doc_rev: 10,
-            text: "- [Renamed](Renamed.md)\n".into(),
-            line: 0,
-        };
-        assert!(is_pending_rename_eligible(
-            &pending,
-            10,
-            "- [Renamed](Renamed.md)\n",
-            Some(5),
-        ));
-        assert!(!is_pending_rename_eligible(
-            &pending,
-            11,
-            "- [Renamed](Renamed.md)\n",
-            Some(5),
-        ));
-        assert!(!is_pending_rename_eligible(
-            &pending,
-            10,
-            "- [Edited](Renamed.md)\n",
-            Some(5),
-        ));
-        assert!(!is_pending_rename_eligible(
-            &pending,
-            10,
-            "- [Renamed](Renamed.md)\n",
-            None,
-        ));
-        assert!(!is_pending_rename_eligible(
-            &pending,
-            10,
-            "- [Renamed](Renamed.md)\n",
-            Some(6),
-        ));
-    }
-
-    #[test]
     fn case_recovery_toast_formats_restored_and_stranded_items() {
         assert_eq!(format_case_recovery_toast(&treeops::CaseRecoveryReport::default()), None);
         let report = treeops::CaseRecoveryReport {

@@ -802,9 +802,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !refocus {
+            self.end_body_composition(cx);
+        }
         self.commit_prop_edit_only(refocus, window, cx);
         if !refocus {
-            self.finish_composition(cx);
             self.finish_math_pop(true, cx);
             self.commit_index_inline_edits(window, cx);
         }

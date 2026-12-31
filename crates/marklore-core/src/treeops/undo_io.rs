@@ -6,10 +6,12 @@ use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
 use crate::i18n::{t, tf};
 
+use super::move_undo::reverse_patch;
 use super::{
-    AnchorMove, AppliedDraftPatch, DraftPatch, DraftUndoRecord, FileIdentity, FileRewriteRecord,
-    TextPatchEdit, UndoBatch, UndoKind, apply_draft_patch_preserving_edits,
-    compute_inverse_edits, file_label, lock_tree_writes, path_identity, write_bytes_atomic,
+    AnchorMove, AppliedDraftPatch, CaseTwins, DraftUndoRecord, FileIdentity, FileRewriteRecord,
+    Listings, TextPatchEdit, UndoBatch, UndoKind, apply_draft_patch_preserving_edits,
+    compute_inverse_edits, file_label, lock_tree_writes, path_identity, same_entry,
+    write_bytes_atomic,
 };
 
 const UNDO_HEADER_V1: &str = "marklore-last-move 1";
@@ -142,8 +144,42 @@ fn resolve_backup_path(path: &Path, backups_dir: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// A step's record once text was saved on top of what it had left.
+struct Carried {
+    backup: PathBuf,
+    before: String,
+    after_backup: PathBuf,
+    inverse_edits: Vec<TextPatchEdit>,
+}
+
+/// Takes a step back in `saved_bytes`, keeping what was typed since; None where that text touches
+/// what the step wrote, or what the step had left is not known.
+fn carry_over(
+    path: &Path,
+    after_backup: Option<&Path>,
+    backup: &Path,
+    inverse_edits: &[TextPatchEdit],
+    saved_bytes: &[u8],
+    backups: &Path,
+) -> Option<Carried> {
+    let after = crate::library::read_text_capped(&resolve_backup_path(after_backup?, backups)).ok()?;
+    let patch = reverse_patch(path, after, &resolve_backup_path(backup, backups), inverse_edits)?;
+    let applied = apply_draft_patch_preserving_edits(crate::library::decode_note_str(saved_bytes).ok()?, &patch);
+    if !applied.skipped.is_empty() || applied.applied_edits.is_empty() {
+        return None;
+    }
+    let before = applied.text.as_bytes();
+    Some(Carried {
+        backup: backups::backup(backups, path, before).ok()?,
+        before: backups::sha256_hex(before),
+        after_backup: backups::backup(backups, path, saved_bytes).ok()?,
+        inverse_edits: applied.applied_edits,
+    })
+}
+
 impl UndoBatch {
-    /// One field per tab-separated cell, one record per line.
+    /// One field per tab-separated cell, one record per line. The step this one
+    /// was done on top of follows after a line `earlier`.
     pub fn serialize(&self) -> String {
         let row = |cells: &[&str]| {
             cells.iter().map(|c| undo_escape(c)).collect::<Vec<_>>().join("\t") + "\n"
@@ -188,6 +224,9 @@ impl UndoBatch {
         for a in &self.anchors {
             out += &row(&["anchor", &a.file, &a.from, &a.to]);
         }
+        if let Some(earlier) = &self.earlier {
+            out += &earlier.serialize().replacen(UNDO_HEADER, "earlier", 1);
+        }
         out
     }
 
@@ -212,8 +251,9 @@ impl UndoBatch {
         let (mut parsed_afters, mut parsed_edits, mut parsed_draft_ids) =
             (Vec::new(), Vec::new(), Vec::new());
         let mut edit_owner: Option<EditOwner> = None;
+        let mut earlier = None;
 
-        for line in lines {
+        while let Some(line) = lines.next() {
             let cells = line.split('\t').map(undo_unescape).collect::<Option<Vec<_>>>()?;
             match cells.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
                 ["kind", "rename", name, to] => {
@@ -352,6 +392,10 @@ impl UndoBatch {
                     from: from.to_string(),
                     to: to.to_string(),
                 }),
+                ["earlier"] if !is_v1 => {
+                    let rest: Vec<&str> = std::iter::once(UNDO_HEADER).chain(lines.by_ref()).collect();
+                    earlier = Some(Box::new(Self::parse(&rest.join("\n"))?));
+                }
                 _ => return None,
             }
         }
@@ -400,12 +444,23 @@ impl UndoBatch {
             (kind, None) => kind,
             _ => return None,
         };
-        Some(UndoBatch { kind, moves, move_ids, writes, draft_undos, links, anchors })
+        Some(UndoBatch { kind, moves, move_ids, writes, draft_undos, links, anchors, earlier })
     }
 
+    /// What one undo takes back: from the first step to the last.
     pub fn detail(&self) -> String {
+        let mut first = self;
+        while let Some(earlier) = &first.earlier {
+            first = earlier;
+        }
         match &self.kind {
-            UndoKind::Rename { name, to } => tf!("“{name}”改名为“{to}”", name => name, to => to),
+            UndoKind::Rename { name, to } => {
+                let name = match &first.kind {
+                    UndoKind::Rename { name, .. } => name,
+                    _ => name,
+                };
+                tf!("“{name}”改名为“{to}”", name => name, to => to)
+            }
             UndoKind::Move { name, to } => tf!("“{name}”移到“{to}”", name => name, to => to),
             UndoKind::Repair { name, to } | UndoKind::RepairCreate { name, to, .. } => {
                 tf!("修复了“{name}”中指向“{to}”的链接", name => name, to => to)
@@ -437,105 +492,31 @@ impl UndoBatch {
         Ok(())
     }
 
-    /// Merges a retry's undo batch (`next`) into the original operation's batch
-    /// (`self`) so a single undo reverts the file move, heading, index entry,
-    /// and backlinks together.
-    pub fn merge_continuation(&self, next: Self) -> Self {
-        let kind = match (&self.kind, &next.kind) {
-            (UndoKind::Rename { name, .. }, UndoKind::Rename { to, .. }) => {
-                UndoKind::Rename { name: name.clone(), to: to.clone() }
+    /// This step, done after `earlier` for the same request: one undo takes back both, this one
+    /// first. The two records stay apart, so neither can put its backup over what the other, or
+    /// a person between them, wrote.
+    pub(super) fn on_top_of(mut self, earlier: Option<&Self>) -> Self {
+        self.earlier = earlier.map(|earlier| {
+            let mut earlier = earlier.clone();
+            for w in earlier.writes.iter_mut().filter(|w| w.after_backup.is_none()) {
+                // This step kept a copy of just what that write had left.
+                w.after_backup = self.writes.iter().find(|mine| mine.before == w.after).map(|mine| mine.backup.clone());
             }
-            _ => self.kind.clone(),
-        };
-        let remap_path = |p: &Path| {
-            for (from, to) in &next.moves {
-                if same_path_ci(p, from) {
-                    return to.clone();
-                }
-            }
-            p.to_path_buf()
-        };
-        let mut moves = self.moves.clone();
-        let mut move_ids = self.move_ids.clone();
-        if move_ids.len() < moves.len() {
-            move_ids.resize(moves.len(), None);
-        }
-        for (idx, (from, to)) in next.moves.iter().cloned().enumerate() {
-            let next_id = next.move_ids.get(idx).cloned().flatten();
-            if let Some(pos) = moves.iter().position(|(_, prev_to)| same_path_ci(prev_to, &from)) {
-                if moves[pos].0 == to {
-                    moves.remove(pos);
-                    move_ids.remove(pos);
-                } else {
-                    moves[pos].1 = to;
-                    move_ids[pos] = next_id;
-                }
-            } else {
-                moves.push((from, to));
-                move_ids.push(next_id);
-            }
-        }
-        let mut writes: Vec<FileRewriteRecord> = self
-            .writes
-            .iter()
-            .cloned()
-            .map(|mut w| {
-                w.path = remap_path(&w.path);
-                w
-            })
-            .collect();
-        for sw in next.writes {
-            for (idx, (_, to)) in moves.iter().enumerate() {
-                if same_path_ci(&sw.path, to) && sw.after_id.is_some() {
-                    move_ids[idx] = sw.after_id.clone();
-                }
-            }
-            if let Some(existing) = writes.iter_mut().find(|w| same_path_ci(&w.path, &sw.path)) {
-                existing.after = sw.after;
-                existing.after_backup = sw.after_backup;
-                existing.after_id = sw.after_id;
-                existing.inverse_edits.clear();
-            } else {
-                writes.push(sw);
-            }
-        }
-        let mut draft_undos: Vec<DraftUndoRecord> = self
-            .draft_undos
-            .iter()
-            .cloned()
-            .map(|mut d| {
-                d.path = remap_path(&d.path);
-                d
-            })
-            .collect();
-        for sd in next.draft_undos {
-            if let Some(existing) = draft_undos.iter_mut().find(|d| same_path_ci(&d.path, &sd.path)) {
-                existing.after = sd.after;
-                existing.after_backup = sd.after_backup;
-                existing.saved_id = sd.saved_id;
-                if sd.file_id.is_some() {
-                    existing.file_id = sd.file_id;
-                }
-                existing.inverse_edits.clear();
-            } else {
-                draft_undos.push(sd);
-            }
-        }
-        let mut anchors = self.anchors.clone();
-        anchors.extend(next.anchors);
-        UndoBatch {
-            kind,
-            moves,
-            move_ids,
-            writes,
-            draft_undos,
-            links: self.links || next.links,
-            anchors,
-        }
+            Box::new(earlier)
+        });
+        self
     }
 
-    pub fn has_draft_undo_for(&self, path: &Path) -> bool {
-        self.draft_undos.iter().any(|d| same_path_ci(&d.path, path))
+    /// Whether a step of this undo wrote, patched or moved what is at `path` now. Letter case is
+    /// ignored: `record_saved` tells two such files apart where it reads the folder.
+    pub fn names_file(&self, path: &Path) -> bool {
+        self.draft_undos.iter().map(|d| &d.path)
+            .chain(self.writes.iter().map(|w| &w.path))
+            .chain(self.moves.iter().map(|(_, to)| to))
+            .any(|p| same_path_ci(p, path))
+            || self.earlier.as_ref().is_some_and(|earlier| {
+                earlier.names_file(&self.path_before(path, &CaseTwins::read::<&Path>([])))
+            })
     }
 
     /// Updates a `DraftUndoRecord` after applying `DraftPatch` to an open tab
@@ -558,10 +539,11 @@ impl UndoBatch {
         applied: &AppliedDraftPatch,
         backups: &Path,
     ) -> Result<bool, String> {
+        let mut folders = Listings::default();
         let mut changed = false;
         let mut found = false;
         for rec in &mut self.draft_undos {
-            if !same_path_ci(&rec.path, path) {
+            if !same_entry(&mut folders, &rec.path, path) {
                 continue;
             }
             found = true;
@@ -583,7 +565,7 @@ impl UndoBatch {
             if let Some(w) = self
                 .writes
                 .iter_mut()
-                .find(|w| same_path_ci(&w.path, path) && w.after == after_hash)
+                .find(|w| w.after == after_hash && same_entry(&mut folders, &w.path, path))
             {
                 w.after_backup = Some(
                     backups::backup(backups, &w.path, applied.text.as_bytes())
@@ -595,7 +577,7 @@ impl UndoBatch {
             let file_id = self
                 .writes
                 .iter()
-                .find(|w| same_path_ci(&w.path, path))
+                .find(|w| same_entry(&mut folders, &w.path, path))
                 .and_then(|w| w.after_id.clone())
                 .or_else(|| path_identity(path));
             let mut rec = DraftUndoRecord {
@@ -615,62 +597,134 @@ impl UndoBatch {
         Ok(changed)
     }
 
-    /// Records the exact `FileIdentity` produced by Marklore's own save of a
-    /// patched draft so undo only accepts that identity (or updates records when
-    /// unrelated post-rename typing was saved alongside the patched links).
-    pub fn record_saved_draft(
+    /// The program itself wrote `saved_bytes` at `path`, over `previous` when that is known: a
+    /// person's save, or a later step put back. Every record of this undo follows here and nowhere
+    /// else. A step that left just these bytes takes the new identity. Where text was typed on top,
+    /// the newest step that wrote the file has its reverse edits carried over onto it, so undoing
+    /// keeps that text; where they do not fit, the record stays as it is and undo refuses the file.
+    pub fn record_saved(
         &mut self,
         path: &Path,
+        previous: Option<&[u8]>,
         saved_bytes: &[u8],
         id: Option<FileIdentity>,
         backups: &Path,
     ) -> bool {
+        let mut folders = Listings::default();
+        let (mut at, mut step) = (path.to_path_buf(), Some(self));
+        let (mut changed, mut found) = (false, false);
+        while let Some(batch) = step {
+            changed |= batch.follow_saved(&mut folders, &at, previous, saved_bytes, &id, backups, &mut found);
+            let twins = CaseTwins::present(&mut folders, batch.moves.iter().map(|(_, to)| to));
+            at = batch.path_before(&at, &twins);
+            step = batch.earlier.as_deref_mut();
+        }
+        changed
+    }
+
+    /// `record_saved` for this step alone. `found`: a newer step wrote the file.
+    fn follow_saved(
+        &mut self,
+        folders: &mut Listings,
+        path: &Path,
+        previous: Option<&[u8]>,
+        saved_bytes: &[u8],
+        id: &Option<FileIdentity>,
+        backups: &Path,
+        found: &mut bool,
+    ) -> bool {
         let hash = backups::sha256_hex(saved_bytes);
         let mut changed = false;
-        for rec in &mut self.draft_undos {
-            if !same_path_ci(&rec.path, path) {
-                continue;
+        for ((_, to), slot) in self.moves.iter().zip(&mut self.move_ids) {
+            if id.is_some() && *slot != *id && same_entry(folders, to, path) {
+                slot.clone_from(id);
+                changed = true;
             }
-            if hash == rec.after {
-                if rec.saved_id != id {
-                    rec.saved_id = id.clone();
-                    changed = true;
-                }
-                continue;
-            }
-            if let Some(ab_raw) = &rec.after_backup
-                && !rec.inverse_edits.is_empty()
-                && let Ok(after_base) = crate::library::read_text_capped(&resolve_backup_path(ab_raw, backups))
-                && let Ok(saved_str) = crate::library::decode_note_str(saved_bytes)
+        }
+        // The text a write left is about to be known only from here.
+        for rec in &mut self.writes {
+            if let Some(previous) = previous
+                && rec.after_backup.is_none()
+                && rec.after != hash
+                && rec.after == backups::sha256_hex(previous)
+                && same_entry(folders, &rec.path, path)
+                && let Ok(kept) = backups::backup(backups, &rec.path, previous)
             {
-                let inv_patch = DraftPatch::from_edits(
-                    rec.path.clone(),
-                    after_base,
-                    String::new(),
-                    rec.inverse_edits.clone(),
-                );
-                let applied = apply_draft_patch_preserving_edits(saved_str, &inv_patch);
-                if applied.skipped_conflicts == 0
-                    && !applied.applied_edits.is_empty()
-                    && let Ok(before_bk) = backups::backup(backups, &rec.path, applied.text.as_bytes())
-                    && let Ok(after_bk) = backups::backup(backups, &rec.path, saved_bytes)
-                {
-                    rec.backup = before_bk;
-                    rec.before = backups::sha256_hex(applied.text.as_bytes());
-                    rec.after_backup = Some(after_bk);
-                    rec.after = hash.clone();
-                    rec.inverse_edits = applied.applied_edits;
-                    rec.saved_id = id.clone();
+                rec.after_backup = Some(kept);
+                changed = true;
+            }
+        }
+        if *found {
+            // A newer step comes off first; until then only the file's new identity is followed.
+            for rec in &mut self.draft_undos {
+                if same_entry(folders, &rec.path, path) {
+                    rec.file_id.clone_from(id);
+                    rec.saved_id = None;
                     changed = true;
-                    continue;
                 }
             }
-            if rec.saved_id.is_some() {
-                rec.saved_id = None;
+            for rec in &mut self.writes {
+                if same_entry(folders, &rec.path, path) {
+                    rec.after_id.clone_from(id);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        for rec in &mut self.draft_undos {
+            if !same_entry(folders, &rec.path, path) {
+                continue;
+            }
+            *found = true;
+            if hash == rec.after {
+                changed |= rec.saved_id != *id;
+                rec.saved_id.clone_from(id);
+            } else if let Some(carried) = carry_over(
+                &rec.path, rec.after_backup.as_deref(), &rec.backup, &rec.inverse_edits, saved_bytes, backups,
+            ) {
+                rec.backup = carried.backup;
+                rec.before = carried.before;
+                rec.after_backup = Some(carried.after_backup);
+                rec.after.clone_from(&hash);
+                rec.inverse_edits = carried.inverse_edits;
+                rec.saved_id.clone_from(id);
+                changed = true;
+            } else {
+                changed |= rec.saved_id.take().is_some();
+            }
+        }
+        for rec in &mut self.writes {
+            if !same_entry(folders, &rec.path, path) {
+                continue;
+            }
+            *found = true;
+            if hash == rec.after {
+                changed |= rec.after_id != *id;
+                rec.after_id.clone_from(id);
+            } else if let Some(carried) = carry_over(
+                &rec.path, rec.after_backup.as_deref(), &rec.backup, &rec.inverse_edits, saved_bytes, backups,
+            ) {
+                rec.backup = carried.backup;
+                rec.before = carried.before;
+                rec.after_backup = Some(carried.after_backup);
+                rec.after.clone_from(&hash);
+                rec.inverse_edits = carried.inverse_edits;
+                rec.after_id.clone_from(id);
                 changed = true;
             }
         }
         changed
+    }
+
+    /// Where `path` stood before this step's moves. `twins`: read with its destinations.
+    pub(super) fn path_before(&self, path: &Path, twins: &CaseTwins) -> PathBuf {
+        let back: Vec<(String, String)> = self
+            .moves
+            .iter()
+            .rev()
+            .map(|(from, to)| (to.to_string_lossy().into_owned(), from.to_string_lossy().into_owned()))
+            .collect();
+        PathBuf::from(twins.moved_path(&path.to_string_lossy(), &back))
     }
 
     pub fn apply_draft_updates_and_save(
@@ -686,16 +740,18 @@ impl UndoBatch {
         self.save_final_locked(last_move_path)
     }
 
-    pub fn record_saved_draft_and_save(
+    /// `record_saved` for a save by the person, kept at `last_move_path`.
+    pub fn record_saved_and_save(
         &mut self,
         path: &Path,
+        previous: Option<&[u8]>,
         saved_bytes: &[u8],
         id: Option<FileIdentity>,
         backups: &Path,
         last_move_path: &Path,
     ) -> std::io::Result<bool> {
         let _lock = lock_tree_writes();
-        if !self.record_saved_draft(path, saved_bytes, id, backups) {
+        if !self.record_saved(path, previous, saved_bytes, id, backups) {
             return Ok(false);
         }
         self.save_locked(last_move_path)?;
@@ -770,6 +826,7 @@ impl UndoBatch {
             draft_undos: Vec::new(),
             links: true,
             anchors: Vec::new(),
+            earlier: None,
         }
     }
 
@@ -788,6 +845,9 @@ impl UndoBatch {
                 .after_backup
                 .as_deref()
                 .map(|p| resolve_backup_path(p, backups_dir));
+        }
+        if let Some(earlier) = &mut self.earlier {
+            earlier.rebase_backups(backups_dir);
         }
     }
 

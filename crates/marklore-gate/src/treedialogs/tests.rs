@@ -624,6 +624,7 @@ pub(crate) mod suite {
             }],
             links: false,
             anchors: Vec::new(),
+            earlier: None,
         };
 
         let (wrote, saved_id, updated) = write_save_as_other_and_update_undo(
@@ -1197,14 +1198,12 @@ pub(crate) mod suite {
                 let ed = reload_test_editor(path.clone(), "- [Page](Page.md)\n", cx);
                 let tab = s.insert_tab(path, ed.clone(), false, cx);
                 ed.update(cx, |e, _| {
-                    let (doc_rev, text) = (e.doc_rev(), e.note_text());
-                    let ix = e.index_view.as_mut().unwrap();
+                    e.mark_rename(None, crate::undo::RenameStep { move_id: 1, line: 0 });
+                    assert!(e.undo.rename(1).is_some());
                     if undone {
-                        ix.just_undid_rename = Some(crate::indexview::JustUndidIndexRename { doc_rev, text });
-                    } else {
-                        ix.pending_rename = Some(crate::indexview::PendingIndexRename {
-                            move_id: 1, doc_rev, text, line: 0,
-                        });
+                        let rev = e.doc_rev();
+                        e.undo.rename_undone(1, rev);
+                        assert!(e.undo.future.last().unwrap().rename.is_some());
                     }
                 });
                 s.enqueue_save_as_to(tab, &target, None, None, window, cx);
@@ -1213,8 +1212,8 @@ pub(crate) mod suite {
             cx.run_until_parked();
             cx.update(|cx| ed.update(cx, |e, cx| {
                 assert_eq!(e.file, target);
-                assert!(e.index_view.as_ref().unwrap().pending_rename.is_none());
-                assert!(!e.try_redo_index_rename_guard(cx));
+                assert!(e.undo.rename(1).is_none());
+                assert!(!e.travel_rename(false, cx) && !e.travel_rename(true, cx));
             }));
             drop(cx);
             let _ = std::fs::remove_dir_all(&dir);
@@ -1611,7 +1610,7 @@ pub(crate) mod suite {
         let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
             &dir, scope, &plan, true, &drafts, &backups, None,
         ).unwrap() else { panic!("unchanged plan") };
-        assert!(!outcome.rename.as_ref().unwrap().achieved(None, None, false));
+        assert!(!outcome.rename.as_ref().unwrap().parts(&[]).achieved());
         assert_eq!(outcome.failed, ["New.md"]);
         assert!(outcome.undo.is_none());
 
@@ -1828,6 +1827,7 @@ pub(crate) mod suite {
             draft_undos: Vec::new(),
             links: false,
             anchors: Vec::new(),
+            earlier: None,
         };
         batch.save(file).unwrap();
         assert_eq!(treeops::UndoBatch::load(file).as_ref(), Some(&batch));
@@ -1902,7 +1902,7 @@ pub(crate) mod suite {
             skipped_conflicts: 0,
             recorded_move: false,
             deferred_undo: None,
-            applied_edits: Default::default(),
+            open_copies: Vec::new(),
             failed: vec!["SUMMARY.md".into()],
             unchecked: Vec::new(),
             notices: Vec::new(),
@@ -2005,7 +2005,7 @@ pub(crate) mod suite {
                     None, None, window, cx);
                 assert_eq!(ed.read(cx).note_text(), format!("# New\n\n{expected_body}\n"));
                 let expected = if links == 0 {
-                    tf!("已改名为“{to_display}”", to_display => "New")
+                    tf!("已将标题改为“{to_display}”", to_display => "New")
                 } else {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
@@ -2036,8 +2036,8 @@ pub(crate) mod suite {
             let ed = reload_test_editor(patch.path.clone(), before, cx);
             ed.update(cx, |ed, cx| {
                 ed.marked = Some(0..1);
-                let applied = ed.apply_draft_patch(&patch, cx);
-                assert!(applied.skipped_conflicts > 0);
+                let applied = ed.apply_draft_patch(&patch, crate::editor::PatchUndo::Tree, cx);
+                assert_eq!((applied.skipped.len(), applied.applied_edits.len()), (patch.edits.len(), 0));
                 assert_eq!(ed.marked, Some(0..1));
                 assert_eq!(ed.note_text(), before);
             });
@@ -2076,7 +2076,7 @@ pub(crate) mod suite {
                 ed.apply_save_result("after\n", None, cx);
                 ed.set_file_path(path.clone(), cx);
                 assert!(reload_clean_editor(ed, &path, None, "after\n", cx));
-                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), None, cx).unwrap();
+                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), cx).unwrap();
                 assert_eq!(text, "before\n");
             });
         });
@@ -2743,6 +2743,7 @@ pub(crate) mod suite {
             draft_undos: Vec::new(),
             links: false,
             anchors: Vec::new(),
+            earlier: None,
         };
         let id1 = q.record_move(batch.clone());
         assert_eq!(q.last_move_token(), Some(id1));
@@ -2766,7 +2767,7 @@ pub(crate) mod suite {
 
         // A toast's undo queued behind a second operation must leave that operation intact.
         let toast_id = q.last_move_token().unwrap();
-        q.push_back(TreeOpJob::UndoLastMove { move_id: toast_id, index_origin: None });
+        q.push_back(TreeOpJob::UndoLastMove { move_id: toast_id });
         let next = q.record_move(batch.clone());
         let Some(TreeOpJob::UndoLastMove { move_id, .. }) = q.pop_front() else { panic!("missing undo") };
         assert!(q.take_last_move(move_id).is_none());
@@ -2810,7 +2811,7 @@ pub(crate) mod suite {
             });
             let recent = |path: PathBuf| crate::appshell::plain_path(&path);
             s.recent.entries = vec![recent(from.join("A.md")), recent(dir.join("Restored.md"))];
-            s.tree_queue.push_back(TreeOpJob::UndoLastMove { move_id: 0, index_origin: None });
+            s.tree_queue.push_back(TreeOpJob::UndoLastMove { move_id: 0 });
             show_batch_error(s, treeops::BatchError::Incomplete {
                 message: "rollback".into(),
                 undo: None,

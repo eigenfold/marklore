@@ -1004,12 +1004,7 @@ impl SourceView {
         self.markdown_key(|b| Some(crate::sourceedit::format(&b.text, b.sel().start, b.sel().end, f)), cx);
     }
 
-    pub(crate) fn edit_history(
-        &mut self,
-        redo: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn edit_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.read_only || self.marked.is_some() || self.is_blocked(cx) {
             return;
         }
@@ -1018,7 +1013,7 @@ impl SourceView {
         let cur_sel = (self.buf.anchor, self.buf.head);
         let stepped = self
             .editor
-            .update(cx, |e, cx| e.travel_from_source(redo, &cur_text, cur_sel, window, cx))
+            .update(cx, |e, cx| e.travel_from_source(redo, &cur_text, cur_sel, cx))
             .ok()
             .flatten();
         if let Some((next_text, next_sel)) = stepped {
@@ -2261,8 +2256,8 @@ impl Render for SourceView {
             .map(|d| on_source_action(d, cx, |v, _: &Cut, _, cx| { v.copy(true, cx); }))
             .map(|d| on_source_action(d, cx, |v, _: &Paste, _, cx| v.paste(cx)))
             .map(|d| on_source_action(d, cx, |v, _: &crate::htmlclip::PastePlain, _, cx| v.paste_plain(cx)))
-            .map(|d| on_source_action(d, cx, |v, _: &Undo, w, cx| v.edit_history(false, Some(w), cx)))
-            .map(|d| on_source_action(d, cx, |v, _: &Redo, w, cx| v.edit_history(true, Some(w), cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Undo, _, cx| v.edit_history(false, cx)))
+            .map(|d| on_source_action(d, cx, |v, _: &Redo, _, cx| v.edit_history(true, cx)))
             .map(|d| on_source_action(d, cx, |v, _: &Save, window, cx| v.save_source(window, cx)))
             .map(|d| on_source_action(d, cx, |v, _: &SourceSave, window, cx| v.save_source(window, cx)))
             .map(|d| on_source_action(d, cx, |v, _: &crate::ctxmenu::OpenContextMenu, w, cx| {

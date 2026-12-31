@@ -48,8 +48,6 @@ pub(super) fn apply_index_edit(this_ed: &mut Editor,
     let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
         ix.last_edit_delta = Some((before_rev, after_rev, edit.change));
-        ix.pending_rename = None;
-        ix.just_undid_rename = None;
     }
     true
 }
@@ -82,86 +80,10 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
         ix.focus_line_after = focus_line;
         ix.close_relocate();
         ix.last_edit_delta = None;
-        ix.pending_rename = None;
-        ix.just_undid_rename = None;
         ix.mark_dirty();
     }
     this_ed.on_find_doc_edited(cx);
     cx.notify();
-}
-
-pub(super) fn try_undo_index_rename(
-    this_ed: &mut Editor,
-    window: Option<&mut Window>,
-    cx: &mut Context<Editor>,
-) -> bool {
-    let Some(pending) = this_ed
-        .index_view
-        .as_mut()
-        .and_then(|ix| ix.pending_rename.take())
-    else {
-        return false;
-    };
-    let Some(shell_weak) = this_ed.ai_marks.shell.clone() else {
-        return false;
-    };
-    let Some(shell) = shell_weak.upgrade() else {
-        return false;
-    };
-    let cur_text = this_ed.written_text();
-    let eligible = {
-        let s = shell.read(cx);
-        is_pending_rename_eligible(
-            &pending,
-            this_ed.doc_rev(),
-            &cur_text,
-            s.last_move_token(),
-        )
-    };
-    if !eligible {
-        return false;
-    }
-    let ed_id = cx.entity_id();
-    if let Some(window) = window {
-        window.defer(cx, move |window, cx| {
-            let _ = shell.update(cx, |s, cx| {
-                s.undo_index_rename(ed_id, pending, window, cx);
-            });
-        });
-    } else {
-        crate::treedialogs::enqueue_tree_op_deferred(
-            shell_weak,
-            move |s| {
-                (s.last_move_token() == Some(pending.move_id)).then_some(
-                    crate::treedialogs::TreeOpJob::UndoLastMove {
-                        move_id: pending.move_id,
-                        index_origin: Some((ed_id, pending)),
-                    },
-                )
-            },
-            cx,
-        );
-    }
-    true
-}
-
-pub(super) fn try_redo_index_rename_guard(this_ed: &mut Editor, cx: &mut Context<Editor>) -> bool {
-    let Some(snap) = this_ed
-        .index_view
-        .as_ref()
-        .and_then(|ix| ix.just_undid_rename.as_ref())
-        .cloned()
-    else {
-        return false;
-    };
-    if this_ed.doc_rev() == snap.doc_rev && this_ed.written_text() == snap.text {
-        this_ed.show_toast(marklore_core::i18n::t("改名无法重做"), cx);
-        return true;
-    }
-    if let Some(ix) = &mut this_ed.index_view {
-        ix.just_undid_rename = None;
-    }
-    false
 }
 
 pub(super) use super::create::{
@@ -1313,36 +1235,34 @@ pub(super) fn lead_title_edit(
     keep_unlisted: bool,
     cx: &mut Context<Editor>,
 ) {
-    if this_ed.title_edit().is_some() {
-        let now = current_scan(this_ed);
-        this_ed.relocate_title(Some(&now), Some((before, change)), keep_unlisted, cx);
-    }
+    reconcile_title_edit_after_replace(this_ed, PageEdit::Change { before, change }, keep_unlisted, cx);
 }
 
 pub(super) fn reconcile_title_edit_after_replace(
     this_ed: &mut Editor,
+    edit: PageEdit<'_>,
     keep_unlisted: bool,
     cx: &mut Context<Editor>,
 ) {
     if this_ed.title_edit().is_some() {
-        let scan = this_ed.is_index_view().then(|| current_scan(this_ed));
-        this_ed.relocate_title(scan.as_ref(), None, keep_unlisted, cx);
+        let now = current_scan(this_ed);
+        this_ed.relocate_title(&now, edit, keep_unlisted, cx);
     }
 }
 
 pub(super) fn settle_index_rename(
     this_ed: &mut Editor,
     request: &RenameRequest,
-    committed: bool,
+    end: RenameEnd,
     focus_field: bool,
-    follow: Option<super::title::RenameFollow<'_>>,
     window: Option<&mut Window>,
     cx: &mut Context<Editor>,
 ) -> bool {
-    if !this_ed.finish_title_rename(request, committed, follow, cx) {
+    let done = matches!(end, RenameEnd::Done);
+    if !this_ed.finish_title_rename(request, end, cx) {
         return false;
     }
-    if !committed {
+    if !done {
         if let Some(row_id) = this_ed.title_edit().and_then(|f| f.row_id()).map(str::to_owned)
             && let Some(ix) = &mut this_ed.index_view
         {
@@ -1394,22 +1314,13 @@ pub(super) fn hand_in_index_title(
         }
         Submission::Nothing => None,
         Submission::Label(edit, line) => Some((edit, line)),
-        Submission::Rename {
-            folder,
-            old_name,
-            index_old_name,
-            file_id,
-            shown,
-            next,
-            origin_scan,
-            origin_entry,
-            line,
-            undo_move_id,
-        } => {
+        Submission::Rename(rename) => {
             let (Some(window), Some(shell)) = (window, ed.ai_marks.shell.clone()) else {
                 return TitleHandIn::Held;
             };
-            let Some(request) = ed.submit_title_rename(cx) else { return TitleHandIn::Held };
+            let Some(request) = ed.title_edit_mut().and_then(|f| f.submit(&rename, cx)) else {
+                return TitleHandIn::Held;
+            };
             if let Some(ix) = &mut ed.index_view {
                 ix.mark_dirty();
             }
@@ -1419,23 +1330,7 @@ pub(super) fn hand_in_index_title(
             let page = ed.file.clone();
             window.defer(cx, move |window, cx| {
                 let started = shell.update(cx, |s, cx| {
-                    s.rename_from_index(
-                        ed_id,
-                        request.clone(),
-                        &folder,
-                        &page,
-                        origin_scan,
-                        origin_entry,
-                        &old_name,
-                        index_old_name,
-                        file_id,
-                        undo_move_id,
-                        &next,
-                        &shown,
-                        line,
-                        window,
-                        cx,
-                    )
+                    s.rename_from_index(ed_id, request.clone(), &rename, page, window, cx)
                 }).unwrap_or(false);
                 if !started {
                     let can_focus = shell
@@ -1443,7 +1338,7 @@ pub(super) fn hand_in_index_title(
                         .unwrap_or(false);
                     let _ = ed_weak.update(cx, |e, cx| {
                         e.show_toast(marklore_core::i18n::t("无法发起改名"), cx);
-                        e.settle_index_rename(&request, false, can_focus, None, Some(window), cx);
+                        e.settle_index_rename(&request, RenameEnd::Failed, can_focus, Some(window), cx);
                     });
                 }
             });
@@ -1472,7 +1367,7 @@ pub(super) fn unfinished_index_title_in(
         Submission::Nothing => None,
         Submission::Renaming => Some(UnfinishedTitle::Renaming),
         Submission::Held(why) => Some(UnfinishedTitle::Held(why)),
-        Submission::Rename { .. } => Some(UnfinishedTitle::WillRename),
+        Submission::Rename(_) => Some(UnfinishedTitle::WillRename),
         Submission::Label(..) => Some(UnfinishedTitle::Label),
     }
 }
@@ -1482,7 +1377,7 @@ pub(super) fn unfinished_index_title(ed: &Editor) -> Option<UnfinishedTitle> {
         Submission::Nothing => None,
         Submission::Renaming => Some(UnfinishedTitle::Renaming),
         Submission::Held(why) => Some(UnfinishedTitle::Held(why)),
-        Submission::Rename { .. } => Some(UnfinishedTitle::WillRename),
+        Submission::Rename(_) => Some(UnfinishedTitle::WillRename),
         Submission::Label(..) => Some(UnfinishedTitle::Label),
     }
 }
@@ -1999,17 +1894,6 @@ pub(super) fn build_relocate_choices(
         }
     }
     choices
-}
-
-pub(super) fn is_pending_rename_eligible(
-    pending: &PendingIndexRename,
-    doc_rev: u64,
-    text: &str,
-    last_move_token: Option<u64>,
-) -> bool {
-    last_move_token == Some(pending.move_id)
-        && doc_rev == pending.doc_rev
-        && text == pending.text
 }
 
 pub(super) fn should_publish_relocate(

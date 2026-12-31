@@ -1951,28 +1951,29 @@ impl crate::shell::Shell {
         self.apply_settings(next, window, cx);
     }
 
+    /// The page a rename was handed in on, while its tab is open.
+    pub(crate) fn index_rename_page(&self, orig: &crate::treedialogs::IndexRenameOrigin) -> Option<gpui::Entity<crate::editor::Editor>> {
+        self.tabs.iter().find(|t| t.editor_id() == Some(orig.editor_id)).and_then(|t| t.editor().cloned())
+    }
+
+    /// Closes the title that was handed in and returns the line of its entry.
     pub(crate) fn clear_queued_index_title(
         &mut self,
         orig: &crate::treedialogs::IndexRenameOrigin,
         cx: &mut gpui::Context<Self>,
-    ) {
-        if let Some(ed) = self
-            .tabs
-            .iter()
-            .find(|t| t.editor_id() == Some(orig.editor_id))
-            .and_then(|t| t.editor().cloned())
-        {
-            ed.update(cx, |e, cx| {
-                e.settle_index_rename(&orig.request, true, false, None, None, cx);
-            });
-        }
+    ) -> Option<usize> {
+        self.index_rename_page(orig)?.update(cx, |e, cx| {
+            let line = e.title_edit().filter(|f| f.waiting_for(&orig.request)).and_then(|f| f.line());
+            e.settle_index_rename(&orig.request, crate::indexview::RenameEnd::Done, false, None, cx);
+            line
+        })
     }
 
     pub(crate) fn fail_index_rename(
         &mut self,
         orig: crate::treedialogs::IndexRenameOrigin,
         reason: Option<&str>,
-        follow: Option<crate::indexview::RenameFollow<'_>>,
+        end: crate::indexview::RenameEnd,
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
@@ -1980,14 +1981,9 @@ impl crate::shell::Shell {
             self.show_toast(msg.to_string(), false, cx);
         }
         let can_focus = self.can_return_index_rename_focus(orig.editor_id, window, cx);
-        if let Some(ed) = self
-            .tabs
-            .iter()
-            .find(|t| t.editor_id() == Some(orig.editor_id))
-            .and_then(|t| t.editor().cloned())
-        {
+        if let Some(ed) = self.index_rename_page(&orig) {
             ed.update(cx, |e, cx| {
-                e.settle_index_rename(&orig.request, false, can_focus, follow, Some(window), cx);
+                e.settle_index_rename(&orig.request, end, can_focus, Some(window), cx);
             });
         } else if !self.blocks_shell_keys(cx)
             && self.accepting_input()

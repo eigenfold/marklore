@@ -590,7 +590,7 @@ mod tests {
                 ed.set_file_path("b.md".into(), cx);
                 let text = ed.note_text();
                 assert!(text.contains("tags: [alpha]"));
-                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), None, cx).unwrap();
+                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, before);
             });
         });
@@ -629,7 +629,7 @@ mod tests {
                     assert!(snap.index_line.is_none() && snap.index_page_op.is_none());
                 }
                 let text = ed.note_text();
-                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), None, cx).unwrap();
+                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, "");
             });
         });

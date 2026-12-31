@@ -629,11 +629,8 @@ impl Editor {
         self.has_unfinished_index_title() || self.blocks_tree_patch(cx)
     }
 
-    /// The frozen field belongs to the rename, not the page being rewritten.
-    /// Its place follows the page and its request survives a missing row.
-    pub(crate) fn blocks_tree_patch(&self, cx: &App) -> bool {
-        self.has_pending_index_input() || self.has_non_title_input(cx)
-    }
+    /// A title being typed is no part of the page's text, and its place follows the patch.
+    pub(crate) fn blocks_tree_patch(&self, cx: &App) -> bool { self.has_non_title_input(cx) }
 
     /// Whether a write from outside (external change, tree operation, queued link repair)
     /// may replace this page whole.
@@ -937,12 +934,20 @@ impl Editor {
         true
     }
 
+    /// What is being composed in the body becomes its text. This comes before anything that moves
+    /// the places of the body, by which the composed text is found.
+    pub(crate) fn end_body_composition(&mut self, cx: &mut Context<Self>) {
+        self.end_source_composition(cx);
+        self.finish_composition(cx);
+    }
+
     /// Commits every open field except an index title (shared by Save and Save As).
     pub(crate) fn commit_non_title_edits(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.end_body_composition(cx);
         self.commit_image_box(cx);
         match window {
             Some(w) => self.commit_prop_edit_only(false, w, cx),
@@ -950,7 +955,6 @@ impl Editor {
         }
         self.commit_open_footnote();
         self.flush_source_before_save(cx);
-        self.finish_composition(cx);
         self.finish_math_pop(true, cx);
         self.take_away_emptied_frontmatter(cx);
     }
@@ -1005,17 +1009,16 @@ impl Editor {
         redo: bool,
         cur_text: &str,
         cur_sel: (usize, usize),
-        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<(String, Option<(usize, usize)>)> {
         if self.is_generated_index() {
             return None;
         }
-        if self.try_index_rename_history(redo, window, cx) {
-            return None;
-        }
         self.undo.redo_steps(self.doc_rev());
         loop {
+            if self.travel_rename(redo, cx) {
+                return None;
+            }
             let s = if redo { self.undo.future.pop() } else { self.undo.past.pop() }?;
             let target = self.undo.snapshot_text(&s, &mut self.doc);
             if target == cur_text {

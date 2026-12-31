@@ -270,6 +270,7 @@ fn undo_batch_survives_odd_characters() {
         }],
         links: false,
         anchors: vec![treeops::AnchorMove { file: "C:\\lib\\n.md".into(), from: "a".into(), to: "b\\t".into() }],
+        earlier: None,
     };
     assert_eq!(UndoBatch::parse(&batch.serialize()), Some(batch));
     assert_eq!(UndoBatch::parse("something else\n"), None);

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use marklore_core::cell::CellRect;
 use marklore_core::doc::Document;
 use marklore_core::edit::{Caret, TextPath};
+use marklore_core::formula::map_offset;
 use marklore_core::refdefs::RefDefs;
+use marklore_core::treeops::{DraftPatch, apply_draft_patch_preserving_edits};
 
 pub(crate) use marklore_core::doc::BlockSnapshot as SavedBlock;
 
@@ -33,6 +35,15 @@ pub(crate) struct Snapshot {
     pub(crate) source_sel: Option<(usize, usize)>,
     pub(crate) index_line: Option<usize>,
     pub(crate) index_page_op: Option<crate::indexview::CreatedPageEffect>,
+    /// Set in a step that holds no text: a rename begun on this page.
+    pub(crate) rename: Option<RenameStep>,
+}
+
+/// A rename at its place among the page's own steps. The tree undoes it, by its record of the move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RenameStep {
+    pub(crate) move_id: u64,
+    pub(crate) line: usize,
 }
 
 /// What an edit was (a composition groups only with typing).
@@ -179,6 +190,21 @@ impl UndoLog {
         let mut st = self.shadow.borrow_mut();
         st.0 = None;
         st.1.clear();
+    }
+
+    /// A tree operation patched the note, whose steps are texts now: each step gets the patch too, so
+    /// that going back to one takes back only what was typed after it.
+    pub(crate) fn rebase(&mut self, patch: &DraftPatch) {
+        for snap in &mut self.past {
+            let Some(raw) = &mut snap.raw_text else { continue };
+            let next = apply_draft_patch_preserving_edits(raw, patch);
+            if let Some((anchor, head)) = &mut snap.source_sel {
+                let moved: Vec<_> = next.applied_edits.iter().map(|e| (e.start..e.end, e.new.len())).collect();
+                (*anchor, *head) = (map_offset(*anchor, &moved), map_offset(*head, &moved));
+            }
+            *raw = next.text;
+        }
+        self.close();
     }
 
     pub(crate) fn snapshot_text(&self, snap: &Snapshot, doc: &mut Document) -> String {
@@ -385,6 +411,41 @@ impl UndoLog {
         self.push(snap);
     }
 
+    fn rename_at(&self, move_id: u64) -> Option<usize> {
+        self.past.iter().rposition(|s| s.rename.is_some_and(|r| r.move_id == move_id))
+    }
+
+    /// The step of the rename `move_id`, and whether it is the next one to undo.
+    pub(crate) fn rename(&self, move_id: u64) -> Option<(RenameStep, bool)> {
+        let at = self.rename_at(move_id)?;
+        Some((self.past[at].rename?, at + 1 == self.past.len()))
+    }
+
+    /// `mark` is a rename just written. One that goes on with the rename `continued` keeps the
+    /// place of that one: what was typed between the two stays above it.
+    pub(crate) fn mark_rename(&mut self, continued: Option<u64>, mark: Snapshot) {
+        match continued.and_then(|id| self.rename_at(id)) {
+            Some(at) => self.past[at].rename = mark.rename,
+            None => self.isolated(mark),
+        }
+    }
+
+    /// The rename `move_id` can no longer be undone.
+    pub(crate) fn forget_rename(&mut self, move_id: u64) {
+        self.past.retain(|s| s.rename.is_none_or(|r| r.move_id != move_id));
+    }
+
+    /// The rename `move_id` was undone, and the note stands at `rev`: its step waits among the
+    /// redo steps, where it says that a rename cannot be done again.
+    pub(crate) fn rename_undone(&mut self, move_id: u64, rev: u64) {
+        if let Some(at) = self.rename_at(move_id) {
+            let step = self.past.remove(at);
+            self.future.clear();
+            self.future.push(step);
+            self.moved_to(rev);
+        }
+    }
+
     /// The redo steps, dropped first if the note changed since they were made.
     pub(crate) fn redo_steps(&mut self, rev: u64) -> &mut Vec<Snapshot> {
         if self.future_rev != rev {
@@ -456,6 +517,8 @@ impl UndoLog {
     /// The note stopped being the index page its steps were made in: undo and
     /// redo travel its text, but no longer recycle or restore pages created from it.
     pub(crate) fn forget_index_effects(&mut self) {
+        self.past.retain(|s| s.rename.is_none());
+        self.future.retain(|s| s.rename.is_none());
         for snap in self.past.iter_mut().chain(self.future.iter_mut()) {
             snap.index_line = None;
             snap.index_page_op = None;
@@ -464,6 +527,14 @@ impl UndoLog {
 
     pub(crate) fn clear(&mut self) {
         self.past.clear();
+        self.future.clear();
+        self.close();
+    }
+
+    /// The note was read anew, and the texts of its steps are not its own any more. A rename has
+    /// none: the tree can still undo it.
+    pub(crate) fn drop_texts(&mut self) {
+        self.past.retain(|s| s.rename.is_some());
         self.future.clear();
         self.close();
     }
@@ -509,6 +580,7 @@ mod tests {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         });
         log.moved_to(3);
         assert!(log.can_redo(3));
@@ -608,6 +680,7 @@ mod tests {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         });
         log.future.push(Snapshot {
             blocks: Vec::new(),
@@ -624,6 +697,7 @@ mod tests {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         });
 
         assert!(!log.join_source(SKind::Typing, 10, 0, 1, t0));
@@ -670,6 +744,7 @@ mod tests {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         });
         log.future.push(Snapshot {
             blocks: Vec::new(),
@@ -686,6 +761,7 @@ mod tests {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         });
         log.moved_to(4);
         assert!(log.can_redo(4));

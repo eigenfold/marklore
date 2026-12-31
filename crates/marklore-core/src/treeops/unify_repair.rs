@@ -430,6 +430,7 @@ pub(super) fn execute_unify_with_undo_hook(
             draft_undos: draft_undos.clone(),
             links: true,
             anchors: Vec::new(),
+            earlier: None,
         });
     let prev_last_move = UndoBatch::save_ahead(last_move_path, pre_undo.as_ref())?;
 
@@ -442,6 +443,7 @@ pub(super) fn execute_unify_with_undo_hook(
         draft_undos: Vec::new(),
         links: true,
         anchors: Vec::new(),
+        earlier: None,
     };
     relocate_batch_or_rollback(
         &planned_moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {},
@@ -468,6 +470,7 @@ pub(super) fn execute_unify_with_undo_hook(
             draft_undos,
             links: true,
             anchors: Vec::new(),
+            earlier: None,
         }
     });
     let notices = keep_last_move(last_move_path, pre_undo.is_some(), undo.as_ref(), prev_last_move);
@@ -810,6 +813,7 @@ pub fn apply_index_repair(
             draft_undos: Vec::new(),
             links: false,
             anchors: Vec::new(),
+            earlier: None,
         };
         if let Some(lmp) = last_move_path {
             let _ = undo.save_locked(lmp);

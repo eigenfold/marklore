@@ -136,7 +136,27 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub(crate) use crate::undo::Snapshot;
-use crate::undo::Kind;
+use crate::indexview::PageEdit;
+use crate::undo::{Kind, RenameStep};
+
+/// Who takes the patch of a tree operation back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatchUndo {
+    /// The tree, with the rest of its operation: the page keeps no step of its own for it.
+    Tree,
+    /// The page, by one step.
+    Page,
+}
+
+/// What puts another text in the place of the note's text.
+enum NewText<'a> {
+    /// An edit with a step of its own.
+    Step,
+    /// The source pane, which keeps its steps itself.
+    Pane,
+    /// A patch; `rebase` has the page's steps patched like the page.
+    Patch { edit: PageEdit<'a>, rebase: Option<&'a marklore_core::treeops::DraftPatch> },
+}
 
 struct Composition {
     before: Snapshot,
@@ -589,14 +609,15 @@ impl Editor {
     pub(crate) fn apply_draft_patch(
         &mut self,
         patch: &marklore_core::treeops::DraftPatch,
+        undo: PatchUndo,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
-        let keep_unlisted = self.has_unfinished_index_title();
-        if self.is_diff() || self.blocks_tree_patch(cx) {
+        let diff = self.is_diff();
+        if diff || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
-                text: if self.is_diff() { self.saved_text().clone() } else { self.page_text() },
+                text: if diff { self.saved_text().clone() } else { self.page_text() },
                 applied_edits: Vec::new(),
-                skipped_conflicts: if self.is_diff() { 0 } else { patch.edits.len() },
+                skipped: if diff { Vec::new() } else { (0..patch.edits.len()).collect() },
             };
         }
         if !self.modes.is_source() && !self.modes.sync_echo_guard.get() {
@@ -607,12 +628,30 @@ impl Editor {
         if applied.applied_edits.is_empty() {
             return applied;
         }
+        let keep_unlisted = self.has_unfinished_index_title();
+        // The title being typed stands where its entry is in the very text that is patched.
+        self.reconcile_title_edit_after_replace(PageEdit::Typing, true, cx);
+        let edit = PageEdit::Patch { before: &live_text, edits: &applied.applied_edits };
+        if undo == PatchUndo::Page {
+            let mut before = self.snapshot();
+            before.blocks.clear();
+            before.raw_text = Some(live_text.clone());
+            if let Some(src) = self.modes.source.as_ref().filter(|_| self.modes.is_source()) {
+                let buf = &src.read(cx).buf;
+                before.source_sel = Some((buf.anchor, buf.head));
+            }
+            self.undo.isolated(before);
+        }
+        let rebase = (undo == PatchUndo::Tree).then_some(patch);
         if self.modes.is_source()
             && let Some(src) = self.modes.source.clone()
         {
             src.update(cx, |s, cx| s.apply_text_edits(&applied.applied_edits, cx));
             let mut old_doc = self.replace_doc(Self::open_doc_for_file(&self.file, &applied.text));
             self.undo.materialize_raw_text(&mut old_doc);
+            if let Some(patch) = rebase {
+                self.undo.rebase(patch);
+            }
             self.bump_rev();
             self.caret = self.sanitize_caret_cached(self.caret.clone());
             self.anchor = None;
@@ -620,7 +659,7 @@ impl Editor {
             self.undo.init_shadow(&self.doc, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
-            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
+            self.reconcile_title_edit_after_replace(edit, keep_unlisted, cx);
             self.on_find_doc_edited(cx);
             cx.notify();
             return applied;
@@ -628,13 +667,13 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.replace_whole_document_text_inner(&applied.text, false, cx);
+        self.replace_whole_document_text_inner(&applied.text, NewText::Patch { edit, rebase }, cx);
         self.refresh_dirty(&applied.text);
         applied
     }
 
     pub(crate) fn replace_whole_document_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.replace_whole_document_text_inner(text, false, cx);
+        self.replace_whole_document_text_inner(text, NewText::Step, cx);
     }
 
     /// Applies a source-pane refresh without clearing the tab's undo history
@@ -644,13 +683,13 @@ impl Editor {
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        self.replace_whole_document_text_inner(text, true, cx);
+        self.replace_whole_document_text_inner(text, NewText::Pane, cx);
     }
 
     fn replace_whole_document_text_inner(
         &mut self,
         text: &str,
-        from_source: bool,
+        from: NewText<'_>,
         cx: &mut Context<Self>,
     ) {
         if !self.modes.sync_echo_guard.get() {
@@ -658,7 +697,7 @@ impl Editor {
         }
         let keep_unlisted = self.has_unfinished_index_title();
         self.drop_math_pop();
-        if !from_source {
+        if matches!(from, NewText::Step) {
             self.checkpoint_isolated();
         }
         let (new_doc, next_diff) = self.open_reader_doc(text);
@@ -698,9 +737,19 @@ impl Editor {
         self.composition_before = None;
         self.stored_marks = None;
         self.undo.materialize_raw_text(&mut old);
-        if from_source {
-            self.undo.follow_rev(prev_rev, self.doc_rev);
-        }
+        let edit = match from {
+            NewText::Step => PageEdit::Replaced,
+            NewText::Pane => {
+                self.undo.follow_rev(prev_rev, self.doc_rev);
+                PageEdit::Typing
+            }
+            NewText::Patch { edit, rebase } => {
+                if let Some(patch) = rebase {
+                    self.undo.rebase(patch);
+                }
+                edit
+            }
+        };
         self.undo.init_shadow(&self.doc, self.doc_rev);
         if self.is_diff() || self.modes.verbatim.is_some() {
             self.refresh_dirty(text);
@@ -712,7 +761,7 @@ impl Editor {
         self.sync_list_after_replace(lo, old_hi, new_hi);
         self.note_heights_if_refs_changed(old.ref_defs().hash());
         self.settle();
-        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
+        self.reconcile_title_edit_after_replace(edit, keep_unlisted, cx);
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -1119,7 +1168,16 @@ impl Editor {
             source_sel: None,
             index_line: None,
             index_page_op: None,
+            rename: None,
         }
+    }
+
+    /// A rename begun on this page takes its place among the page's own steps.
+    pub(crate) fn mark_rename(&mut self, continued: Option<u64>, step: RenameStep) {
+        let mut mark = self.snapshot();
+        mark.blocks.clear();
+        (mark.ref_defs, mark.inline_source, mark.rename) = (None, None, Some(step));
+        self.undo.mark_rename(continued, mark);
     }
 
     /// An edit made already, from the note as `snap` holds it, as one undo step.
@@ -1213,29 +1271,38 @@ impl Editor {
         cx.notify();
     }
 
-    fn allows_undo_step(&self, raw_top: bool) -> bool {
+    fn allows_undo_step(&self, top: Option<&Snapshot>) -> bool {
+        let raw_top = top.is_some_and(|s| s.raw_text.is_some() || s.rename.is_some());
         can_undo_or_redo(
             self.can_format(), self.modes.is_read(), self.modes.rich_ok, self.modes.rich_blocked,
             self.is_diff(), self.is_index_view(), self.is_generated_index(), raw_top, self.marked.is_some(),
         )
     }
 
-    pub(crate) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
-        let raw_top = self.undo.past.last().is_some_and(|s| s.raw_text.is_some());
-        if !self.allows_undo_step(raw_top) { return; }
-        if self.try_index_rename_history(false, Some(window), cx) { return; }
+        if !self.allows_undo_step(self.undo.past.last()) { return; }
         self.travel(false, cx);
     }
 
     pub(crate) fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         if self.has_l3_modal() { return; }
         self.commit_pending_source(cx);
-        let raw_top = self.undo.future.last().is_some_and(|s| s.raw_text.is_some());
-        if !self.allows_undo_step(raw_top) { return; }
-        if self.try_index_rename_history(true, None, cx) { return; }
+        if !self.allows_undo_step(self.undo.future.last()) { return; }
         self.travel(true, cx);
+    }
+
+    /// The next step is a rename: the tree undoes it, and the step stays until that is done.
+    pub(crate) fn travel_rename(&mut self, redo: bool, cx: &mut Context<Self>) -> bool {
+        let steps = if redo { &self.undo.future } else { &self.undo.past };
+        let Some(RenameStep { move_id, .. }) = steps.last().and_then(|s| s.rename) else { return false };
+        if redo {
+            self.show_toast(marklore_core::i18n::t("改名无法重做"), cx);
+        } else if let Some(shell) = self.ai_marks.shell.clone() {
+            crate::treedialogs::enqueue_tree_op_deferred(shell, move |s| s.tree_queue.undo_job(move_id), cx);
+        }
+        true
     }
 
     /// One step back (undo) or forward (redo) through the history, the note
@@ -1243,6 +1310,7 @@ impl Editor {
     fn travel(&mut self, redo: bool, cx: &mut Context<Self>) {
         self.undo.redo_steps(self.doc_rev);
         loop {
+            if self.travel_rename(redo, cx) { return; }
             let Some(s) = (if redo { self.undo.future.pop() } else { self.undo.past.pop() }) else { return };
             let mut here = self.snapshot();
             if let Some(raw) = s.raw_text.clone() {
@@ -1953,7 +2021,7 @@ impl Editor {
         res
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         if self.has_l3_modal() || self.marked.is_some() {
             return;
         }
@@ -2117,6 +2185,7 @@ impl Editor {
     }
 
     pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
+    pub(crate) fn title_edit_mut(&mut self) -> Option<&mut crate::indexview::TitleEditState> { self.index_title.as_mut() }
     pub(crate) fn open_title_field(&mut self, field: crate::indexview::TitleEditState) {
         self.index_title.get_or_insert(field);
     }
@@ -2136,43 +2205,32 @@ impl Editor {
         true
     }
 
-    pub(crate) fn submit_title_rename(&mut self, cx: &mut Context<Self>) -> Option<crate::indexview::RenameRequest> {
-        self.index_title.as_mut()?.submit(cx)
-    }
-
+    /// The field that waits for `request` ends with it, or can be typed in again.
     pub(crate) fn finish_title_rename(
         &mut self,
         request: &crate::indexview::RenameRequest,
-        done: bool,
-        follow: Option<crate::indexview::RenameFollow<'_>>,
+        end: crate::indexview::RenameEnd,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.index_title.as_ref().is_some_and(|f| f.waiting_for(request)) {
+        let Some(field) = self.index_title.as_mut().filter(|f| f.waiting_for(request)) else {
             return false;
-        }
-        if done {
+        };
+        if matches!(end, crate::indexview::RenameEnd::Done) {
             return self.close_title_if(|_| true, cx);
         }
-        if let Some(field) = self.index_title.as_mut() {
-            field.retry(cx);
-        }
-        if let Some(f) = follow && self.is_index_view() {
-            let scan = crate::indexview::current_scan(self);
-            if let Some(field) = self.index_title.as_mut() {
-                field.follow_rename(&scan, &f);
-            }
-        }
+        field.retry(end, cx);
         true
     }
 
     pub(crate) fn relocate_title(
         &mut self,
-        scan: Option<&std::sync::Arc<marklore_core::index_list::IndexScan>>,
-        edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+        now: &std::sync::Arc<marklore_core::index_list::IndexScan>,
+        edit: PageEdit<'_>,
         keep_unlisted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.close_title_if(|field| !field.relocate(scan, edit, keep_unlisted), cx);
+        let shown = self.is_index_view();
+        self.close_title_if(|field| !field.relocate(now, shown, edit, keep_unlisted), cx);
     }
 
     /// A tree operation may take only changes to the page itself. A pending
@@ -2301,7 +2359,7 @@ impl Editor {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
             let keep_unlisted = self.has_unfinished_index_title();
             self.index_view = None;
-            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
+            self.reconcile_title_edit_after_replace(PageEdit::Typing, keep_unlisted, cx);
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2317,6 +2375,18 @@ impl Editor {
     }
 
     pub(crate) fn apply_document_text(&mut self, text: String, dirty: bool, cx: &mut Context<Self>) {
+        self.apply_new_text(text, PageEdit::Replaced, dirty, cx);
+    }
+
+    /// The file of this note, read as `before`, was written by a tree operation as `after`.
+    pub(crate) fn take_rewritten_text(&mut self, before: &str, after: &str, cx: &mut Context<Self>) {
+        self.undo.drop_texts();
+        self.reconcile_title_edit_after_replace(PageEdit::Typing, true, cx);
+        let patch = marklore_core::treeops::DraftPatch::from_texts(self.file.clone(), before.into(), after.into());
+        self.apply_new_text(after.into(), PageEdit::Patch { before, edits: &patch.edits }, false, cx);
+    }
+
+    fn apply_new_text(&mut self, text: String, edit: PageEdit<'_>, dirty: bool, cx: &mut Context<Self>) {
         let keep_unlisted = self.has_unfinished_index_title();
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
@@ -2339,7 +2409,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
+        self.reconcile_title_edit_after_replace(edit, keep_unlisted, cx);
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2622,14 +2692,13 @@ impl Editor {
     }
 
     pub(crate) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_image_box(cx);
-        self.commit_prop_edit(false, window, cx);
-        self.commit_open_footnote();
-        self.flush_source_before_save(cx);
+        self.commit_non_title_edits(Some(window), cx);
+        self.commit_index_inline_edits(window, cx);
     }
 
     /// Takes what is typed in an open field into the note before its tab or window closes.
     pub(crate) fn commit_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_body_composition(cx);
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
@@ -2693,6 +2762,8 @@ impl Editor {
     pub(crate) fn save_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.commit_edits_quiet(cx);
         self.stamp_modified_before_save(cx);
+        let previous = self.saved_text().clone();
+        let over = marklore_core::treeops::path_identity(&self.file);
         let result = self.write_file();
         if result.is_ok() {
             let text = self.saved_text().clone();
@@ -2702,7 +2773,7 @@ impl Editor {
                 let path = self.file.clone();
                 let id = self.last_saved_id().cloned();
                 cx.spawn(async move |_, cx| {
-                    let _ = shell.update(cx, |s, _| s.record_marklore_save(&path, &text, id));
+                    let _ = shell.update(cx, |s, cx| s.record_marklore_save(&path, &previous, &text, over, id, cx));
                 })
                 .detach();
             }
