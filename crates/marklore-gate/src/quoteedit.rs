@@ -1794,7 +1794,7 @@ impl Editor {
         if self.dragging && self.autoscroll.is_none() {
             let view = self.effective_drag_viewport();
             let list = self.list.clone();
-            let resumed = self.drag_state_mut().edge_track.resume_if_grown(&list, view);
+            let resumed = self.drag_state_mut().edge_track.resume_if_room(&list, view);
             if let Some(pos) = resumed {
                 self.autoscroll = Some(pos);
                 self.step_edge_scroll(0.0, window, cx);
@@ -2868,7 +2868,18 @@ impl Editor {
         self.sync_hit_geometry(0.0, false);
     }
 
-    /// Ends a held drag where it is; later moves leave what is typed then alone.
+    /// Ends a held drag without a release: Escape, the focus or the window gone,
+    /// the button let go elsewhere, a menu. The last place of the pointer counts
+    /// although no frame has shown it yet.
+    pub(crate) fn finish_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_drag_move(cx);
+        if let Some(pos) = self.drag_state_mut().pending_drag_sample.take() {
+            self.apply_pointer_drag_at(pos, false, cx);
+        }
+        self.stop_drag()
+    }
+
+    /// Drops a held drag where it is; later moves leave what is typed then alone.
     pub(crate) fn stop_drag(&mut self) -> bool {
         let was_outer = self.dragging
             || self.autoscroll.is_some()

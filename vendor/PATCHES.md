@@ -377,6 +377,17 @@ gpui-fast crates goes with them.
   (marklore, tests only): also give what is drawn inside rounded clips, which
   has a scene of its own; a test that counted only the root took a drawn table
   or picture for a missing one.
+- `src/elements/div.rs` `ScrollHandle::own_wheel`, `src/elements/list.rs`
+  `ListState::own_wheel` (marklore): the element's own wheel listener hands the
+  event to the application's handler (`fast/page_wheel.rs` `WheelOwner`) and
+  moves nothing itself. Before, whatever the application left unused (a
+  sideways or slanting event) moved the element beneath it, and nobody was
+  told; and a listener of the application's own beside the element's came
+  before those of the boxes in it, so the outer of two boxes moved
+  (`smooth_scroll.rs` `SmoothWheel`).
+- `src/app.rs` `App::on_entity_release` (marklore): `observe_release` for a
+  caller that knows the entity by its id alone, so what is kept for a view can
+  go with the view.
 
 ## Dropped in the 0.1.24 rebase
 

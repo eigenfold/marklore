@@ -1941,8 +1941,9 @@ impl Shell {
         waited | pk.update(cx, |p, cx| p.is_sidebar_active() && p.dismiss(false, None, cx))
     }
 
-    /// Runs only after the library tree actually moved or started gliding.
-    pub(super) fn on_sidebar_tree_scrolled(&mut self, cx: &mut Context<Self>) {
+    /// Runs only after the library tree or the search results, whichever the
+    /// sidebar shows, actually moved or started gliding.
+    pub(crate) fn on_sidebar_list_scrolled(&mut self, cx: &mut Context<Self>) {
         self.dismiss_list_peek(cx);
         if let Some(tree) = self.tree.as_mut()
             && tree.kb_tip
