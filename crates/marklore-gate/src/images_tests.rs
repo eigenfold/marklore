@@ -894,20 +894,20 @@ mod suite {
         store.begin_paint_frame(10);
         {
             let mut c = store.cache.borrow_mut();
-            let (frame, epoch) = (c.paint_frame, c.screen_epoch);
-            c.evicted_entries.insert(ImageKey::DataHash(1), (frame, epoch));
+            let frames = c.bitmaps.frames();
+            c.evictions.record(&ImageKey::DataHash(1), frames);
             // Same frame / same screen: re-requesting an evicted entry is thrash.
             c.note_entry_miss(&ImageKey::DataHash(1), "test");
-            assert_eq!(c.entry_thrash, 1);
+            assert_eq!(c.evictions.repeated(), 1);
 
-            c.evicted_entries.insert(ImageKey::DataHash(2), (frame, epoch));
+            c.evictions.record(&ImageKey::DataHash(2), frames);
         }
         // Advancing frame + screen_sig (prepaint on next scroll frame) clears same-screen epoch -> not thrash.
         store.begin_paint_frame(20);
         {
             let mut c = store.cache.borrow_mut();
             c.note_entry_miss(&ImageKey::DataHash(2), "test");
-            assert_eq!(c.entry_thrash, 1);
+            assert_eq!(c.evictions.repeated(), 1);
         }
     }
 
