@@ -46,7 +46,7 @@ use crate::imgdecode::{
 use gpui::SvgRenderer;
 #[cfg(test)]
 use crate::imgdecode::{decode_local_raster, svg_content, target_decode_max_dim};
-use raster_cache::{MAX_GPU_TEXTURE_DIM, RasterCache, RasterQueue};
+use raster_cache::{Evictions, MAX_GPU_TEXTURE_DIM, RasterCache, RasterQueue};
 
 pub(crate) fn init_grants(cx: &mut App) {
     imggrants::snapshot(cx);
@@ -362,7 +362,7 @@ impl ImageStore {
     #[cfg(any(feature = "shot", test))]
     pub(crate) fn thrash_count(&self) -> u64 {
         let c = self.cache.borrow();
-        c.entry_thrash + c.bitmaps.thrash_count()
+        c.evictions.repeated() + c.bitmaps.thrash_count()
     }
 
     #[cfg(feature = "shot")]
@@ -404,7 +404,7 @@ impl ImageStore {
         upgrading: bool,
     ) {
         let mut c = self.cache.borrow_mut();
-        let painted_frame = c.paint_frame;
+        let painted_frame = c.bitmaps.frames().current();
         c.resolution_records.insert(
             (block, key.clone()),
             ImageResolutionRecord {
@@ -466,7 +466,7 @@ impl ImageStore {
             let mut c = self.cache.borrow_mut();
             let anim_budget = Arc::clone(&c.anim_budget);
             c.record_row_entry(block_ix, &key);
-            let paint_frame = c.paint_frame;
+            let paint_frame = c.bitmaps.frames().current();
             c.clock += 1;
             let tick = c.clock;
             match c.entries.get_mut(&key) {
@@ -580,7 +580,7 @@ impl ImageStore {
         mut drop_image: impl FnMut(DroppedImage),
     ) -> bool {
         let mut c = self.cache.borrow_mut();
-        let paint_frame = c.paint_frame;
+        let paint_frame = c.bitmaps.frames().current();
         c.clock += 1;
         let tick = c.clock;
         match res {
@@ -667,8 +667,7 @@ impl ImageStore {
         match res {
             Ok((decoded, meta, decoded_max_dim)) => {
                 Self::forget_changed_svg_in(&mut c, &key, prior, Some(meta), &mut drop_image);
-                #[cfg(any(feature = "shot", test))]
-                c.evicted_entries.remove(&key);
+                c.evictions.forget(&key);
                 if crate::links::is_script_mode() && let ImageKey::Local(source) = &key {
                     crate::log(&format!("image loaded: {}", source.path.display()));
                 }
@@ -688,7 +687,7 @@ impl ImageStore {
                 };
                 c.clock += 1;
                 let last_used = c.clock;
-                let painted_frame = if waiters.is_empty() { 0 } else { c.paint_frame };
+                let painted_frame = if waiters.is_empty() { 0 } else { c.bitmaps.frames().current() };
                 c.entries.insert(
                     key.clone(),
                     Entry::Loaded {
@@ -990,7 +989,7 @@ impl ImageStore {
         if c.failed_variants.contains(&(pic.clone(), size)) {
             return SvgBitmapAction::Wait(stand_in);
         }
-        let paint_frame = c.paint_frame;
+        let paint_frame = c.bitmaps.frames().current();
         c.clock += 1;
         let tick = c.clock;
         if let Some(Entry::Loaded { image: ImageContent::Svg { tree, .. }, last_used, painted_frame, .. }) =
@@ -1039,7 +1038,7 @@ impl ImageStore {
             }
             PaintImage::Raster { .. } => {
                 c.record_row_entry(block, img_key);
-                let paint_frame = c.paint_frame;
+                let paint_frame = c.bitmaps.frames().current();
                 c.clock += 1;
                 let tick = c.clock;
                 let (still, animated, nat_w, nat_h, decoded_max_dim) = match c.entries.get_mut(img_key) {
@@ -1108,7 +1107,7 @@ impl ImageStore {
         let (img, nat_w, nat_h, decoded_max_dim) = {
             let mut c = self.cache.borrow_mut();
             c.record_row_entry(block, img_key);
-            let paint_frame = c.paint_frame;
+            let paint_frame = c.bitmaps.frames().current();
             c.clock += 1;
             let tick = c.clock;
             match c.entries.get_mut(img_key) {
@@ -1396,8 +1395,7 @@ impl ImageStore {
         c.svg_over_logged = false;
         #[cfg(feature = "shot")]
         c.resolution_records.clear();
-        #[cfg(any(feature = "shot", test))]
-        c.evicted_entries.clear();
+        c.evictions.clear();
         drop(c);
         if released_any {
             self.rev += 1;
@@ -1434,8 +1432,7 @@ impl ImageStore {
         #[cfg(feature = "shot")]
         c.resolution_records.clear();
         let is_main = c.target == WakeTarget::Main;
-        #[cfg(any(feature = "shot", test))]
-        c.evicted_entries.clear();
+        c.evictions.clear();
         drop(c);
         if is_main && let ImageOwner::Editor(editor) = &self.owner {
             crate::diagram_view::clear_editor_diagrams(editor.entity_id());

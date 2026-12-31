@@ -13,9 +13,6 @@ pub(super) struct ImageCache {
     pub(super) max_parsed_svgs: Option<usize>,
     pub(super) active_preview_key: Option<String>,
     pub(super) preview_owner_keys: HashMap<String, HashSet<ImageKey>>,
-    pub(super) paint_frame: u64,
-    pub(super) screen_epoch: u64,
-    pub(super) last_screen_sig: u64,
     pub(super) row_doc_rev: u64,
     pub(super) row_entries: HashMap<usize, HashSet<ImageKey>>,
     pub(super) row_bitmaps: HashMap<usize, HashSet<VariantKey>>,
@@ -23,10 +20,7 @@ pub(super) struct ImageCache {
     pub(super) svg_over_logged: bool,
     #[cfg(feature = "shot")]
     pub(super) resolution_records: HashMap<(usize, ImageKey), ImageResolutionRecord>,
-    #[cfg(any(feature = "shot", test))]
-    pub(super) evicted_entries: HashMap<ImageKey, (u64, u64)>,
-    #[cfg(any(feature = "shot", test))]
-    pub(super) entry_thrash: u64,
+    pub(super) evictions: Evictions<ImageKey>,
 }
 
 impl ImageCache {
@@ -46,9 +40,6 @@ impl ImageCache {
             max_parsed_svgs,
             active_preview_key: None,
             preview_owner_keys: HashMap::new(),
-            paint_frame: 1,
-            screen_epoch: 0,
-            last_screen_sig: 0,
             row_doc_rev: 0,
             row_entries: HashMap::new(),
             row_bitmaps: HashMap::new(),
@@ -56,10 +47,7 @@ impl ImageCache {
             svg_over_logged: false,
             #[cfg(feature = "shot")]
             resolution_records: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            evicted_entries: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            entry_thrash: 0,
+            evictions: Evictions::new(),
         }
     }
 
@@ -85,24 +73,9 @@ impl ImageCache {
         self.anim_budget.budget()
     }
 
-    fn is_pinned_frame(&self, frame: u64) -> bool {
-        frame > 0 && self.paint_frame.saturating_sub(frame) <= 1
-    }
-
     pub(super) fn begin_paint_frame(&mut self, screen_sig: u64) {
-        if self.last_screen_sig != 0 && self.last_screen_sig != screen_sig {
-            self.screen_epoch = self.screen_epoch.saturating_add(1);
-        }
-        self.last_screen_sig = screen_sig;
-        self.paint_frame = self.paint_frame.saturating_add(1);
-        self.bitmaps.begin_frame(self.screen_epoch);
-        #[cfg(any(feature = "shot", test))]
-        {
-            let frame = self.paint_frame;
-            let epoch = self.screen_epoch;
-            self.evicted_entries
-                .retain(|_, &mut (ef, ep)| ef == frame || ep == epoch);
-        }
+        self.bitmaps.begin_frame(screen_sig);
+        self.evictions.prune(self.bitmaps.frames());
     }
 
     pub(super) fn record_row_entry(&mut self, block: usize, key: &ImageKey) {
@@ -121,37 +94,20 @@ impl ImageCache {
         {
             self.clock += 1;
             *last_used = self.clock;
-            *painted_frame = self.paint_frame;
-            *retained_frame = self.paint_frame;
+            *painted_frame = self.bitmaps.frames().current();
+            *retained_frame = self.bitmaps.frames().current();
         }
     }
 
     pub(super) fn mark_entry_retained(&mut self, key: &ImageKey) {
         if let Some(Entry::Loaded { retained_frame, .. }) = self.entries.get_mut(key) {
-            *retained_frame = self.paint_frame;
+            *retained_frame = self.bitmaps.frames().current();
         }
     }
 
-    #[cfg(any(feature = "shot", test))]
-    pub(super) fn note_entry_miss(&mut self, key: &ImageKey, _label: &str) {
-        if let Some((evict_frame, evict_epoch)) = self.evicted_entries.remove(key)
-            && (evict_frame == self.paint_frame || evict_epoch == self.screen_epoch)
-        {
-            self.entry_thrash += 1;
-            #[cfg(all(feature = "shot", not(test)))]
-            {
-                let msg = format!(
-                    "cache thrash in {_label}: evicted on-screen entry re-requested (frame={}, evict_frame={evict_frame}, epoch={evict_epoch})",
-                    self.paint_frame
-                );
-                crate::log(&msg);
-                assert!(false, "{msg}");
-            }
-        }
+    pub(super) fn note_entry_miss(&mut self, key: &ImageKey, label: &str) {
+        self.evictions.note_miss(key, self.bitmaps.frames(), label);
     }
-
-    #[cfg(not(any(feature = "shot", test)))]
-    pub(super) fn note_entry_miss(&mut self, _key: &ImageKey, _label: &str) {}
 
     pub(super) fn parsed_svg_count(&self) -> usize {
         self.entries
@@ -242,8 +198,8 @@ impl ImageCache {
                         painted_frame,
                         retained_frame,
                         ..
-                    } if keep != Some(k) && !self.is_pinned_frame(*painted_frame) => {
-                        Some((k.clone(), (self.is_pinned_frame(*retained_frame), *last_used)))
+                    } if keep != Some(k) && !self.bitmaps.frames().is_pinned(*painted_frame) => {
+                        Some((k.clone(), (self.bitmaps.frames().is_pinned(*retained_frame), *last_used)))
                     }
                     _ => None,
                 })
@@ -258,14 +214,12 @@ impl ImageCache {
                     drop_image(DroppedImage::Still(image));
                     self.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
                     self.failed_variants.retain(|(vp, _)| vp != &pic);
-                    #[cfg(any(feature = "shot", test))]
-                    self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
+                    self.evictions.record(&k, self.bitmaps.frames());
                     self.entries.insert(k, Entry::Evicted { meta });
                 }
                 Some(Entry::Loaded { image: ImageContent::Animated(stream), meta, .. }) => {
                     drop_image(DroppedImage::AnimDrop(stream.invalidate()));
-                    #[cfg(any(feature = "shot", test))]
-                    self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
+                    self.evictions.record(&k, self.bitmaps.frames());
                     self.entries.insert(k, Entry::Evicted { meta });
                 }
                 Some(other) => {
@@ -315,7 +269,7 @@ impl ImageCache {
                     .iter()
                     .filter_map(|(k, e)| match e {
                         Entry::Loaded { image: ImageContent::Svg { .. }, last_used, painted_frame, .. }
-                            if keep != Some(k) && !self.is_pinned_frame(*painted_frame) =>
+                            if keep != Some(k) && !self.bitmaps.frames().is_pinned(*painted_frame) =>
                         {
                             let pic = VariantPicture::Svg(k.clone());
                             let wait_for_bitmap = !self.bitmaps.has_picture(&pic) || raster_queue.contains(&pic);
@@ -328,8 +282,7 @@ impl ImageCache {
 
                 let Some(k) = victim else { break };
                 if let Some(Entry::Loaded { image: ImageContent::Svg { .. }, meta, .. }) = self.entries.remove(&k) {
-                    #[cfg(any(feature = "shot", test))]
-                    self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
+                    self.evictions.record(&k, self.bitmaps.frames());
                     self.entries.insert(k, Entry::Evicted { meta });
                 }
             }
@@ -349,7 +302,7 @@ impl ImageCache {
     /// Whether a picture of `key` is on screen, or a bitmap of it ready to be.
     pub(super) fn shows(&self, key: &ImageKey) -> bool {
         match self.entries.get(key) {
-            Some(Entry::Loaded { painted_frame, .. }) => self.is_pinned_frame(*painted_frame),
+            Some(Entry::Loaded { painted_frame, .. }) => self.bitmaps.frames().is_pinned(*painted_frame),
             Some(Entry::Evicted { meta: ImageMeta::Svg(..) }) => {
                 self.bitmaps.has_picture(&VariantPicture::Svg(key.clone()))
             }
@@ -395,8 +348,7 @@ impl ImageCache {
             self.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
         }
         self.failed_variants.retain(|(vp, _)| vp != &pic);
-        #[cfg(any(feature = "shot", test))]
-        self.evicted_entries.remove(key);
+        self.evictions.forget(key);
         left
     }
 
@@ -446,17 +398,15 @@ impl ImageCache {
         }
         #[cfg(feature = "shot")]
         {
-            let frame = self.paint_frame;
+            let frames = self.bitmaps.frames();
             if let Some(ref rows) = visible_rows {
                 for ((blk, _), rec) in self.resolution_records.iter_mut() {
                     if rows.contains(blk) {
-                        rec.painted_frame = frame;
+                        rec.painted_frame = frames.current();
                     }
                 }
             }
-            self.resolution_records.retain(|_, rec| {
-                rec.painted_frame > 0 && frame.saturating_sub(rec.painted_frame) <= 1
-            });
+            self.resolution_records.retain(|_, rec| frames.is_pinned(rec.painted_frame));
         }
         let mut dropped = Vec::new();
         self.evict_over_budget_with(None, raster_queue, |img| dropped.push(img));
