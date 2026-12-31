@@ -120,7 +120,7 @@ impl WindowAtlases {
             return;
         }
         let mut removed_any = false;
-        atlas.frames.retain(|&fi, &(ver, fb)| {
+        atlas.frames.retain(|&fi, &mut (ver, fb)| {
             if displayed == Some(fi) || source.is_frame_retained(window, fi, ver) {
                 return true;
             }
