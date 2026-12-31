@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,8 +25,8 @@ use crate::treeops::find_index_file;
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
-    is_web_or_contact, prescan_note, prescan_note_text, read_text_with_draft,
-    require_note_text_with_draft, resolve_fragment, resolve_local_target_keys,
+    is_web_or_contact, prescan_note, read_text_with_draft, resolve_fragment,
+    resolve_local_target_keys,
 };
 
 pub const MULTI_FOLDER_MAX_NOTES: usize = 5_000;
@@ -940,6 +940,29 @@ impl<'a> MediaSinkState<'a> {
     }
 }
 
+/// Text supplied by the plan already has a stable lifetime. Other pages
+/// occupy consecutive byte ranges in one staging file.
+enum NoteText<'a> {
+    Inline(&'a str),
+    Stored(u64, usize),
+}
+
+impl NoteText<'_> {
+    fn read(&self, file: &mut fs::File) -> Result<String, ExportError> {
+        match self {
+            Self::Inline(text) => Ok((*text).to_owned()),
+            Self::Stored(offset, len) => {
+                let mut bytes = vec![0; *len];
+                file.seek(SeekFrom::Start(*offset))
+                    .and_then(|_| file.read_exact(&mut bytes))
+                    .map_err(|e| ExportError::new(tf!("读取临时导出文件失败：{}", e)))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| ExportError::new(tf!("读取临时导出文件失败：{}", e)))
+            }
+        }
+    }
+}
+
 pub(crate) fn stage_html_folder_with_assets(
     plan: &MultiExportPlan,
     open_drafts: &HashMap<String, String>,
@@ -964,16 +987,26 @@ pub(crate) fn stage_html_folder_with_assets(
 
     let layout = plan_folder_layout(plan, base_root, &opts.title);
 
-    struct NoteMeta {
-        note: PlannedNote,
+    struct NoteMeta<'a> {
+        note: &'a PlannedNote,
         stub: PrescannedNote,
-        content_hash: String,
+        text: NoteText<'a>,
     }
 
-    let mut notes_meta: Vec<NoteMeta> = Vec::with_capacity(plan.note_count);
+    let mut notes_meta: Vec<NoteMeta<'_>> = Vec::with_capacity(plan.note_count);
     let mut note_footnotes: Vec<Option<crate::footnotes::FootnoteIndex>> =
         Vec::with_capacity(plan.note_count);
     let mut in_set_notes: HashMap<String, usize> = HashMap::new();
+    // Both folder and zip exports own this directory through StagingGuard.
+    // Failure (including failure to remove the snapshot) cancels publication.
+    let snapshot_path = staging_dir.join(".folio-export-source.tmp");
+    let mut snapshot = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&snapshot_path)
+        .map_err(|e| ExportError::new(tf!("无法创建临时导出文件：{}", e)))?;
+    let mut offset = 0u64;
     let mut note_seq = 0usize;
 
     for item in &plan.items {
@@ -983,7 +1016,15 @@ pub(crate) fn stage_html_folder_with_assets(
         if let PlanItem::Note(n) = item {
             note_seq += 1;
             let mut pre: PrescannedNote = prescan_note(n, note_seq, open_drafts)?;
-            let content_hash = sha256_hex(pre.markdown.as_bytes());
+            let text = if let Some(inline) = n.inline_markdown.as_deref() {
+                NoteText::Inline(inline)
+            } else {
+                snapshot.write_all(pre.markdown.as_bytes())
+                    .map_err(|e| ExportError::new(tf!("写入导出文件失败：{}", e)))?;
+                let saved = NoteText::Stored(offset, pre.markdown.len());
+                offset += pre.markdown.len() as u64;
+                saved
+            };
             // Drop markdown and parsed doc from Pass 1 immediately to keep RAM bounded on large trees.
             pre.markdown = String::new();
             pre.prefix = String::new();
@@ -996,11 +1037,7 @@ pub(crate) fn stage_html_folder_with_assets(
                     in_set_notes.insert(path_key(&canon), idx);
                 }
             }
-            notes_meta.push(NoteMeta {
-                note: n.clone(),
-                stub: pre,
-                content_hash,
-            });
+            notes_meta.push(NoteMeta { note: n, stub: pre, text });
         }
     }
 
@@ -1027,35 +1064,11 @@ pub(crate) fn stage_html_folder_with_assets(
         let from_rel = &layout.note_rel_paths[note_idx];
         let rel_dir = &layout.note_rel_dirs[note_idx];
         let root_prefix = root_prefix_for(from_rel);
-        let markdown = if let Some(ref inline) = meta.note.inline_markdown {
-            inline.clone()
-        } else if let Some(ref p) = meta.note.path {
-            require_note_text_with_draft(p, open_drafts)?
-        } else {
-            String::new()
-        };
+        let markdown = meta.text.read(&mut snapshot)?;
 
-        let pass2_hash = sha256_hex(markdown.as_bytes());
-        let mut fresh_stub = if pass2_hash != meta.content_hash {
-            let _ = note_footnotes[note_idx].take();
-            let mut fresh = prescan_note_text(&meta.note, note_idx + 1, markdown.clone());
-            fresh.markdown = String::new();
-            fresh.prefix = String::new();
-            Some(fresh)
-        } else {
-            None
-        };
-        let (doc, footnote_index) = match fresh_stub.as_mut() {
-            Some(fresh) => (
-                fresh.doc.take().unwrap_or_else(|| crate::Document::open(&markdown)),
-                fresh.footnote_index.take(),
-            ),
-            None => (
-                crate::Document::open(&markdown),
-                note_footnotes[note_idx].take(),
-            ),
-        };
-        let cur_stub = fresh_stub.as_ref().unwrap_or(&meta.stub);
+        let doc = crate::Document::open(&markdown);
+        let footnote_index = note_footnotes[note_idx].take();
+        let cur_stub = &meta.stub;
 
         let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
 
@@ -1241,7 +1254,19 @@ pub(crate) fn stage_html_folder_with_assets(
             .source_dir
             .as_deref()
             .and_then(find_index_file)
-            .and_then(|p| read_text_with_draft(&p, open_drafts).map(|s| (p, s)));
+            .and_then(|p| {
+                let in_set_idx = in_set_notes.get(&path_key(&p)).copied().or_else(|| {
+                    fs::canonicalize(&p)
+                        .ok()
+                        .and_then(|c| in_set_notes.get(&path_key(&c)).copied())
+                });
+                if let Some(idx) = in_set_idx {
+                    Some(notes_meta[idx].text.read(&mut snapshot).map(|s| (p, s)))
+                } else {
+                    read_text_with_draft(&p, open_drafts).map(|s| Ok((p, s)))
+                }
+            })
+            .transpose()?;
 
         let mut nav_html = String::new();
         let article_html = if let Some((idx_path, idx_md)) = idx_source {
@@ -1455,6 +1480,10 @@ pub(crate) fn stage_html_folder_with_assets(
         )?;
         html_files += 1;
     }
+
+    drop(snapshot);
+    fs::remove_file(snapshot_path)
+        .map_err(|e| ExportError::new(tf!("写入导出文件失败：{}", e)))?;
 
     // Write shared `_assets/` once.
     let (mut math_fonts, extra_css) = formulas.extra_font_files();

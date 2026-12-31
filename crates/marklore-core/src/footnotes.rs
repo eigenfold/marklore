@@ -221,7 +221,7 @@ pub(crate) fn def_inner(rest: &str) -> String {
 }
 
 /// The body of a definition: its Markdown without the empty ends.
-fn def_body(inner: &str) -> &str {
+pub(crate) fn def_body(inner: &str) -> &str {
     inner
         .trim_end_matches([' ', '\t', '\r', '\n'])
         .trim_start_matches(['\r', '\n'])
@@ -1760,23 +1760,14 @@ mod tests {
         let doc = Document::open("A[^a] B[^a] C[^b]\n\n[^a]: first\n[^b]: second\n");
         let idx = FootnoteIndex::build(&doc);
         let counts: Vec<u32> = idx.entries.iter().map(|e| e.refs.len() as u32).collect();
-        for probe in [
-            "fn1",
-            "fn2",
-            "fn3",
-            "fn0",
-            "fnref1",
-            "fnref1:0",
-            "fnref1:1",
-            "fnref1:2",
-            "fnref2",
-            "fnref2:1",
-            "fnref0",
-            "fnrefx",
-            "fn1:0",
-            "other",
+        for (probe, expected) in [
+            ("fn1", true), ("fn2", true), ("fn3", false), ("fn0", false),
+            ("fnref1", true), ("fnref1:0", true), ("fnref1:1", true),
+            ("fnref1:2", false), ("fnref2", true), ("fnref2:1", false),
+            ("fnref0", false), ("fnrefx", false), ("fn1:0", false), ("other", false),
         ] {
-            assert_eq!(idx.has_anchor(probe), is_footnote_anchor(&counts, probe), "{probe}");
+            assert_eq!(idx.has_anchor(probe), expected, "index {probe}");
+            assert_eq!(is_footnote_anchor(&counts, probe), expected, "counts {probe}");
         }
     }
 }
