@@ -487,6 +487,18 @@ mod window_tests {
     use crate::images::{DECODED_BUDGET_BYTES, ImagePaint, ImageStore};
     use crate::imganim::GifAnimStream;
 
+    fn stream_summary(stream: &GifAnimStream) -> String {
+        let p = stream.state.lock().unwrap();
+        let windows: Vec<_> = p.windows.iter().map(|(&id, w)| {
+            (id, p.visible(id), w.collecting, w.shown.map(|s| s.index), &w.frames, w.bytes)
+        }).collect();
+        format!(
+            "valid={} current={:?} next={:?} request={:?} headroom={} transfer={} windows(id,visible,collecting,shown,frames,bytes)={windows:?}",
+            p.valid, p.current.key, p.next.as_ref().map(|n| n.key),
+            p.request.as_ref().map(|r| r.target), p.round_headroom, p.in_transfer,
+        )
+    }
+
     fn picture_state(store: &ImageStore, stream: &GifAnimStream, keys: &[u64]) -> String {
         let committed = store.test_committed_bytes();
         let decoded = store.mem_detail().decoded_bytes;
@@ -500,14 +512,9 @@ mod window_tests {
             };
             (key, status)
         }).collect();
-        let p = stream.state.lock().unwrap();
-        let windows: Vec<_> = p.windows.iter().map(|(&id, w)| {
-            (id, p.visible(id), w.collecting, w.shown.map(|s| s.index), &w.frames, w.bytes)
-        }).collect();
         format!(
-            "budget={} committed={committed} decoded={decoded} pictures={pictures:?} valid={} current={:?} next={:?} request={:?} headroom={} transfer={} windows(id,visible,collecting,shown,frames,bytes)={windows:?}",
-            stream.budget.budget(), p.valid, p.current.key, p.next.as_ref().map(|n| n.key),
-            p.request.as_ref().map(|r| r.target), p.round_headroom, p.in_transfer,
+            "budget={} committed={committed} decoded={decoded} pictures={pictures:?} {}",
+            stream.budget.budget(), stream_summary(stream),
         )
     }
 
@@ -668,23 +675,35 @@ mod window_tests {
                 .unwrap();
         }
         drain_anim_tasks(&mut cx);
-        assert!(a.has_kept_frames(), "A must claim the 7-frame round");
-        assert!(!b.has_kept_frames(), "B must not claim a second round");
+        let diag = |cx: &gpui::TestAppContext| {
+            store.read_with(cx, |s, _| {
+                format!(
+                    "budget={} committed={} decoded={} A=[{}] B=[{}]",
+                    a.budget.budget(),
+                    s.test_committed_bytes(),
+                    s.mem_detail().decoded_bytes,
+                    stream_summary(&a),
+                    stream_summary(&b),
+                )
+            })
+        };
+        assert!(a.has_kept_frames(), "A must claim the 7-frame round: {}", diag(&cx));
+        assert!(!b.has_kept_frames(), "B must not claim a second round: {}", diag(&cx));
         for step in 1..=14 {
             cx.executor().advance_clock(Duration::from_millis(100));
             drain_anim_tasks(&mut cx);
-            assert_eq!(a.kept_frame_count(), (step + 1).min(7), "step {step}");
-            assert!(!b.has_kept_frames(), "step {step} B must stay streaming");
+            assert_eq!(a.kept_frame_count(), (step + 1).min(7), "step {step}: {}", diag(&cx));
+            assert!(!b.has_kept_frames(), "step {step} B must stay streaming: {}", diag(&cx));
         }
         let a_decodes = a.decoded_frame_count();
         w1.update(&mut cx, |_, w, _| w.fail_next_anim_upload()).unwrap();
         cx.executor().advance_clock(Duration::from_millis(100));
         drain_anim_tasks(&mut cx);
-        assert_eq!(a.kept_frame_count(), 7, "upload failure must keep A round");
+        assert_eq!(a.kept_frame_count(), 7, "upload failure must keep A round: {}", diag(&cx));
         cx.executor().advance_clock(Duration::from_millis(250));
         drain_anim_tasks(&mut cx);
-        assert_eq!(a.kept_frame_count(), 7, "retry must keep A round");
-        assert_eq!(a.decoded_frame_count(), a_decodes, "A must not re-decode");
+        assert_eq!(a.kept_frame_count(), 7, "retry must keep A round: {}", diag(&cx));
+        assert_eq!(a.decoded_frame_count(), a_decodes, "A must not re-decode: {}", diag(&cx));
     }
 
     #[test]

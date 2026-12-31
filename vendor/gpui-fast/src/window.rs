@@ -3741,6 +3741,7 @@ impl Window {
         let visible = self.visibility.is_visible() || self.is_script_active();
         let window_id = self.handle.window_id();
         let mut new_placements = FxHashMap::<ImageId, ImagePlacements>::default();
+        let mut ids = Vec::new();
         let mut updates = Vec::new();
         let mut scene_number = 0;
         self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
@@ -3766,12 +3767,15 @@ impl Window {
                             .image_placements
                             .get(id)
                             .map_or(anim.current_frame, |prev| prev.displayed);
-                        let p = new_placements.entry(*id).or_insert_with(|| ImagePlacements {
-                            source: Arc::downgrade(&upgraded),
-                            window_id,
-                            size: visible.then(|| Arc::new(Size::default())),
-                            sprites: Vec::new(),
-                            displayed,
+                        let p = new_placements.entry(*id).or_insert_with(|| {
+                            ids.push(*id);
+                            ImagePlacements {
+                                source: Arc::downgrade(&upgraded),
+                                window_id,
+                                size: visible.then(|| Arc::new(Size::default())),
+                                sprites: Vec::new(),
+                                displayed,
+                            }
                         });
                         if let Some(size_arc) = p.size.as_mut() {
                             let size = Arc::make_mut(size_arc);
@@ -3785,10 +3789,11 @@ impl Window {
             scene_number += 1;
         });
         let mut changed = self.apply_image_tiles(&updates);
-        let ids: Vec<ImageId> = new_placements.keys().copied().collect();
         if visible {
-            for p in new_placements.values() {
-                if let (Some(source), Some(size)) = (p.source.upgrade(), p.size.as_ref()) {
+            for id in &ids {
+                if let Some(p) = new_placements.get(id)
+                    && let (Some(source), Some(size)) = (p.source.upgrade(), p.size.as_ref())
+                {
                     source.display_size(window_id, size);
                 }
             }

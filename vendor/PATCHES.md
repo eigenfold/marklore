@@ -350,7 +350,9 @@ gpui-fast crates goes with them.
   `retention_epoch`-gated sweeping,
   safe tile replacement before removing the old tile,
   `image_decode_waiters` for per-window subscriptions, per-picture deadlines
-  and placement sizes, cumulative `ImageTimeline` lookup, and atlas resolution
+  and placement sizes, scene paint order for advancing animated sources in
+  `advance_image_animations_at` (instead of `FxHashMap` bucket order),
+  cumulative `ImageTimeline` lookup, and atlas resolution
   after scene/row/composition/popup replay (`Scene::resolved_primitive`). The
   `test-support` row capture uses the list recorder and compositor, and
   `has_picture_row` covers both list rows and plain scrolling layer records.
