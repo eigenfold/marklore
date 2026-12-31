@@ -4897,7 +4897,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_export_rebuilds_footnotes_when_file_changes_between_passes() {
+    fn folder_export_uses_pass1_snapshot_when_file_changes_between_passes() {
         use crate::export_multi::{
             MultiExportOptions, MultiExportPlan, PlanItem, PlannedNote,
             export_multi_html_folder_with_assets,
@@ -4909,8 +4909,13 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         let one_path = src_dir.join("one.md");
         let two_path = src_dir.join("two.md");
-        fs::write(&one_path, "# One\n\nBody.\n").unwrap();
-        fs::write(&two_path, "# Two\n\nText[^a].\n\n[^a]: old-note\n").unwrap();
+        fs::write(&one_path, "# One\n\nSee [two](two.md#alias).\n").unwrap();
+        fs::write(src_dir.join("_目录.md"), "See [two](two.md#alias).\n").unwrap();
+        fs::write(
+            &two_path,
+            "# Two\n\n<a id=\"old\" name=\"alias\"></a>Text[^a].\n\n[^a]: old-note\n",
+        )
+        .unwrap();
 
         let plan = MultiExportPlan {
             note_count: 2,
@@ -4959,16 +4964,59 @@ mod tests {
             None,
             |done, _| {
                 if done == 1 {
-                    fs::write(&two_path, "# Two\n\nText[^a].\n\n[^a]: new-note\n").unwrap();
+                    fs::write(
+                        &two_path,
+                        "# Two\n\n<a id=\"new\" name=\"alias\"></a>Text[^a].\n\n[^a]: new-note\n",
+                    )
+                    .unwrap();
                 }
             },
         )
         .unwrap();
+        assert!(fs::read_to_string(&two_path).unwrap().contains("new-note"));
+        let index_html = fs::read_to_string(out_dir.join("index.html")).unwrap();
+        assert!(index_html.contains("href=\"two.html#old\""), "{index_html}");
+        let one_html = fs::read_to_string(out_dir.join("one.html")).unwrap();
         let two_html = fs::read_to_string(out_dir.join("two.html")).unwrap();
+        let leftover_tmp: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
         let _ = fs::remove_dir_all(&dir);
-        assert!(two_html.contains("new-note"), "{two_html}");
-        assert!(!two_html.contains("old-note"), "{two_html}");
+        assert!(one_html.contains("href=\"two.html#old\""), "{one_html}");
+        assert!(two_html.contains("id=\"old\""), "{two_html}");
+        assert!(two_html.contains("old-note"), "{two_html}");
+        assert!(!two_html.contains("id=\"new\""), "{two_html}");
+        assert!(!two_html.contains("new-note"), "{two_html}");
         assert!(!two_html.contains("[^a]"), "{two_html}");
+        assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
         assert_all_fnrefs_exist_and_no_raw_inline(&two_html);
+    }
+
+    #[test]
+    fn tight_list_formula_keeps_display_and_footnote() {
+        for (md, block) in [
+            ("- \\[x\\]\n  After^[note]\n", false),
+            ("- \\[\n  x\n  \\]\n  After^[note]\n", true),
+            ("100. \\[\n     x\n     \\]\n     After^[note]\n", true),
+        ] {
+            let doc = crate::Document::open(md);
+            assert_eq!(doc.save(), md);
+            let crate::Block::List { items, .. } = &doc.blocks[0].block else { panic!("{md:?}") };
+            let blocks = &items[0].blocks;
+            assert_eq!(blocks.len(), if block { 2 } else { 1 }, "{md:?}");
+            assert_eq!(matches!(blocks[0], crate::Block::MathDisplay { .. }), block, "{md:?}");
+            let res = export_html_document(md, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter)
+                .unwrap();
+            let html = &res.html;
+            assert_eq!(html.contains("<div class=\"math-block\">"), block, "{md:?} -> {html}");
+            assert_eq!(html.contains("<span class=\"formula\">"), !block, "{md:?} -> {html}");
+            assert!(html.contains("href=\"#fn1\""), "{md:?} -> {html}");
+            assert!(html.contains("id=\"fnref1\""), "{md:?} -> {html}");
+            assert!(html.contains("href=\"#fnref1\""), "{md:?} -> {html}");
+            assert!(!html.contains("^[note]"), "{md:?} -> {html}");
+            assert_all_fnrefs_exist_and_no_raw_inline(html);
+        }
     }
 }

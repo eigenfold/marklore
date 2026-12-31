@@ -1293,7 +1293,7 @@ fn scan_math_inner(src: &str, export_mode: bool) -> Vec<ScannedSpan> {
                         i += 1;
                         continue;
                     }
-                } else if export_mode && (!is_escaped || rest_first.trim().is_empty()) {
+                } else if !is_escaped || rest_first.trim().is_empty() {
                     let list_indent = lead_ws + after_list;
                     let mut body = rest_first.to_string();
                     let mut k = i + 1;
@@ -1334,7 +1334,8 @@ fn scan_math_inner(src: &str, export_mode: bool) -> Vec<ScannedSpan> {
                             tex,
                             inline_export: false,
                         });
-                        in_paragraph = false;
+                        in_paragraph = true;
+                        para_quote_depth = q_depth;
                         i = end_line + 1;
                         continue;
                     }
@@ -1408,7 +1409,7 @@ pub fn mask_for_parse(src: &str) -> Option<MaskedMath> {
 
 /// Same-byte-length masking for HTML/PDF export: extends `mask_for_parse`
 /// with blockquote-quoted display math/fences, 4-space indented code checks,
-/// multi-line list display math, and Electron's `escapedDisplayMath` rules.
+/// and Electron's `escapedDisplayMath` rules.
 pub fn mask_for_export(src: &str) -> Option<MaskedMath> {
     mask_with_spans(src, scan_math_inner(src, true))
 }

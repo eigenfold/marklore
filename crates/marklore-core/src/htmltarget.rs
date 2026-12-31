@@ -10,10 +10,10 @@ use std::ops::Range;
 
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
-use crate::footnotes::FootnoteIndex;
+use crate::footnotes::{FootnoteEntry, FootnoteIndex, RefPlace};
 use crate::model::{Block, Inline, RawKind};
 use crate::outline::is_anchor_only;
-use crate::places::{LineStarts, PlaceNeed, PlaceNode};
+use crate::places::{LineStarts, PlaceNeed, PlaceNode, TargetSlot};
 use crate::rawview::{self, RawView};
 use crate::slug::{HeadingInfo, HeadingTable, opened_ranges, walk_block, walk_blocks};
 
@@ -164,9 +164,11 @@ fn for_each_inline_target(inlines: &[Inline], f: &mut dyn FnMut(HtmlTarget)) {
         };
         match inline {
             Inline::Raw { source } => {
+                // Only raw HTML tags emit elements; Markdown images `![...]`,
+                // inline footnotes `^[...]`, and footnote refs `[^...]` do not.
                 // Inline footnotes are walked from `FootnoteIndex::entries` so
                 // their own blocks and depth limits apply.
-                if crate::footnotes::parse_inline_footnote(source).is_none() {
+                if source.starts_with('<') {
                     for_each_target(source, f);
                 }
             }
@@ -326,11 +328,18 @@ impl TargetLines {
                         0,
                         PlaceNeed::TARGETS,
                     );
-                    PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                    PlaceNode::map_ranges(&mut nodes, |r| Some(from + r.start..from + r.end));
                     PlaceNode::collect_targets(&nodes, first, &mut found);
                 }
                 first = after;
             }
+            // Only follow bodies the footnote index actually rendered. A definition
+            // inside a body is inert, even if its label names a real definition.
+            // Keep the source order even when two elements share a name or line.
+            let mut work: Vec<_> = found.into_iter().rev()
+                .map(|(path, slot)| (None::<&FootnoteEntry>, path, slot))
+                .collect();
+            let mut occurrences = HashMap::new();
             // Precompute the next non-anchor-only top-level block for lone anchor blocks.
             let mut next_content: Vec<Option<usize>> = vec![None; doc.blocks.len()];
             let mut next = None;
@@ -340,15 +349,45 @@ impl TargetLines {
                 }
                 next_content[ix] = next;
             }
-            for (path, ts, is_fn_def) in found {
-                let line = line_starts.line_of(ts.range.start);
-                if is_fn_def {
-                    let Some(entry) = fn_index.entry_by_def_path(&path) else {
+            while let Some((owner, mut path, slot)) = work.pop() {
+                let ts = match slot {
+                    TargetSlot::Html(ts) => ts,
+                    TargetSlot::Footnote { inline, cell, places } => {
+                        let (entry, body) = if let Some(raw) = inline {
+                            path.cell = cell;
+                            let key = RefPlace::at(owner.map(|e| e.num), path);
+                            let occ = occurrences.entry((key.clone(), raw.clone())).or_insert(0);
+                            let hit = fn_index.ref_at(&key, &raw, *occ);
+                            *occ += 1;
+                            let Some(hit) = hit else { continue };
+                            let Some(entry) = fn_index.entry_by_num(hit.num) else { continue };
+                            let Some(body) = fn_index.inline_body(hit.num) else { continue };
+                            (entry, body.trim())
+                        } else {
+                            if owner.is_some() {
+                                continue;
+                            }
+                            let Some(entry) = fn_index.entry_by_def_path(&path) else { continue };
+                            let Some(body) = fn_index.def_body(entry.num) else { continue };
+                            (entry, body)
+                        };
+                        if places.len() != body.len() + 1 {
+                            continue;
+                        }
+                        let (_, mut nodes) = crate::read::parse_blocks_depth_with_places(
+                            body, 0, PlaceNeed::TARGETS,
+                        );
+                        PlaceNode::map_ranges(&mut nodes, |r| crate::quote::quote_range(&places, r));
+                        let mut children = Vec::new();
+                        PlaceNode::collect_targets(&nodes, 0, &mut children);
+                        work.extend(children.into_iter().rev().map(|(p, s)| (Some(entry), p, s)));
                         continue;
-                    };
-                    let label = entry
-                        .blocks
-                        .first()
+                    }
+                };
+                let line = line_starts.line_of(ts.range.start);
+                if let Some(entry) = owner {
+                    let place = HtmlPlace::in_footnote(entry, path, ts.target.clone().into_id());
+                    let label = place.block(doc, fn_index)
                         .map(crate::ctxanchor::block_display_label)
                         .unwrap_or_default();
                     out.targets.push(IndexedTarget {
@@ -449,6 +488,27 @@ pub struct HtmlPlace {
     pub path: TextPath,
     /// The `id` the element has in an exported page.
     pub id: String,
+    /// `(footnote_num, inner_path)` when the element lives inside a rendered
+    /// footnote body (`FootnoteEntry::blocks`) rather than directly in `doc`.
+    pub footnote: Option<(usize, TextPath)>,
+}
+
+impl HtmlPlace {
+    fn in_footnote(entry: &FootnoteEntry, inner: TextPath, id: String) -> Self {
+        Self { path: entry.def_path.clone(), id, footnote: Some((entry.num, inner)) }
+    }
+
+    /// The block that owns this target: inside `FootnoteEntry::blocks` when
+    /// the element lives in a rendered footnote body, else in `doc`.
+    pub fn block<'a>(&self, doc: &'a Document, fn_index: &'a FootnoteIndex) -> Option<&'a Block> {
+        if let Some((num, ref inner)) = self.footnote {
+            let entry = fn_index.entry_by_num(num)?;
+            let root = entry.blocks.get(inner.block)?;
+            crate::edit::block_at(root, &inner.steps)
+        } else {
+            doc.node(&self.path)
+        }
+    }
 }
 
 /// What a name written in a link leads to.
@@ -456,51 +516,6 @@ pub struct HtmlPlace {
 pub enum Spot<'a> {
     Heading(&'a HeadingInfo),
     Element(&'a HtmlPlace),
-}
-
-fn block_may_have_fn_html(doc: &Document) -> bool {
-    let mut has_fn = false;
-    let mut has_lt = false;
-    for entry in &doc.blocks {
-        walk_block(&entry.block, 0, |_, b, _| {
-            match b {
-                Block::Raw { source, kind: RawKind::Other, .. }
-                    if crate::footnotes::is_footnote_def_source(source) =>
-                {
-                    has_fn = true;
-                    if source.contains('<') {
-                        has_lt = true;
-                    }
-                }
-                Block::Raw { source, .. } if source.contains("^[") || source.contains("[^") => {
-                    has_fn = true;
-                    if source.contains('<') {
-                        has_lt = true;
-                    }
-                }
-                Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
-                    for inline in inlines {
-                        if let Inline::Raw { source } = inline {
-                            if crate::footnotes::parse_inline_footnote(source).is_some() {
-                                has_fn = true;
-                                if source.contains('<') {
-                                    has_lt = true;
-                                }
-                            } else if crate::footnotes::parse_footnote_ref(source).is_some() {
-                                has_fn = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            (has_fn && has_lt).then_some(())
-        });
-        if has_fn && has_lt {
-            return true;
-        }
-    }
-    false
 }
 
 /// The names of all elements of a note, each with the first element that has it.
@@ -516,22 +531,25 @@ impl HtmlTargets {
                 let names: Vec<String> = target.names().map(str::to_string).collect();
                 let id = target.into_id();
                 for name in names {
-                    places.entry(name).or_insert_with(|| HtmlPlace { path: path.clone(), id: id.clone() });
+                    places.entry(name).or_insert_with(|| HtmlPlace {
+                        path: path.clone(),
+                        id: id.clone(),
+                        footnote: None,
+                    });
                 }
             });
             None::<()>
         });
         for entry in &fn_index.entries {
-            for block in &entry.blocks {
-                walk_block(block, 0, |sub, inner, _| {
+            for (bix, block) in entry.blocks.iter().enumerate() {
+                walk_block(block, bix, |sub, inner, _| {
                     let quotes = sub.steps.iter().filter(|s| matches!(s, Step::Quote(_))).count();
                     block_targets(inner, quotes, &mut |target| {
                         let names: Vec<String> = target.names().map(str::to_string).collect();
                         let id = target.into_id();
                         for name in names {
-                            places.entry(name).or_insert_with(|| HtmlPlace {
-                                path: entry.def_path.clone(),
-                                id: id.clone(),
+                            places.entry(name).or_insert_with(|| {
+                                HtmlPlace::in_footnote(entry, sub.clone(), id.clone())
                             });
                         }
                     });
@@ -543,12 +561,8 @@ impl HtmlTargets {
     }
 
     pub fn of(doc: &Document) -> Self {
-        if block_may_have_fn_html(doc) {
-            let fn_index = FootnoteIndex::build(doc);
-            Self::of_with_footnotes(doc, &fn_index)
-        } else {
-            Self::of_with_footnotes(doc, &FootnoteIndex::default())
-        }
+        let fn_index = FootnoteIndex::build(doc);
+        Self::of_with_footnotes(doc, &fn_index)
     }
 
     /// Every name with its place, in no order.
@@ -606,6 +620,77 @@ mod tests {
         let got = TargetLines::of(&Document::open(src), src).targets;
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].line, got[0].heading.as_deref(), got[0].label.as_str()), (1, None, "text"));
+        let (_, places) = crate::read::parse_blocks_depth_with_places(src, 0, PlaceNeed::TARGETS);
+        let mut raw_spans = Vec::new();
+        PlaceNode::collect_targets(&places, 0, &mut raw_spans);
+        assert_eq!(raw_spans.len(), 1);
+        let TargetSlot::Html(span) = &raw_spans[0].1 else { panic!("expected tag") };
+        assert_eq!(LineStarts::of(src).lines_of(&span.range), (1, 2));
+        assert_eq!(&src[span.range.clone()], "<a\nid=\"k\">");
+    }
+
+    #[test]
+    fn deep_named_and_inline_footnote_chains_do_not_overflow_stack() {
+        let levels = 20_000usize;
+        let run = move || {
+            let named = {
+                let mut s = String::with_capacity(levels * 10 + 32);
+                for i in 0..levels {
+                    s.push_str(&format!("[^f{i}]: "));
+                }
+                s.push_str("<a id=\"k\"></a>\n");
+                s
+            };
+            for src in [named.clone(), format!("A[^f0]\n\n{named}")] {
+                let doc = Document::open(&src);
+                let headings = HeadingTable::from_doc(&doc);
+                let fn_index = FootnoteIndex::build(&doc);
+                let targets = HtmlTargets::of_with_footnotes(&doc, &fn_index);
+                assert!(targets.0.get("k").is_none(), "nested footnote def must not expose k");
+                let lines = TargetLines::of_with(&doc, &src, &headings, &fn_index);
+                assert!(lines.targets.is_empty(), "nested footnote def must not expose k");
+            }
+            let mut inline_src = String::with_capacity(levels * 5 + 32);
+            inline_src.push('A');
+            for _ in 0..levels {
+                inline_src.push_str("^[a ");
+            }
+            inline_src.push_str("<a id=\"k\"></a>");
+            for _ in 0..levels {
+                inline_src.push(']');
+            }
+            inline_src.push('\n');
+            let doc = Document::open(&inline_src);
+            let headings = HeadingTable::from_doc(&doc);
+            let fn_index = FootnoteIndex::build(&doc);
+            let targets = HtmlTargets::of_with_footnotes(&doc, &fn_index);
+            assert!(targets.0.get("k").is_none(), "deep inline footnote must stop at depth limit");
+            let lines = TargetLines::of_with(&doc, &inline_src, &headings, &fn_index);
+            assert!(lines.targets.is_empty(), "deep inline footnote must stop at depth limit");
+        };
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn html_inside_image_alt_is_not_a_target() {
+        for src in [
+            "![<a id=\"ghost\"></a>](p.png)\n",
+            "![<a id=\"ghost\"></a>][p]\n\n[p]: p.png\n",
+            "| ![<a id=\"ghost\"></a>](p.png) |\n| --- |\n| x |\n",
+        ] {
+            let doc = Document::open(src);
+            let targets = HtmlTargets::of(&doc);
+            assert!(!targets.0.contains_key("ghost"), "{src:?}");
+            let lines = TargetLines::of(&doc, src);
+            assert!(lines.targets.is_empty(), "{src:?}: {:?}", lines.targets);
+            let taken = crate::ctxanchor::collect_taken_anchor_ids(&doc);
+            assert!(!taken.contains("ghost"), "{src:?}");
+        }
     }
 
     #[test]

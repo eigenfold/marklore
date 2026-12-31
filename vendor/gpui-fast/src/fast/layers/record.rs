@@ -78,4 +78,6 @@ pub(crate) struct LayerRecord {
     /// accessibility was active, as painted: a frame compositing the layer
     /// adds it again, moved by the scroll since.
     pub(crate) a11y: Option<Rc<crate::fast::a11y::A11yStretch>>,
+    /// Still and animated pictures painted into this layer's content.
+    pub(crate) pictures: Vec<crate::ImageId>,
 }

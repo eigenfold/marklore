@@ -2005,7 +2005,7 @@ fn render_local_problem_card(
         .into_any_element()
 }
 
-struct ImagePaint {
+pub(crate) struct ImagePaint {
     image: PaintImage,
     /// Weak: prepared text stays in the shared layout cache long after the view
     /// that showed it is gone, and must not keep the pictures of that view.
@@ -2020,7 +2020,7 @@ impl ImagePaint {
     }
 
     /// Draws nothing once the store is gone.
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    pub(crate) fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let Some(store) = self.store.upgrade() else {
             return;
         };
@@ -2623,6 +2623,95 @@ pub fn layout_image_row(
     (slots.into_iter().flatten().collect(), px(y))
 }
 
+#[cfg(all(test, feature = "shot"))]
+impl ImageStore {
+    pub(crate) fn test_load_still(
+        &mut self,
+        key_id: u64,
+        w: u32,
+        h: u32,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::ImageId {
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]));
+        let id = img.id;
+        let key = ImageKey::DataHash(key_id);
+        let waiters = if pin { HashSet::from([0]) } else { HashSet::new() };
+        self.cache.borrow_mut().entries.insert(
+            key.clone(),
+            Entry::Loading { waiters, meta: None, _task: Task::ready(()) },
+        );
+        self.finish_load(
+            key,
+            Ok((
+                DecodedImage::Raster(img),
+                ImageMeta::Raster { nat_w: w, nat_h: h, density: 1.0 },
+                w.max(h),
+            )),
+            cx,
+        );
+        id
+    }
+
+    pub(crate) fn test_upgrade_still(
+        &mut self,
+        key_id: u64,
+        w: u32,
+        h: u32,
+        pin: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(w, h))]));
+        let key = ImageKey::DataHash(key_id);
+        let mut dropped = Vec::new();
+        let upgraded = self.apply_upgrade(
+            &key,
+            pin,
+            Ok((
+                DecodedImage::Raster(img),
+                ImageMeta::Raster { nat_w: w, nat_h: h, density: 1.0 },
+                w.max(h),
+            )),
+            |item| dropped.push(item),
+        );
+        defer_drop_images(dropped, cx);
+        upgraded
+    }
+
+    pub(crate) fn test_advance_frames_and_evict(
+        &mut self,
+        pin_keys: &[u64],
+        extra_static_bytes: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dropped = Vec::new();
+        {
+            let mut c = self.cache.borrow_mut();
+            c.begin_paint_frame(1);
+            c.begin_paint_frame(1);
+            for &key_id in pin_keys {
+                c.mark_entry_painted(&ImageKey::DataHash(key_id));
+            }
+            c.add_static_bytes(extra_static_bytes);
+            c.evict_over_budget_with(None, &self.raster_queue, |item| dropped.push(item));
+            c.sub_static_bytes(extra_static_bytes);
+        }
+        defer_drop_images(dropped, cx);
+    }
+
+    pub(crate) fn test_is_loaded(&self, key_id: u64) -> bool {
+        matches!(self.peek(&ImageKey::DataHash(key_id)), ImageLookup::Loaded(_, _))
+    }
+
+    pub(crate) fn test_is_unloaded(&self, key_id: u64) -> bool {
+        matches!(self.peek(&ImageKey::DataHash(key_id)), ImageLookup::Unloaded(_))
+    }
+
+    pub(crate) fn test_committed_bytes(&self) -> usize {
+        self.cache.borrow().anim_budget.committed()
+    }
+}
+
 #[cfg(test)]
 #[path = "images_tests.rs"]
-mod tests;
+pub(crate) mod tests;

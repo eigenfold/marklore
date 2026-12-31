@@ -277,7 +277,7 @@ pub(crate) fn parse_cell_inlines(cell: &str) -> Vec<Inline> {
 
 /// HTML jump targets inside a table cell or `<details>` summary, with byte
 /// ranges relative to `cell`.
-pub(crate) fn cell_target_spans(cell: &str) -> Vec<crate::places::TargetSpan> {
+pub(crate) fn cell_target_spans(cell: &str) -> Vec<crate::places::TargetSlot> {
     if !cell.contains('<') {
         return Vec::new();
     }
@@ -292,20 +292,12 @@ pub(crate) fn cell_target_spans(cell: &str) -> Vec<crate::places::TargetSpan> {
         read::parse_blocks_depth_with_places(&wrapped, 0, crate::places::PlaceNeed::TARGETS);
     let mut raw_targets = Vec::new();
     crate::places::PlaceNode::collect_targets(&places, 0, &mut raw_targets);
-    raw_targets
-        .into_iter()
-        .filter(|(_, _, is_def)| !*is_def)
-        .filter_map(|(_, mut ts, _)| {
-            let start = ts.range.start.checked_sub(2)?;
-            let end = ts.range.end.checked_sub(2)?;
-            if end <= trimmed.len() {
-                ts.range = lead + start..lead + end;
-                Some(ts)
-            } else {
-                None
-            }
-        })
-        .collect()
+    let shift = |r: Range<usize>| -> Option<Range<usize>> {
+        let start = r.start.checked_sub(2)?;
+        let end = r.end.checked_sub(2)?;
+        (end <= trimmed.len()).then_some(lead + start..lead + end)
+    };
+    raw_targets.into_iter().filter_map(|(_, slot)| slot.map_range(shift)).collect()
 }
 
 fn split_pipe_row_with_places(line: &str, line_start: usize) -> Vec<(String, Vec<usize>)> {
@@ -378,7 +370,7 @@ fn split_pipe_row_with_places(line: &str, line_start: usize) -> Vec<(String, Vec
 }
 
 /// HTML jump targets inside a GFM pipe table, with byte ranges relative to `source`.
-pub(crate) fn table_target_spans(source: &str) -> Vec<crate::places::TargetSpan> {
+pub(crate) fn table_target_spans(source: &str) -> Vec<crate::places::TargetSlot> {
     if !source.contains('<') {
         return Vec::new();
     }
@@ -401,24 +393,19 @@ pub(crate) fn table_target_spans(source: &str) -> Vec<crate::places::TargetSpan>
     }
     let cols = delim_raw.len();
     let mut out = Vec::new();
-    for (cell, places) in &header_raw {
-        for mut ts in cell_target_spans(cell) {
-            if let Some(mapped) = crate::quote::quote_range(places, ts.range) {
-                ts.range = mapped;
-                out.push(ts);
-            }
-        }
-    }
-    for &(line_start, line) in &lines[2..] {
-        let raw_cells = split_pipe_row_with_places(line, line_start);
-        for (cell, places) in raw_cells.iter().take(cols) {
-            for mut ts in cell_target_spans(cell) {
-                if let Some(mapped) = crate::quote::quote_range(places, ts.range) {
-                    ts.range = mapped;
-                    out.push(ts);
+    let mut add_row = |row: usize, cells: &[(String, Vec<usize>)]| {
+        for (col, (cell, places)) in cells.iter().take(cols).enumerate() {
+            for mut slot in cell_target_spans(cell) {
+                if let crate::places::TargetSlot::Footnote { cell, .. } = &mut slot {
+                    *cell = Some((row, col));
                 }
+                out.extend(slot.map_range(|r| crate::quote::quote_range(places, r)));
             }
         }
+    };
+    add_row(0, &header_raw);
+    for (row, &(line_start, line)) in lines[2..].iter().enumerate() {
+        add_row(row + 1, &split_pipe_row_with_places(line, line_start));
     }
     out
 }
@@ -549,7 +536,10 @@ fn parse_quote_with_tags(source: &str, depth: Option<usize>) -> (Vec<Block>, Vec
         return (blocks, tags);
     }
     let places = crate::quote::quote_places(source, &inner, 0);
-    let mapped = tags.into_iter().map(|r| crate::quote::quote_range(&places, r).unwrap_or(0..0)).collect();
+    let mapped = tags
+        .into_iter()
+        .filter_map(|r| crate::quote::quote_range(&places, r))
+        .collect();
     (blocks, mapped)
 }
 

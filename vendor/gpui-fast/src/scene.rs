@@ -1459,6 +1459,8 @@ pub struct AnimatedImageFrame {
 pub struct AnimatedImageStep {
     /// Frame that should be displayed now.
     pub frame: AnimatedImageFrame,
+    /// Optional repaired frame to upload into this window's retained round without showing it.
+    pub retain: Option<AnimatedImageFrame>,
     /// Time remaining until the next frame change, or `None` when stopped or waiting on decode.
     pub next_delay: Option<Duration>,
     /// Optional task that completes when a background decode finishes.
@@ -1497,6 +1499,7 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
         _frame_index: usize,
         _version: u64,
         _window_atlas_bytes: usize,
+        _shown: bool,
     ) {}
 
     /// Forget one missing tile without revoking another window's upload.

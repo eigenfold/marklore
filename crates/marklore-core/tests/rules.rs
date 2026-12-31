@@ -1550,17 +1550,28 @@ fn html_anchors() {
             none.push((ix, no.to_string()));
         }
         if old != "-" {
-            assert!(!taken.contains(old), "{what}: old {old} is taken");
-            assert_eq!(placed(old), None, "{what}: old {old} listed as primary");
-            let id = places.by_old_name(old).expect("old name resolves").id.clone();
-            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
-            old_targets.push((ix, old.to_string(), id.clone()));
+            let (old_name, want_old_id) = old.split_once('>').unwrap_or((old, old));
+            assert!(!taken.contains(old_name), "{what}: old {old_name} is taken");
+            assert_eq!(placed(old_name), None, "{what}: old {old_name} listed as primary");
+            assert_eq!(
+                places.by_old_name(old_name).map(|p| p.id.as_str()),
+                Some(want_old_id),
+                "{what}: old {old_name} id"
+            );
+            assert_eq!(
+                preview_scan::slice_for_preview(&big, Some(old_name)),
+                preview_scan::ScanResult::FallbackFull,
+                "{what}: preview of old {old_name}"
+            );
+            let enc = old_name.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            old_targets.push((ix, old_name.to_string(), want_old_id.to_string()));
             links.push(format!("[ol{}](r{ix}.md#{enc})", old_targets.len() - 1));
         }
         // A note's own links, in its own page.
         let own: String = wanted.iter().map(|(name, _)| format!(" [to {name}](#{name})")).collect();
         let own_old = if old != "-" {
-            let enc = old.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
+            let (old_name, _) = old.split_once('>').unwrap_or((old, old));
+            let enc = old_name.replace('&', "%26").replace('#', "%23").replace(';', "%3B");
             format!(" [to-old](#{enc})")
         } else {
             String::new()
@@ -1581,10 +1592,10 @@ fn html_anchors() {
             );
         }
         if old != "-" {
-            let id = places.by_old_name(old).unwrap().id.as_str();
+            let (old_name, want_old_id) = old.split_once('>').unwrap_or((old, old));
             assert!(
-                html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">to-old</a>")),
-                "{what}: old link {old} in {html}"
+                html.contains(&format!("<a href=\"#{want_old_id}\" rel=\"noreferrer\">to-old</a>")),
+                "{what}: old link {old_name} in {html}"
             );
         }
         let path = src_dir.join(format!("r{ix}.md"));
@@ -1665,18 +1676,35 @@ fn html_anchors() {
 #[test]
 fn html_places_table() {
     let format_path = |p: &marklore_core::edit::TextPath| -> String {
-        if p.steps.is_empty() {
-            return p.block.to_string();
+        let mut path = p.block.to_string();
+        for step in &p.steps {
+            path.push_str(&format!("/{step:?}").replace(' ', ""));
         }
-        let steps: Vec<String> = p
-            .steps
-            .iter()
-            .map(|s| format!("{s:?}").replace(' ', ""))
-            .collect();
-        format!("{}/{}", p.block, steps.join("/"))
+        if let Some((row, col)) = p.cell {
+            path.push_str(&format!("/Cell({row},{col})"));
+        }
+        path
     };
-    for row in rows(include_str!("fixtures/rules/html-places.tsv")) {
-        let [what, md_raw, target, want_path, entries_raw] = row[..] else {
+    let check_page = |html: &str, what: &str, id: &str, count: usize, footnote: &str| {
+        let attr = format!(" id=\"{id}\"");
+        assert_eq!(html.matches(&attr).count(), count, "{what}: {id} in {html}");
+        if let Some((number, _)) = footnote.split_once(':') {
+            let n = number.parse::<usize>().unwrap();
+            let items = footnote_items(html, "");
+            let item = items[n - 1];
+            assert!(item.contains(&attr), "{what}: missing {id} in {item}");
+            assert!(item.contains(&format!("href=\"#fnref{n}\"")), "{what}: {item}");
+            assert!(html.contains(&format!(" id=\"fnref{n}\"")), "{what}: {html}");
+        }
+    };
+    let dir = fresh("rule-html-places");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    let mut notes = Vec::new();
+    let mut links = Vec::new();
+    let mut expected_folder = Vec::new();
+    for (ix, row) in rows(include_str!("fixtures/rules/html-places.tsv")).enumerate() {
+        let [what, md_raw, target, want_path, want_fn, want_id, entries_raw] = row[..] else {
             panic!("{row:?}");
         };
         let md = written(md_raw);
@@ -1684,11 +1712,20 @@ fn html_places_table() {
         let headings = slug::HeadingTable::from_doc(&doc);
         let fn_index = footnotes::FootnoteIndex::build(&doc);
         let places = htmltarget::HtmlTargets::of_with_footnotes(&doc, &fn_index);
-        let found = match places.spot(&headings, target) {
-            Some(htmltarget::Spot::Element(p)) => format_path(&p.path),
+        let (found, got_fn, got_id) = match places.spot(&headings, target) {
+            Some(htmltarget::Spot::Element(p)) => {
+                let fp = match &p.footnote {
+                    Some((num, inner)) => format!("{num}:{}", format_path(inner)),
+                    None => "-".to_string(),
+                };
+                (format_path(&p.path), fp, p.id.clone())
+            }
             other => panic!("{what}: expected element {target}, got {other:?}"),
         };
         assert_eq!(found, want_path, "{what}: window path");
+        assert_eq!(got_fn, want_fn, "{what}: footnote place");
+        assert_eq!(got_id, want_id, "{what}: export id");
+        assert!(marklore_core::ctxanchor::collect_taken_anchor_ids(&doc).contains(target), "{what}");
         let lines = htmltarget::TargetLines::of_with(&doc, &md, &headings, &fn_index);
         let got: Vec<String> = lines
             .targets
@@ -1706,6 +1743,86 @@ fn html_places_table() {
             .collect();
         let want: Vec<&str> = entries_raw.split(';').collect();
         assert_eq!(got, want, "{what}: target lines");
+
+        // Single-page export keeps the element and resolves the target link.
+        let single_html = export::export_html_document(
+            &format!("{md}\n\n[go](#{target})\n"),
+            &export::ExportOptions { name: "main.md".into(), ..Default::default() },
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+        )
+        .unwrap()
+        .html;
+        let count = want.iter().filter(|s| s.split_once('@').unwrap().0 == want_id).count();
+        assert!(count > 0, "{what}: missing expected id");
+        check_page(&single_html, what, want_id, count, want_fn);
+        assert!(
+            single_html.contains(&format!("<a href=\"#{want_id}\" rel=\"noreferrer\">go</a>")),
+            "{what}: single export link to {want_id} in {single_html}"
+        );
+
+        let path = src_dir.join(format!("p{ix}.md"));
+        fs::write(&path, &md).unwrap();
+        notes.push(export_multi::PlanItem::Note(export_multi::PlannedNote {
+            path: Some(path),
+            title: format!("p{ix}"),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(md),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        }));
+        links.push(format!("[l{ix}](p{ix}.md#{target})"));
+        expected_folder.push((ix, what, want_id, count, want_fn));
+    }
+    let links_md = links.join(" ");
+    fs::write(src_dir.join("links.md"), &links_md).unwrap();
+    notes.push(export_multi::PlanItem::Note(export_multi::PlannedNote {
+        path: Some(src_dir.join("links.md")),
+        title: "links".into(),
+        index_label: None,
+        depth: 0,
+        listed: true,
+        inline_markdown: Some(links_md),
+        folded_headings: Default::default(),
+        est_bytes: 0,
+    }));
+    let plan = export_multi::MultiExportPlan {
+        note_count: notes.len(),
+        items: notes,
+        ..Default::default()
+    };
+    let opts = export_multi::MultiExportOptions {
+        title: "Places".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    export_multi::export_multi_html_folder_with_assets(
+        &plan,
+        &HashMap::new(),
+        &out_dir,
+        &opts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    let links_html = fs::read_to_string(out_dir.join("links.html")).unwrap();
+    for (ix, what, want_id, count, want_fn) in expected_folder {
+        let page = fs::read_to_string(out_dir.join(format!("p{ix}.html"))).unwrap();
+        check_page(&page, what, want_id, count, want_fn);
+        assert!(
+            links_html.contains(&format!("<a href=\"p{ix}.html#{want_id}\" rel=\"noreferrer\">l{ix}</a>")),
+            "{what}: folder link to p{ix}.html#{want_id} in {links_html}"
+        );
     }
 }
 

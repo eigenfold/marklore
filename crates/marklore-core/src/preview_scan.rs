@@ -341,10 +341,13 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
                 hit
             });
             if hit {
-                // A tag in code or in a footnote definition is left to the full parse.
+                // A tag in code, an image description, or a footnote definition
+                // is left to the full parse.
                 let in_code = row.contains('`')
                     || row.starts_with("    ")
                     || row.starts_with('\t')
+                    // A description can start on a previous line.
+                    || body[..e].contains("![")
                     || row.trim_start().starts_with("[^");
                 return (!in_code).then_some(AnchorHit::Line(line_ix));
             }

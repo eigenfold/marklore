@@ -3580,6 +3580,7 @@ impl Window {
         &mut self,
         source: &Arc<dyn AnimatedImageSource>,
         frame: &AnimatedImageFrame,
+        shown: bool,
     ) -> AnimUpload {
         let image_id = source.image_id();
         let window_id = self.handle.window_id();
@@ -3600,7 +3601,7 @@ impl Window {
                 self.sprite_atlas.get_or_insert_with(params.into(), &mut || Ok(None))
             {
                 let total = self.anim_atlas_frames[&image_id].total_bytes();
-                source.frame_uploaded(window_id, frame.frame_index, frame.version, total);
+                source.frame_uploaded(window_id, frame.frame_index, frame.version, total, shown);
                 return AnimUpload::Tile(tile);
             }
             let sprite_atlas = &self.sprite_atlas;
@@ -3648,7 +3649,7 @@ impl Window {
                 self.sprite_atlas.get_or_insert_with(params.into(), &mut || Ok(None))
             {
                 let total = self.anim_atlas_frames.get(&image_id).map_or(0, AnimAtlasState::total_bytes);
-                source.frame_uploaded(window_id, frame.frame_index, frame.version, total);
+                source.frame_uploaded(window_id, frame.frame_index, frame.version, total, shown);
                 return AnimUpload::Tile(tile);
             }
         }
@@ -3714,7 +3715,7 @@ impl Window {
                 frame_index: frame.frame_index,
             }));
         }
-        source.frame_uploaded(window_id, frame.frame_index, frame.version, total);
+        source.frame_uploaded(window_id, frame.frame_index, frame.version, total, shown);
         AnimUpload::Tile(tile)
     }
 
@@ -3740,6 +3741,7 @@ impl Window {
         let visible = self.visibility.is_visible() || self.is_script_active();
         let window_id = self.handle.window_id();
         let mut new_placements = FxHashMap::<ImageId, ImagePlacements>::default();
+        let mut ids = Vec::new();
         let mut updates = Vec::new();
         let mut scene_number = 0;
         self.rendered_frame.scene.for_each_animation_scene(&mut |scene| {
@@ -3765,12 +3767,15 @@ impl Window {
                             .image_placements
                             .get(id)
                             .map_or(anim.current_frame, |prev| prev.displayed);
-                        let p = new_placements.entry(*id).or_insert_with(|| ImagePlacements {
-                            source: Arc::downgrade(&upgraded),
-                            window_id,
-                            size: visible.then(|| Arc::new(Size::default())),
-                            sprites: Vec::new(),
-                            displayed,
+                        let p = new_placements.entry(*id).or_insert_with(|| {
+                            ids.push(*id);
+                            ImagePlacements {
+                                source: Arc::downgrade(&upgraded),
+                                window_id,
+                                size: visible.then(|| Arc::new(Size::default())),
+                                sprites: Vec::new(),
+                                displayed,
+                            }
                         });
                         if let Some(size_arc) = p.size.as_mut() {
                             let size = Arc::make_mut(size_arc);
@@ -3784,10 +3789,11 @@ impl Window {
             scene_number += 1;
         });
         let mut changed = self.apply_image_tiles(&updates);
-        let ids: Vec<ImageId> = new_placements.keys().copied().collect();
         if visible {
-            for p in new_placements.values() {
-                if let (Some(source), Some(size)) = (p.source.upgrade(), p.size.as_ref()) {
+            for id in &ids {
+                if let Some(p) = new_placements.get(id)
+                    && let (Some(source), Some(size)) = (p.source.upgrade(), p.size.as_ref())
+                {
                     source.display_size(window_id, size);
                 }
             }
@@ -3861,7 +3867,16 @@ impl Window {
         let mut decode_ready = step.decode_ready;
         let mut retry_delay = None;
         let mut changed = false;
-        match self.upload_animated_frame(&source, &step.frame) {
+        let mut upload_failed = false;
+        if let Some(retain) = &step.retain
+            && matches!(
+                self.upload_animated_frame(&source, retain, false),
+                AnimUpload::Failed
+            )
+        {
+            upload_failed = true;
+        }
+        match self.upload_animated_frame(&source, &step.frame, true) {
             AnimUpload::Tile(tile) => {
                 p.displayed = step.frame.frame_index;
                 let updates: SmallVec<[(usize, usize, usize, AtlasTile); 4]> = p
@@ -3880,10 +3895,11 @@ impl Window {
                 }
             }
             AnimUpload::Failed => {
-                if step.next_delay.is_none() && decode_ready.is_none() {
-                    retry_delay = Some(Duration::from_millis(250));
-                }
+                upload_failed = true;
             }
+        }
+        if upload_failed && step.next_delay.is_none() && decode_ready.is_none() {
+            retry_delay = Some(Duration::from_millis(250));
         }
         let epoch = source.retention_epoch(p.window_id);
         self.image_placements.insert(id, p);
@@ -6884,10 +6900,16 @@ impl Window {
         self.fast_layers.forced_decision = Some(if scrolling { Decision::Composite } else { Decision::Repaint });
     }
 
-    /// Whether a retained list row still references this picture.
+    /// Whether a retained list row or plain scrolling layer still references this picture.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_picture_row(&self, image: ImageId) -> bool {
-        self.fast_layers.layers.values().any(|layer| layer.rows.holds_picture(image))
+        self.fast_layers.layers.values().any(|layer| {
+            layer.rows.holds_picture(image)
+                || layer
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.pictures.contains(&image))
+        })
     }
 
     /// Paint a demand-driven animated image source into the scene so frame
@@ -14206,6 +14228,7 @@ mod inspector_tests {
                             image: Some(Arc::clone(&self.frames[0])),
                             image_frame_index: 0,
                         },
+                        retain: None,
                         next_delay: None,
                         decode_ready: None,
                     };
@@ -14227,6 +14250,7 @@ mod inspector_tests {
                                 image: Some(Arc::clone(&self.frames[state.1])),
                                 image_frame_index: 0,
                             },
+                            retain: None,
                             next_delay: None,
                             decode_ready: None,
                         };
@@ -14242,6 +14266,7 @@ mod inspector_tests {
                         image: Some(Arc::clone(&self.frames[idx])),
                         image_frame_index: 0,
                     },
+                    retain: None,
                     next_delay: rem,
                     decode_ready: None,
                 }

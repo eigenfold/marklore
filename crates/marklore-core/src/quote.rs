@@ -79,33 +79,45 @@ pub fn quote_inner(raw: &str, col_indent: usize) -> String {
 /// stands at `start`. Each line of `inner` is the end of that line of `raw`,
 /// handling CRLF, lone CR and LF via [`crate::properties::line_ranges`].
 pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
+    let Some(end) = start.checked_add(raw.len()) else {
+        return Vec::new();
+    };
     let mut places = Vec::with_capacity(inner.len() + 1);
-    for ((outer_r, outer_next), (inner_r, inner_next)) in
-        crate::properties::line_ranges(raw).zip(crate::properties::line_ranges(inner))
-    {
-        let outer_start = start + outer_r.start;
-        let outer_end = start + outer_r.end;
-        let inner_len = inner_r.len();
-        // Only the start of a line was taken away, so both end together.
-        places.extend((0..inner_len).map(|i| (outer_end + i).saturating_sub(inner_len).max(outer_start)));
-        // So do the line endings: the `\n` read for a CRLF is its last byte.
+    let mut outer_lines = crate::properties::line_ranges(raw);
+    for (inner_r, inner_next) in crate::properties::line_ranges(inner) {
+        let Some((outer_r, outer_next)) = outer_lines.next() else {
+            return Vec::new();
+        };
         let ending = inner_next - inner_r.end;
-        places.extend((0..ending).map(|k| (start + outer_next + k).saturating_sub(ending).max(outer_end)));
+        if inner_r.len() > outer_r.len() || ending > outer_next - outer_r.end {
+            return Vec::new();
+        }
+        // Only the start of a line was taken away, so both end together.
+        let outer_end = start + outer_r.end;
+        places.extend(outer_end - inner_r.len()..outer_end);
+        // So do the line endings: the `\n` read for a CRLF is its last byte.
+        let next = start + outer_next;
+        places.extend(next - ending..next);
     }
-    places.push(start + raw.len());
+    if outer_lines.next().is_some() || places.len() != inner.len() {
+        return Vec::new();
+    }
+    places.push(end);
     places
 }
 
 /// Map a span through `quote_places`. End just after the last byte, before
 /// any prefix skipped on the next line.
 pub fn quote_range(places: &[usize], r: Range<usize>) -> Option<Range<usize>> {
+    if r.start > r.end || r.end >= places.len() {
+        return None;
+    }
     let start = *places.get(r.start)?;
     if r.start == r.end {
         return Some(start..start);
     }
-    let last = r.end - 1;
-    let end = places.get(last).map_or(start, |p| p + 1);
-    Some(start..end.max(start))
+    let end = places.get(r.end - 1)?.checked_add(1)?;
+    (end >= start).then_some(start..end)
 }
 
 /// The path of the quote kept as its source inside `block`, walking down
@@ -150,9 +162,11 @@ pub(crate) fn parse_quote_children_with_places(
         return (b, p);
     }
     let places = need.map(|_| quote_places(raw, &inner, 0));
-    let map_span = |r: Range<usize>| -> Range<usize> {
-        let Some(pl) = places.as_deref() else { return r };
-        quote_range(pl, r).unwrap_or(0..0)
+    let map_span = |r: Range<usize>| -> Option<Range<usize>> {
+        match places.as_deref() {
+            Some(pl) => quote_range(pl, r),
+            None => Some(r),
+        }
     };
     let mut out = Vec::new();
     let mut out_places = Vec::new();
@@ -177,7 +191,7 @@ pub(crate) fn parse_quote_children_with_places(
                         crate::places::PlaceNode::map_ranges(&mut bp, |r| {
                             map_span(s.from + r.start..s.from + r.end)
                         });
-                        bp.resize_with(b.len(), || crate::places::PlaceNode::None);
+                        debug_assert_eq!(bp.len(), b.len());
                         out_places.extend(bp);
                         out.extend(b);
                     }
@@ -936,5 +950,22 @@ mod tests {
         // The first line with its ending, all of it.
         assert_eq!(quote_range(&places, 0..3), Some(2..6));
         assert_eq!(quote_places(raw, "ab\r\nc\r\n", 0), [2, 3, 4, 5, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn quote_range_rejects_out_of_bounds_or_inverted_spans() {
+        let places = [2, 3, 5, 8, 10, 11];
+        assert!(quote_places("> a\n> b", "a", 0).is_empty());
+        assert!(quote_places("> a", "a\nb", 0).is_empty());
+        assert!(quote_places("a", "ab", 0).is_empty());
+        assert!(quote_places("a\n", "a\r\n", 0).is_empty());
+        assert!(quote_places("a", "a", usize::MAX).is_empty());
+        assert_eq!(quote_range(&places, 3..1), None);
+        assert_eq!(quote_range(&places, 4..6), None);
+        assert_eq!(quote_range(&places, 6..6), None);
+        assert_eq!(quote_range(&places, 4..8), None);
+        assert_eq!(quote_range(&places, 2..7), None);
+        assert_eq!(quote_range(&places, 5..5), Some(11..11));
+        assert_eq!(quote_range(&places, 0..1), Some(2..3));
     }
 }

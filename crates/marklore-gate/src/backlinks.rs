@@ -1284,10 +1284,7 @@ fn title_block_of(doc: &Document) -> Option<usize> {
 
 /// Electron's `blockLabel` (`ctxanchor::block_display_label`), resolving
 /// standalone display math to rendered text, else the fragment.
-fn block_display_label(doc: &Document, block_ix: usize, fallback_name: &str) -> String {
-    let Some(block) = doc.blocks.get(block_ix).map(|e| &e.block) else {
-        return fallback_name.to_string();
-    };
+fn block_label_of(block: &Block, fallback_name: &str) -> String {
     if let Some(tex) = marklore_core::ctxanchor::block_display_math(block) {
         return crate::outline::math_block_display_label(tex, fallback_name);
     }
@@ -1297,6 +1294,13 @@ fn block_display_label(doc: &Document, block_ix: usize, fallback_name: &str) -> 
     } else {
         lbl
     }
+}
+
+fn block_display_label(doc: &Document, block_ix: usize, fallback_name: &str) -> String {
+    let Some(block) = doc.blocks.get(block_ix).map(|e| &e.block) else {
+        return fallback_name.to_string();
+    };
+    block_label_of(block, fallback_name)
 }
 
 pub(crate) fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[BacklinkEntry]) -> Vec<BacklinkTarget> {
@@ -1309,12 +1313,24 @@ pub(crate) fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[Backl
     // An anchor on a line of its own marks the block after it (Electron's
     // `markedBlock`): its count and label go there.
     let marked = |bix: usize| anchors.marked_block(bix);
+    let footnote_label = |place: &marklore_core::htmltarget::HtmlPlace, frag: &str| {
+        place.footnote.as_ref()?;
+        place
+            .block(doc, anchors.footnotes())
+            .map(|b| block_label_of(b, frag))
+    };
     // The block a fragment names, with a text for it when the block's own
     // label does not say what was named.
     let resolve = |frag: &str| match anchors.spot(frag) {
-        Some(Spot::Element(place)) => Some((marked(place.path.block), None)),
+        Some(Spot::Element(place)) => Some((marked(place.path.block), footnote_label(place, frag))),
         Some(Spot::Heading(h)) if h.path.steps.is_empty() => Some((h.path.block, None)),
-        _ => anchors.block(frag).map(|(ix, label)| (marked(ix), Some(label))),
+        _ => anchors.resolve(frag).map(|hit| {
+            let label = hit
+                .place
+                .and_then(|p| footnote_label(p, frag))
+                .unwrap_or(hit.label);
+            (marked(hit.path.block), Some(label))
+        }),
     };
 
     let mut groups: HashMap<usize, Vec<BacklinkEntry>> = HashMap::new();
@@ -1452,6 +1468,7 @@ impl Editor {
             .collect();
         // An entry can change even when the badge counts stay the same.
         self.stop_backlinks_wait();
+        self.sync_footnotes();
         let anchors = AnchorLookup::from_cached(&self.doc, self.anchor_table());
         self.backlinks.targets = resolve_backlink_targets(&anchors, &incoming);
         let next_counts: Vec<(usize, usize)> = self

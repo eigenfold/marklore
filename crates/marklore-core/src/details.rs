@@ -271,8 +271,8 @@ pub(crate) fn fold_blocks_with_places(
     let close_of: std::collections::HashMap<usize, usize> = found.into_iter().collect();
     let mut slots: Vec<Option<Block>> = blocks.into_iter().map(Some).collect();
     let mut place_slots: Vec<Option<crate::places::PlaceNode>> = match places {
-        Some(mut p) => {
-            p.resize_with(slots.len(), || crate::places::PlaceNode::None);
+        Some(p) => {
+            debug_assert_eq!(p.len(), slots.len());
             p.into_iter().map(Some).collect()
         }
         None => Vec::new(),
@@ -313,16 +313,11 @@ pub(crate) fn fold_blocks_with_places(
                         .get_mut(base + i)
                         .and_then(Option::take)
                         .and_then(|n| match &n {
-                            crate::places::PlaceNode::Raw(r) => {
-                                if let Some(d) = r.details_open.clone() {
-                                    Some((d.open_tag, d.head_targets, d.summary_targets))
-                                } else {
-                                    r.ref_loc.map(|(off, _)| (off..off, Vec::new(), Vec::new()))
-                                }
-                            }
+                            crate::places::PlaceNode::Raw(r) => r.details_open.clone()
+                                .map(|d| (d.open_tag, d.head_targets, d.summary_targets)),
                             _ => None,
                         })
-                        .unwrap_or((0..0, Vec::new(), Vec::new()));
+                        .unwrap_or((None, Vec::new(), Vec::new()));
                     if let Some(c) = place_slots.get_mut(base + j) {
                         c.take();
                     }
@@ -1754,5 +1749,38 @@ Body.
         let end = dr.flat(&body).unwrap().text.len();
         assert!(dr.delete_at_boundary(&Caret { path: body, at: end }, true).is_none());
         assert_eq!(dr.save(), with_rule);
+    }
+
+    #[test]
+    fn fold_without_open_tag_keeps_it_absent() {
+        let blocks = vec![
+            Block::raw("<details>\n<summary>S</summary>", RawKind::Html),
+            Block::Paragraph(vec![Inline::Text {
+                text: "body".into(),
+                marks: Default::default(),
+            }]),
+            Block::raw("</details>", RawKind::Html),
+        ];
+        let places = vec![
+            crate::places::PlaceNode::Raw(Box::new(crate::places::RawPlace {
+                ref_loc: Some((12, crate::places::BlockRefKind::RawHtml)),
+                ..Default::default()
+            })),
+            crate::places::PlaceNode::None,
+            crate::places::PlaceNode::None,
+        ];
+        let (folded, folded_places) = fold_blocks_with_places(blocks, Some(places));
+        assert_eq!(folded.len(), 1);
+        assert!(matches!(
+            folded_places.as_slice(),
+            [crate::places::PlaceNode::Details(d)] if d.open_tag.is_none()
+        ));
+        let mut tags = Vec::new();
+        crate::places::PlaceNode::collect_fold_tags(&folded_places, &mut tags);
+        assert!(tags.is_empty());
+        let mut locs = std::collections::HashMap::new();
+        let ls = crate::places::LineStarts::of("<details>\n<summary>S</summary>\n\nbody\n\n</details>\n");
+        crate::places::PlaceNode::collect_ref_locs(&folded_places, 0, &ls, &mut locs);
+        assert!(locs.is_empty());
     }
 }

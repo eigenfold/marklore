@@ -945,6 +945,11 @@ fn repaint(
     let hashes = tile_hashes(&content, TILE_SIZE, region);
 
     let views = crate::fast::layers::invalidate::content_views(window, &painting.prepaint_range);
+    let pictures = crate::fast::layers::lists::collect_pictures(
+        &window.next_frame.painted_images
+            [paint_start.painted_images_index..paint_end.painted_images_index],
+        &content.image_animations,
+    );
     let layer = layer_mut(window, &painting.id);
     let generation = layer.next_generation();
     let dirty = match &layer.record {
@@ -971,6 +976,7 @@ fn repaint(
         overlay,
         view_layouts: Rc::new(mem::take(&mut painting.view_layouts)),
         a11y: painting.a11y.take(),
+        pictures,
     });
     let dirtied = layer
         .record
