@@ -57,7 +57,6 @@ use crate::sectionfold::Level;
 pub(crate) use load::format_case_recovery_toast;
 #[cfg(test)]
 pub(crate) use create::{NewPageError, created_dest, new_page_write};
-pub(crate) use actions::current_scan;
 #[cfg(test)]
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
 use actions::parse_missing_create_target;
