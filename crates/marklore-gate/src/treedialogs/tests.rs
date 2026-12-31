@@ -133,7 +133,12 @@ pub(crate) mod suite {
                 moves,
                 case_twins,
             }, window, cx);
-            assert_eq!(s.recent.entries, notes.iter().map(|(_, after)| plain(after)).collect::<Vec<_>>());
+            // The recent list names a path once, whatever its letter case.
+            let mut listed = std::collections::HashSet::new();
+            let recent: Vec<_> = notes.iter().map(|(_, after)| plain(after))
+                .filter(|after| listed.insert(after.to_string_lossy().to_lowercase()))
+                .collect();
+            assert_eq!(s.recent.entries, recent);
             assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::AiWrite { .. })));
             for (ed, (_, after)) in editors.iter().zip(&notes) {
                 assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, *after);

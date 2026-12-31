@@ -691,6 +691,7 @@ mod tests {
             is_folder: false,
             missing: false,
             ambiguous: false,
+            unreadable: false,
             can_create_missing: false,
             can_unify: false,
             expandable: false,

@@ -770,12 +770,12 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let is_editing_title = this_ed
         .title_edit()
         .is_some_and(|t| t.is_in_row(&row.ix_id));
-    let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !row.ambiguous && !is_editing_title);
+    let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !row.ambiguous && !row.unreadable && !is_editing_title);
     let tip_text = if row.ambiguous {
         indexrow::ambiguous_link_hint().to_owned()
     } else if row.written.is_empty() {
         row.title.clone()
-    } else if row.own_folder && !row.missing && ix.mode_is_edit {
+    } else if row.own_folder && !row.missing && !row.unreadable && ix.mode_is_edit {
         marklore_core::i18n::tf!("{}（Ctrl+单击打开，双击改标题）\n{}", row.title, row.written)
     } else {
         format!("{}\n{}", row.title, row.written)
@@ -787,7 +787,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     {
         name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input().clone()).into_any_element()
     } else {
-        let allow_link_hover = !row.missing && !row.ambiguous && !ix.mode_is_edit;
+        let allow_link_hover = !row.missing && !row.ambiguous && !row.unreadable && !ix.mode_is_edit;
         let display_title = entry_display_title(row);
         let find_hits = row
             .block_ix
@@ -843,7 +843,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 
     // 6. Hover/focus right-side actions: open-folder + Edit-mode `.ix-tools` (incl. unify)
     let mut tool_btns: Vec<AnyElement> = Vec::new();
-    if row.is_folder && !row.missing && !row.ambiguous && row.child_path.is_some() && !is_editing_title {
+    if row.is_folder && !row.missing && !row.ambiguous && !row.unreadable && row.child_path.is_some() && !is_editing_title {
         let cp = row.child_path.clone();
         let owner_f = row.owner_folder.clone();
         let href = row.href.clone();
@@ -1252,7 +1252,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let row_href_down = row.href.clone();
     let row_folder = row.is_folder;
     let row_missing = row.missing;
-    let row_ambiguous = row.ambiguous;
+    let row_blocked = row.missing || row.ambiguous || row.unreadable;
     let row_title = row.title.clone();
     let row_ix_id = row.ix_id.clone();
     let row_ix_id_down = row.ix_id.clone();
@@ -1297,7 +1297,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         is_below_mode && !is_editing_title,
         border_col,
         bg_col,
-        !row.missing && !row.ambiguous,
+        !row_blocked,
         ui,
         p,
     )
@@ -1377,7 +1377,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 let edit_now =
                     e.modes.mode == crate::modes::Mode::Edit && !e.is_diff() && row_own;
                 if edit_now {
-                    if !row_missing && !row_ambiguous && OpenDisposition::of_click(ev) == OpenDisposition::NewTab {
+                    if !row_blocked && OpenDisposition::of_click(ev) == OpenDisposition::NewTab {
                         actions::open_index_target(e, 
                             row_path.clone(),
                             Some(row_owner_folder.clone()),
@@ -1403,7 +1403,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     } else {
                         cx.notify();
                     }
-                } else if !row_missing && !row_ambiguous {
+                } else if !row_blocked {
                     actions::open_index_target(e, 
                         row_path.clone(),
                         Some(row_owner_folder.clone()),

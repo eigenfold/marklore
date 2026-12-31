@@ -498,7 +498,11 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
+        let pruned = prune_unused_status_targets(ix);
         ix.mark_dirty();
+        if pruned {
+            this_ed.notify_shell_follow_disk(cx);
+        }
     }
     if let Some(ix) = &mut this_ed.index_view {
         let stale_relocate = ix.relocate.as_ref().is_some_and(|m| {
@@ -1779,14 +1783,18 @@ pub(super) fn prepare_open_subfolders_bg(
         let explicit_idx = explicit_folder_index_name(&entry.href);
         let s_key = status_check_key(owner_folder, &entry.href);
         let matched = match_entry(entry, &s_key, Some(st.info), sub_info, nested);
-        let (child, missing, is_folder) = (
+        let (child, missing, ambiguous, unreadable, is_folder) = (
             matched.child,
             matched.state == EntryMatchState::Missing,
+            matched.state == EntryMatchState::Ambiguous,
+            matched.state == EntryMatchState::Unreadable,
             matched.is_folder,
         );
         let child = child.cloned();
         let can_follow_sub = is_folder
             && child.is_some()
+            && !ambiguous
+            && !unreadable
             && !(explicit_idx.is_some() && missing)
             && !ancestors.contains(&path_lower(&child.as_ref().unwrap().path));
 
@@ -2060,6 +2068,121 @@ pub(super) fn apply_status_check_outcomes(
     (any_changed, retarget)
 }
 
+pub(super) fn active_status_keys(ix: &IndexViewState) -> HashSet<String> {
+    let mut active = HashSet::new();
+    let collect = |folder: &Path, scan: &IndexScan, out: &mut HashSet<String>| {
+        for entry in &scan.entries {
+            if entry.address.target.place == Place::Relative
+                && (explicit_folder_index_name(&entry.href).is_some() || entry.name.is_none())
+            {
+                out.insert(status_check_key(folder, &entry.href));
+            }
+        }
+    };
+    if let Some(info) = &ix.folder {
+        collect(&info.folder_path, &ix.scan, &mut active);
+    }
+    for sub in ix.subfolders.values() {
+        if let Some(scan) = sub.live_scan.as_ref().or(sub.index_scan.as_ref()) {
+            collect(&sub.folder_path, scan, &mut active);
+        }
+    }
+    active
+}
+
+pub(super) fn prune_unused_status_targets(ix: &mut IndexViewState) -> bool {
+    let active = active_status_keys(ix);
+    let mut pruned = false;
+    if let Some(info) = &mut ix.folder {
+        let before = info.status_targets.len();
+        info.status_targets.retain(|k, _| active.contains(k));
+        let before_st = info.statuses.len();
+        info.statuses.retain(|k, _| active.contains(k));
+        let before_ck = info.checking.len();
+        info.checking.retain(|k| active.contains(k));
+        if info.status_targets.len() != before
+            || info.statuses.len() != before_st
+            || info.checking.len() != before_ck
+        {
+            info.version += 1;
+            pruned = true;
+        }
+    }
+    let before_q = ix.status_queue.len();
+    ix.status_queue.retain(|(k, ..)| active.contains(k));
+    if ix.status_queue.len() != before_q {
+        pruned = true;
+    }
+    pruned
+}
+
+fn probe_status_batch(
+    batch: Vec<(String, PathBuf, bool)>,
+    library_root: Option<&Path>,
+    watch_roots: &[PathBuf],
+) -> Vec<StatusCheckOutcome> {
+    let mut folders = treeops::Listings::default();
+    let mut link_cache = HashMap::new();
+    batch
+        .into_iter()
+        .map(|(key, path, is_file_only)| {
+            let probe = probe_index_link_target_in(
+                &mut folders,
+                library_root,
+                &path,
+                is_file_only,
+            );
+            let via_link = crate::tree::path_via_link(watch_roots, &path, &mut link_cache);
+            let linked = match &probe {
+                TargetProbe::Found { path: valid, .. } => {
+                    checked_folder_in(&mut folders, &key, valid, is_file_only)
+                }
+                TargetProbe::Ambiguous | TargetProbe::Unreadable | TargetProbe::Missing => None,
+            };
+            StatusCheckOutcome { key, probe, via_link, linked }
+        })
+        .collect()
+}
+
+fn finish_status_batch(
+    ed: &mut Editor,
+    gen_id: u64,
+    folder_path: &Path,
+    results: Vec<StatusCheckOutcome>,
+    cx: &mut Context<Editor>,
+) {
+    let Some(ix) = &mut ed.index_view else { return };
+    if ix.status_gen != gen_id {
+        return;
+    }
+    let Some(info) = &mut ix.folder else { return };
+    if path_lower(&info.folder_path) != path_lower(folder_path) {
+        return;
+    }
+    // A change during the read invalidates that target alone.
+    let results: Vec<_> = results
+        .into_iter()
+        .filter(|r| {
+            info.checking.contains(&r.key) && !ix.status_queue.iter().any(|(k, ..)| k == &r.key)
+        })
+        .collect();
+    let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
+    let (any_changed, retarget) = apply_status_check_outcomes(info, results, batch_obs_gen);
+    ix.status_task = None;
+    let has_more = !ix.status_queue.is_empty();
+    if any_changed {
+        info.version += 1;
+        ix.mark_dirty();
+        cx.notify();
+    }
+    if retarget {
+        ed.notify_shell_follow_disk(cx);
+    }
+    if has_more {
+        load::pump_status_queue(ed, cx);
+    }
+}
+
 pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let library_root = this_ed.library_root.clone();
     let shell_weak = this_ed.ai_marks.shell.clone();
@@ -2083,59 +2206,55 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
         let results = cx
             .background_executor()
             .spawn(async move {
-                let mut folders = treeops::Listings::default();
-                let mut link_cache = HashMap::new();
-                batch
-                    .into_iter()
-                    .map(|(key, path, is_file_only)| {
-                        let probe = probe_index_link_target_in(
-                            &mut folders,
-                            library_root.as_deref(),
-                            &path,
-                            is_file_only,
-                        );
-                        let via_link =
-                            crate::tree::path_via_link(&watch_roots, &path, &mut link_cache);
-                        let linked = match &probe {
-                            TargetProbe::Found { path: valid, .. } => {
-                                checked_folder_in(&mut folders, &key, valid, is_file_only)
-                            }
-                            TargetProbe::Ambiguous | TargetProbe::Missing => None,
-                        };
-                        StatusCheckOutcome { key, probe, via_link, linked }
-                    })
-                    .collect::<Vec<_>>()
+                probe_status_batch(batch, library_root.as_deref(), &watch_roots)
             })
             .await;
         let _ = this.update(cx, |ed, cx| {
-            let Some(ix) = &mut ed.index_view else { return };
-            if ix.status_gen != gen_id {
-                return;
-            }
-            let Some(info) = &mut ix.folder else { return };
-            if path_lower(&info.folder_path) != path_lower(&folder_path) {
-                return;
-            }
-            // A change during the read invalidates that target alone.
-            let results: Vec<_> = results.into_iter().filter(|r| {
-                info.checking.contains(&r.key) && !ix.status_queue.iter().any(|(k, ..)| k == &r.key)
-            }).collect();
-            let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            let (any_changed, retarget) =
-                apply_status_check_outcomes(info, results, batch_obs_gen);
-            ix.status_task = None;
-            let has_more = !ix.status_queue.is_empty();
-            if any_changed {
-                info.version += 1;
-                ix.mark_dirty();
-                cx.notify();
-            }
-            if retarget {
-                ed.notify_shell_follow_disk(cx);
-            }
-            if has_more {
-                load::pump_status_queue(ed, cx);
-            }
+            finish_status_batch(ed, gen_id, &folder_path, results, cx);
+        });
+    });
+    if let Some(ix) = &mut this_ed.index_view {
+        ix.status_task = Some(task);
+    }
+}
+
+#[cfg(all(test, feature = "shot"))]
+pub(super) fn pump_status_queue_gated(
+    this_ed: &mut Editor,
+    cx: &mut Context<Editor>,
+    probed_tx: async_channel::Sender<Vec<StatusCheckOutcome>>,
+    release_rx: async_channel::Receiver<()>,
+) {
+    let library_root = this_ed.library_root.clone();
+    let shell_weak = this_ed.ai_marks.shell.clone();
+    let (batch, folder_path, gen_id) = {
+        let Some(ix) = &mut this_ed.index_view else { return };
+        if ix.status_task.is_some() || ix.status_queue.is_empty() {
+            return;
+        }
+        let Some(info) = &ix.folder else { return };
+        if info.status != LoadStatus::Ready {
+            return;
+        }
+        let batch: Vec<(String, PathBuf, bool)> = ix.status_queue.drain(..).collect();
+        (batch, info.folder_path.clone(), ix.status_gen)
+    };
+    let task = cx.spawn(async move |this, cx| {
+        let watch_roots = shell_weak
+            .as_ref()
+            .and_then(|sh| sh.read_with(cx, |s, _| s.roots()).ok())
+            .unwrap_or_else(|| library_root.iter().cloned().collect());
+        let results = cx
+            .background_executor()
+            .spawn(async move {
+                let res = probe_status_batch(batch, library_root.as_deref(), &watch_roots);
+                let _ = probed_tx.send(res.clone()).await;
+                let _ = release_rx.recv().await;
+                res
+            })
+            .await;
+        let _ = this.update(cx, |ed, cx| {
+            finish_status_batch(ed, gen_id, &folder_path, results, cx);
         });
     });
     if let Some(ix) = &mut this_ed.index_view {
@@ -2374,7 +2493,7 @@ pub(super) fn seed_visible_status_checks_with_roots_in(
             TargetProbe::Found { path: valid, .. } => {
                 checked_folder_in(folders, &s_key, valid, explicit_idx.is_some())
             }
-            TargetProbe::Ambiguous | TargetProbe::Missing => None,
+            TargetProbe::Ambiguous | TargetProbe::Unreadable | TargetProbe::Missing => None,
         };
         info.checking.insert(s_key.clone());
         register_target(info, &s_key, &resolved, explicit_idx.is_some());
