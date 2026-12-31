@@ -761,8 +761,9 @@ impl Editor {
         self.sync_list_after_replace(lo, old_hi, new_hi);
         self.note_heights_if_refs_changed(old.ref_defs().hash());
         self.settle();
-        self.reconcile_title_edit_after_replace(edit, keep_unlisted, cx);
+        // In split view the title scan can read the source pane. Publish the patched text first.
         self.modes_text_applied(text, cx);
+        self.reconcile_title_edit_after_replace(edit, keep_unlisted, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
     }

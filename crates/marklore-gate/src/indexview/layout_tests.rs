@@ -1832,22 +1832,69 @@ mod suite {
         ed
     }
 
+    fn sequence_state(at: &str, shell: &Entity<Shell>, ed: &Entity<Editor>, w: &Window, cx: &App) -> String {
+        let s = shell.read(cx);
+        let e = ed.read(cx);
+        let field = e.title_edit();
+        let phase = match field {
+            None => "closed",
+            Some(f) if f.renaming() => "Renaming",
+            Some(_) => "Editing",
+        };
+        let focus = if w.focused(cx).is_none() {
+            "none"
+        } else if field.is_some_and(|f| f.input().read(cx).is_focused(w)) {
+            "title"
+        } else if s.tree_input.read(cx).is_focused(w) {
+            "tree input"
+        } else if s.tree_dialog_focus.handle.is_focused(w) {
+            "tree dialog"
+        } else if s.tree.as_ref().is_some_and(|t| t.focus.is_focused(w)) {
+            "tree"
+        } else if s.focus.is_focused(w) {
+            "shell"
+        } else if let Some(active) = s.editor() {
+            let note = active.read(cx);
+            if note.focus.is_focused(w) {
+                "page"
+            } else if note.modes.source_focus.as_ref().is_some_and(|f| f.is_focused(w)) {
+                "source"
+            } else if note.find_bar_focused(w, cx) {
+                "find"
+            } else {
+                "other"
+            }
+        } else {
+            "other"
+        };
+        format!(
+            "{at}: page={:?} listed={} line={:?} phase={phase} title={:?} focus={focus}/{:?} active={:?} modal={:?} page_toast={:?} window_toast={:?} asked={:?} busy={} source_pending={}",
+            e.written_text(), field.is_some_and(|f| f.listed()), field.and_then(|f| f.line()),
+            field.map(|f| f.text()), w.focused(cx), s.active_path().and_then(|p| p.file_name()),
+            s.top_l3_modal(cx), e.img_insert.toast, s.toast.as_ref().map(|t| &t.message),
+            field.map(|f| f.asked_for_test()), s.tree_ops_busy(), e.modes.source_pending(),
+        )
+    }
+
     /// Answers the question about links, if it is asked; `typed` goes into the source pane of `ed`
     /// while the files are being written.
-    fn answer_links(vcx: &mut VisualTestContext, shell: &Entity<Shell>, ed: &Entity<Editor>, typed: Option<&str>) {
+    fn answer_links(vcx: &mut VisualTestContext, shell: &Entity<Shell>, ed: &Entity<Editor>, typed: Option<&str>, at: &str) {
         use gpui::EntityInputHandler as _;
         draw_title_frame(vcx);
         let asked = vcx.update(|_, cx| {
             matches!(shell.read(cx).tree_dialog, Some(crate::treedialogs::TreeDialog::AskLinks { .. }))
         });
-        assert!(asked || typed.is_none(), "the links are asked about");
+        assert!(asked || typed.is_none(), "{}: expected link question",
+            vcx.update(|w, cx| sequence_state(at, shell, ed, w, cx)));
         if !asked {
             return;
         }
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx));
             if let Some(typed) = typed {
-                let src = ed.read(cx).modes.source.clone().expect("split source pane");
+                let src = ed.read(cx).modes.source.clone().unwrap_or_else(|| {
+                    panic!("{}: missing split source pane", sequence_state(at, shell, ed, w, cx))
+                });
                 src.update(cx, |s, cx| s.replace_text_in_range(None, typed, w, cx));
             }
         });
@@ -1863,28 +1910,17 @@ mod suite {
             let page = vcx.update(|_, cx| ed.read(cx).file.clone());
             show_note(vcx, shell, &page);
         }
-        let field = vcx.update(|_, cx| {
-            let e = ed.read(cx);
-            let Some(te) = e.title_edit() else {
-                panic!("{case}: no title is open, toast {:?}, page {:?}", e.img_insert.toast, e.written_text())
-            };
-            te.input().read(cx).bounds_for_script().expect("the title is painted")
+        let field = vcx.update(|w, cx| {
+            ed.read(cx).title_edit().and_then(|te| te.input().read(cx).bounds_for_script())
+                .unwrap_or_else(|| panic!("{}: no painted title", sequence_state(case, shell, ed, w, cx)))
         });
         vcx.simulate_click(field.center(), Modifiers::default());
         vcx.update(|w, cx| {
-            let e = ed.read(cx);
-            let input = e.title_edit().expect("the title is open").input().clone();
-            let input = input.read(cx);
+            let input = ed.read(cx).title_edit().map(|te| te.input().read(cx));
             assert!(
-                input.is_focused(w),
-                "{case}: the click at {:?} went elsewhere: field {:?}, page {}, source {:?}, some {}, dialog {}, toast {:?}",
-                field.center(),
-                input.bounds_for_script(),
-                e.focus.is_focused(w),
-                e.modes.source_focus.as_ref().map(|f| f.is_focused(w)),
-                w.focused(cx).is_some(),
-                e.has_l3_modal(),
-                e.img_insert.toast,
+                input.is_some_and(|i| i.is_focused(w)),
+                "{}: click at {:?} missed title, field {:?}",
+                sequence_state(case, shell, ed, w, cx), field.center(), input.and_then(|i| i.bounds_for_script()),
             );
         });
     }
@@ -1913,30 +1949,36 @@ mod suite {
             cases.last_mut().unwrap().1.push([action, on, with, field, after]);
         }
         // What a window keeps per thread goes by numbers that begin anew in every test app.
-        let failed: Vec<&str> = cases
+        let failed: Vec<String> = cases
             .iter()
-            .filter(|(case, rows)| {
+            .filter_map(|(case, rows)| {
                 if *case == "letter-case" && !two_cases {
                     eprintln!("{case}: not run, `New.md` and `new.md` are one file here");
-                    return false;
+                    return None;
                 }
-                std::thread::scope(|s| {
+                // Keep the state before the step even if a helper panics or a failed
+                // identity check clears the request before the assertion runs.
+                let mut before = format!("{case}: files");
+                let result = std::thread::scope(|s| {
                     s.spawn(|| {
                         let mut split = crate::settings::current();
                         split.edit_split = true;
                         crate::settings::set(split);
-                        run_title_sequence(case, rows);
+                        run_title_sequence(case, rows, &mut before);
                     })
                     .join()
-                    .is_err()
+                });
+                result.err().map(|error| {
+                    let why = error.downcast_ref::<String>().map(String::as_str)
+                        .or_else(|| error.downcast_ref::<&str>().copied()).unwrap_or("panic");
+                    format!("{before}, failure={why}")
                 })
             })
-            .map(|(case, _)| *case)
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
     }
 
-    fn run_title_sequence(case: &str, rows: &[[&str; 5]]) {
+    fn run_title_sequence(case: &str, rows: &[[&str; 5]], before_step: &mut String) {
         /// Each file's name, its text, and whether that text is still unsaved in an open note.
         fn wanted(after: &str) -> Vec<(&str, String, bool)> {
             after
@@ -1953,12 +1995,16 @@ mod suite {
         let mut cx = TestAppContext::single();
         let (root, shell, ed, vcx) = open_index_shell(&mut cx, &format!("sequence-{case}"), &files, true);
         let _cleanup = RemoveDirOnDrop(root.clone());
-        vcx.update(|w, _| w.set_script_active(true));
+        let mut previous = vcx.update(|w, cx| {
+            w.set_script_active(true);
+            sequence_state("before", &shell, &ed, w, cx)
+        });
         let page = root.join("_目录.md");
         let mut blocked = None;
         let mut during: Option<&str> = None;
         for &[action, on, with, field, after] in rows {
             let at = format!("{case}: {action} {on} {with}");
+            *before_step = format!("{at}: {previous}");
             match action {
                 "block" => {
                     let path = root.join(on);
@@ -1999,14 +2045,14 @@ mod suite {
                     show_note(vcx, &shell, &page);
                     type_title_text(vcx, &ed, on, with);
                     vcx.simulate_keystrokes("enter");
-                    answer_links(vcx, &shell, &ed, during.take());
+                    answer_links(vcx, &shell, &ed, during.take(), &at);
                 }
                 "retry" => {
                     click_title(vcx, &shell, &ed, &at);
                     vcx.simulate_keystrokes("ctrl-a");
                     vcx.simulate_input(with);
                     vcx.simulate_keystrokes("enter");
-                    answer_links(vcx, &shell, &ed, None);
+                    answer_links(vcx, &shell, &ed, None, &at);
                 }
                 "tree-rename" => {
                     vcx.update(|w, cx| {
@@ -2017,7 +2063,7 @@ mod suite {
                             s.submit_tree_dialog(w, cx);
                         });
                     });
-                    answer_links(vcx, &shell, &ed, None);
+                    answer_links(vcx, &shell, &ed, None, &at);
                 }
                 "escape" => {
                     click_title(vcx, &shell, &ed, &at);
@@ -2025,7 +2071,8 @@ mod suite {
                     draw_title_frame(vcx);
                 }
                 "undo" if on == "tree" => {
-                    assert!(vcx.update(|w, cx| shell.update(cx, |s, cx| s.perform_undo_move(w, cx))), "{at}");
+                    assert!(vcx.update(|w, cx| shell.update(cx, |s, cx| s.perform_undo_move(w, cx))),
+                        "{}: undo refused", vcx.update(|w, cx| sequence_state(&at, &shell, &ed, w, cx)));
                     draw_title_frame(vcx);
                 }
                 "undo" | "undo-text" => {
@@ -2039,7 +2086,7 @@ mod suite {
                     vcx.dispatch_action(crate::editor::Undo);
                     draw_title_frame(vcx);
                 }
-                _ => panic!("{at}"),
+                _ => panic!("{}: unknown action", vcx.update(|w, cx| sequence_state(&at, &shell, &ed, w, cx))),
             }
             if after != "=" {
                 want = wanted(after);
@@ -2052,10 +2099,11 @@ mod suite {
             names.sort();
             let mut listed: Vec<&str> = want.iter().map(|(name, ..)| *name).collect();
             listed.sort();
-            assert_eq!(names, listed, "{at}");
-            vcx.update(|_, cx| {
+            previous = vcx.update(|w, cx| {
+                let state = || sequence_state(&at, &shell, &ed, w, cx);
+                assert!(names == listed, "{}: files {names:?}, expected {listed:?}", state());
                 if field != "-" {
-                    assert_eq!(ed.read(cx).title_edit().is_some(), field == "open", "{at}");
+                    assert!(ed.read(cx).title_edit().is_some() == (field == "open"), "{}: expected {field}", state());
                 }
                 let s = shell.read(cx);
                 for (name, text, unsaved) in &want {
@@ -2064,17 +2112,22 @@ mod suite {
                         .iter()
                         .filter_map(|t| t.editor())
                         .find(|e| e.read(cx).file.file_name().is_some_and(|n| n == *name));
-                    assert!(open.is_some() || !*unsaved, "{at}: {name}");
+                    assert!(open.is_some() || !*unsaved, "{}: no tab for {name}", state());
                     if let Some(open) = open {
-                        assert_eq!(open.read(cx).written_text(), *text, "{at}: {name} in its tab");
+                        let actual = open.read(cx).written_text();
+                        assert!(actual == *text, "{}: {name} in tab {actual:?}, expected {text:?}", state());
                     }
                     if !*unsaved {
-                        assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), *text, "{at}: {name} on disk");
+                        let actual = std::fs::read_to_string(root.join(name))
+                            .unwrap_or_else(|err| panic!("{}: reading {name}: {err:?}", state()));
+                        assert!(actual == *text, "{}: {name} on disk {actual:?}, expected {text:?}", state());
                     }
                 }
+                sequence_state("before", &shell, &ed, w, cx)
             });
         }
-        assert!(during.is_none(), "{case}: nothing was typed during a rename");
+        assert!(during.is_none(), "{}: nothing was typed during a rename",
+            vcx.update(|w, cx| sequence_state(&format!("{case}: end"), &shell, &ed, w, cx)));
     }
 
     #[test]

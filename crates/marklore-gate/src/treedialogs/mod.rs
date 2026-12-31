@@ -1483,17 +1483,9 @@ impl Shell {
         cx.notify();
     }
 
-    pub(in crate::treedialogs) fn finish_tree_modal_close(
-        &mut self,
-        restore_focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_tree_modal_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_dialog_focus.close();
-        self.sync_shell_modal_open(cx);
-        if restore_focus {
-            self.restore_after_modal(window, cx);
-        }
+        self.finish_shell_modal_close(window, cx);
     }
 
     /// A link question owns the queue head and can leave only by an answer
@@ -1518,18 +1510,11 @@ impl Shell {
             let was_l3 = !matches!(dlg, TreeDialog::NamePrompt { .. });
             let answering = matches!(dlg, TreeDialog::AskLinks { .. });
             if let TreeDialog::AskLinks { pending: PendingLinkOp::Rename(_, Some(orig)), .. } = dlg {
-                if was_l3 {
-                    self.finish_tree_modal_close(false, window, cx);
-                }
+                // Make the field editable before validating the saved focus.
                 self.fail_index_rename(orig, Some(t("已取消改名")), crate::indexview::RenameEnd::Failed, window, cx);
-                if was_l3 {
-                    let _ = self.focus_top_l3_modal(window, cx);
-                    if !self.has_l3_modal(cx) {
-                        let _ = self.take_modal_return_focus();
-                    }
-                }
-            } else if was_l3 {
-                self.finish_tree_modal_close(true, window, cx);
+            }
+            if was_l3 {
+                self.finish_tree_modal_close(window, cx);
             } else {
                 self.restore_focus_origin(window, cx);
             }
@@ -1727,7 +1712,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let (Some(before), Some(after)) = (&over, &id) {
-            renames::follow_save(self, before, after, cx);
+            renames::follow_save(self, before, after, None, cx);
         }
         if let Some(batch) = self.tree_queue.last_move_mut()
             && let Err(e) = batch.record_saved_and_save(
@@ -2290,7 +2275,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.finish_tree_modal_close(true, window, cx);
+        self.finish_tree_modal_close(window, cx);
         let Some(own_root) = self.tree_root_for(index_file).map(Path::to_owned) else { return };
         let mut roots = self.roots();
         if !roots.iter().any(|r| r == &own_root) {
@@ -2376,7 +2361,7 @@ impl Shell {
                     .tree_root_for(&folder)
                     .map(Path::to_owned)
                     .unwrap_or_else(|| folder.clone());
-                self.finish_tree_modal_close(true, window, cx);
+                self.finish_tree_modal_close(window, cx);
                 queue::enqueue_tree_op(
                     self,
                     TreeOpJob::CreateIndex {
@@ -2416,7 +2401,7 @@ impl Shell {
                     cx.notify();
                     return;
                 };
-                self.finish_tree_modal_close(true, window, cx);
+                self.finish_tree_modal_close(window, cx);
                 self.confirm_move(&source_path, &dest.path, window, cx);
             }
             TreeDialog::AskLinks {
@@ -2424,11 +2409,10 @@ impl Shell {
                 pending,
                 ..
             } => {
-                self.finish_tree_modal_close(true, window, cx);
                 self.dispatch_pending_link_op(pending, children_checked, true, window, cx);
             }
             TreeDialog::ConfirmTrash { target_path, .. } => {
-                self.finish_tree_modal_close(true, window, cx);
+                self.finish_tree_modal_close(window, cx);
                 let Some(root) = self.tree_root_for(&target_path).map(Path::to_owned) else { return };
                 queue::enqueue_tree_op(self, TreeOpJob::TrashEntry { root, target_path }, window, cx);
             }
@@ -2456,7 +2440,7 @@ impl Shell {
                     cx.notify();
                     return;
                 }
-                self.finish_tree_modal_close(true, window, cx);
+                self.finish_tree_modal_close(window, cx);
                 let Some(root) = self.tree_root_for(&folder).map(Path::to_owned) else { return };
                 let expect_key = treeops::unify_key(&plan.notes);
                 queue::enqueue_tree_op(self, 
@@ -2478,7 +2462,7 @@ impl Shell {
                 selected_ix,
                 ..
             } => {
-                self.finish_tree_modal_close(true, window, cx);
+                self.finish_tree_modal_close(window, cx);
                 if let Some(entry) = issues.get(selected_ix).cloned() {
                     self.open_index_repair_entry(index_file, index_text, entry, window, cx);
                 }
@@ -2528,12 +2512,11 @@ impl Shell {
         let Some(TreeDialog::AskLinks { children_checked, pending, .. }) = self.tree_dialog.take() else {
             return;
         };
-        self.finish_tree_modal_close(true, window, cx);
         self.dispatch_pending_link_op(pending, children_checked, false, window, cx);
         cx.notify();
     }
 
-    pub(in crate::treedialogs) fn dispatch_pending_link_op(
+    fn dispatch_pending_link_op(
         &mut self,
         pending: PendingLinkOp,
         children_checked: bool,
@@ -2541,6 +2524,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_tree_modal_close(window, cx);
         self.tree_queue.answered();
         match pending {
             PendingLinkOp::Rename(plan, origin) => {
@@ -2849,7 +2833,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.finish_tree_modal_close(true, window, cx);
         let shown = self
             .tree_target_for_path(&plan.source, cx)
             .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
@@ -2909,7 +2892,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.finish_tree_modal_close(true, window, cx);
         let Some(root) = self
             .tree_root_for(&plan.source)
             .filter(|_| self.drop_scope(&plan.source, &plan.to_dir).is_some())

@@ -17,8 +17,8 @@ pub(crate) enum RenameEnd {
     Failed,
     /// Another file stands where the one asked for was.
     OtherFile,
-    /// A part of it was written. `shown`: the name the page file has now, if that is another one.
-    Partly { shown: Option<String>, target_id: Option<FileIdentity>, undo_move_id: Option<u64> },
+    /// A part of it was written under this undo record.
+    Partly { undo_move_id: u64 },
 }
 
 /// What changed the page, as far as it is known.
@@ -39,8 +39,8 @@ struct Asked {
     path: PathBuf,
     id: Option<FileIdentity>,
     shown: String,
-    /// An attempt has written a part of it.
-    changed: bool,
+    /// The text of a partly written attempt. Leaving the field alone is not a retry.
+    partial: Option<String>,
     undo_move_id: Option<u64>,
 }
 
@@ -183,6 +183,13 @@ impl TitleEditState {
     pub(super) fn listed(&self) -> bool { self.row.is_some() }
     #[cfg(all(test, feature = "shot"))]
     pub(super) fn current_entry(&self) -> Option<usize> { self.row.as_ref().map(|_| self.last.index) }
+    #[cfg(all(test, feature = "shot"))]
+    pub(super) fn asked_for_test(&self) -> String {
+        let Some(a) = &self.asked else { return "none".into() };
+        format!("file={:?} id={:?} shown={:?} partial={:?} undo={:?}",
+            a.path.file_name(), a.id, a.shown, a.partial, a.undo_move_id)
+    }
+
     pub(super) fn is_in_row(&self, id: &str) -> bool { self.row.as_deref() == Some(id) }
     pub(super) fn row_id(&self) -> Option<&str> { self.row.as_deref() }
 
@@ -206,7 +213,7 @@ impl TitleEditState {
                 path: rename.path.clone(),
                 id: rename.file_id.clone(),
                 shown: rename.shown.clone(),
-                changed: false,
+                partial: None,
                 undo_move_id: None,
             });
         }
@@ -232,15 +239,17 @@ impl TitleEditState {
         match end {
             RenameEnd::Done | RenameEnd::Failed => {}
             RenameEnd::OtherFile => self.asked = None,
-            RenameEnd::Partly { shown, target_id, undo_move_id } => {
+            RenameEnd::Partly { undo_move_id } => {
                 if let Some(asked) = &mut self.asked {
-                    if let Some(shown) = shown { asked.shown = shown; }
-                    asked.changed = true;
-                    asked.id = target_id.or(asked.id.take());
-                    asked.undo_move_id = undo_move_id.or(asked.undo_move_id);
+                    asked.partial = Some(self.text.get());
+                    asked.undo_move_id = Some(undo_move_id);
                 }
             }
         }
+    }
+
+    pub(super) fn submit_on_leave(&self) -> bool {
+        self.asked.as_ref().and_then(|a| a.partial.as_ref()).is_none_or(|text| *text != self.text())
     }
 
     pub(crate) fn follow_moves(&mut self, moved: impl FnOnce(&Path) -> PathBuf) {
@@ -249,9 +258,12 @@ impl TitleEditState {
         }
     }
 
-    pub(crate) fn follow_save(&mut self, before: &FileIdentity, after: &FileIdentity) {
+    pub(crate) fn follow_save(&mut self, before: &FileIdentity, after: &FileIdentity, shown: Option<&str>) {
         if let Some(asked) = &mut self.asked && asked.id.as_ref() == Some(before) {
             asked.id = Some(after.clone());
+            if let Some(name) = shown {
+                asked.shown = name.to_owned();
+            }
         }
     }
 
@@ -261,7 +273,7 @@ impl TitleEditState {
         self.asked.take_if(|a| {
             let undone = a.undo_move_id == Some(move_id);
             if undone {
-                (a.changed, a.undo_move_id) = (false, None);
+                (a.partial, a.undo_move_id) = (None, None);
             }
             undone && !renaming
         });
@@ -337,7 +349,7 @@ impl TitleEditState {
 
     pub(super) fn submission_in(&self, ed: &Editor, now: &Arc<IndexScan>) -> Submission {
         if self.renaming() { return Submission::Renaming; }
-        let changed = self.asked.as_ref().is_some_and(|a| a.changed);
+        let changed = self.asked.as_ref().is_some_and(|a| a.partial.is_some());
         let Some(next) = index_list::writable_title(&self.text())
             .filter(|next| changed || Some(next) != self.first.as_ref())
         else {

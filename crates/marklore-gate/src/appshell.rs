@@ -683,8 +683,8 @@ impl Shell {
         }
     }
 
-    /// Validates that `saved` still belongs to a rendered, editable control in the active
-    /// tab or a visible dock. Used by both modal restoration and `SaveAsFocus`.
+    /// Checks that the saved control still belongs to the active tab or a visible dock.
+    /// Both modal restoration and Save As use this check.
     pub(crate) fn valid_saved_focus(
         &self,
         saved: &SaveAsFocus,
@@ -707,18 +707,17 @@ impl Shell {
         if handle == self.focus {
             return None;
         }
+        // The tree can open and close a question before its first frame.
+        if self.tree.as_ref().is_some_and(|t| t.focus == handle) {
+            return self.sidebar_visible.then_some(handle);
+        }
         if window.focused(cx).as_ref() != Some(&handle) && !handle.is_rendered(window) {
             return None;
         }
-        if self.sidebar_visible {
-            if self.tree.as_ref().is_some_and(|t| t.focus == handle) {
-                return Some(handle);
-            }
-            if self.search.as_ref().is_some_and(|s| {
-                s.list_focus == handle || gpui::Focusable::focus_handle(s.input.read(cx), cx) == handle
-            }) {
-                return Some(handle);
-            }
+        if self.sidebar_visible && self.search.as_ref().is_some_and(|s| {
+            s.list_focus == handle || gpui::Focusable::focus_handle(s.input.read(cx), cx) == handle
+        }) {
+            return Some(handle);
         }
         if self.outline_visible && self.outline_view.read(cx).has_focus_handle(&handle) {
             return Some(handle);
@@ -4550,6 +4549,9 @@ mod tests {
         let (tid0, ed0) = vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.open_paths(vec![a_path.clone(), b_path.clone()], w, cx);
+                // Opening b activated the second tab. Find and Source below belong to the first.
+                s.select_tab(0, w, cx);
+                assert_eq!(s.editor(), s.tabs[0].editor());
                 (s.tabs[0].id, s.tabs[0].editor().cloned().unwrap())
             })
         });

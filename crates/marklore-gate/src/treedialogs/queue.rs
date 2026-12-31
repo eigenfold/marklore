@@ -1171,20 +1171,23 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
     let recovery_msg = crate::indexview::format_case_recovery_toast(&plan.case_recovery);
 
+    let to_display = if plan.directory { plan.new_name.clone() } else { treeops::plain_title(&plan.title) };
+    // A rename can replace the file when it writes the heading. Every waiting title
+    // and queued request follows that write, even when the tree initiated it.
+    if parts.in_place && let (Some(before), Some(after)) = (&plan.source_id, effect.target_id()) {
+        let shown = (parts.moved || parts.heading.written()).then_some(to_display.as_str());
+        renames::follow_save(this_shell, before, after, shown, cx);
+    }
+
     let msg = match kind {
         RenameSuccessKind::TreeOrIndex { affected_len, update_links } => {
             if let Some(tree) = &mut this_shell.tree {
                 tree.reveal(&target_path, cx);
             }
-            let to_display = if plan.directory {
-                plan.new_name.clone()
-            } else {
-                treeops::plain_title(&plan.title)
-            };
             let from_index = origin.is_some();
             if let Some(orig) = origin {
                 let recorded = recorded_move.then_some(move_id);
-                renames::settle(this_shell, orig, parts, effect.target_id(), &to_display, recorded, window, cx);
+                renames::settle(this_shell, orig, parts, recorded, window, cx);
             }
             let (links, left_links) = if update_links {
                 (count + applied.patched_links, 0)
@@ -1328,7 +1331,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             let wrote_disk = saved_opt.is_some();
                             let saved_id = saved_opt.and_then(|(_, id)| id);
                             if let (Some(before), Some(after)) = (&over, &saved_id) {
-                                renames::follow_save(shell, before, after, cx);
+                                renames::follow_save(shell, before, after, None, cx);
                             }
                             if let Some(ed) = shell.tabs.iter().find(|t| t.editor_id() == Some(editor_id)).and_then(|t| t.editor().cloned()) {
                                 ed.update(cx, |e, cx| {

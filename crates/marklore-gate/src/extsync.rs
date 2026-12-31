@@ -1553,9 +1553,6 @@ impl Shell {
 
     /// "加载磁盘版本": after a confirmation (it drops the unsaved edits).
     pub(crate) fn conflict_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.blocks_shell_keys(cx) {
-            return;
-        }
         let Some(ed) = self.editor().cloned() else { return };
         let id = ed.entity_id();
         if !self.disk.conflicts.contains_key(&id) {
@@ -1563,6 +1560,9 @@ impl Shell {
         }
         if ed.read(cx).title_edit().is_some_and(|te| te.renaming()) {
             self.show_toast(t("正在改名，暂未加载磁盘版本"), false, cx);
+            return;
+        }
+        if self.blocks_shell_keys(cx) {
             return;
         }
         let weak = cx.weak_entity();

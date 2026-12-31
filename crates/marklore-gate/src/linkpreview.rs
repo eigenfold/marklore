@@ -2004,7 +2004,8 @@ impl NotePeek {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !force_unpin && self.pinned {
+        // Leaving the editor or a hover target cannot answer the card's own dialog.
+        if !force_unpin && (self.pinned || self.has_modal()) {
             return false;
         }
         self.load_task = None;

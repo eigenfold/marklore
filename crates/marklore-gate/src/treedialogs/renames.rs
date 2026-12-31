@@ -54,13 +54,14 @@ pub(super) fn follow_save(
     shell: &mut Shell,
     before: &treeops::FileIdentity,
     after: &treeops::FileIdentity,
+    shown: Option<&str>,
     cx: &mut Context<Shell>,
 ) {
     shell.tree_queue.follow_save(before, after);
     for ed in shell.tabs.iter().filter_map(|t| t.editor()) {
         ed.update(cx, |e, _| {
             if let Some(field) = e.title_edit_mut() {
-                field.follow_save(before, after);
+                field.follow_save(before, after, shown);
             }
         });
     }
@@ -93,8 +94,6 @@ pub(super) fn settle(
     shell: &mut Shell,
     orig: IndexRenameOrigin,
     parts: RenameParts,
-    target_id: Option<&treeops::FileIdentity>,
-    name: &str,
     recorded: Option<u64>,
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -105,12 +104,8 @@ pub(super) fn settle(
     if !parts.achieved() {
         let end = if !parts.in_place {
             RenameEnd::OtherFile
-        } else if recorded.is_some() {
-            RenameEnd::Partly {
-                shown: (parts.moved || parts.heading.written()).then(|| name.to_string()),
-                target_id: target_id.cloned(),
-                undo_move_id: recorded,
-            }
+        } else if let Some(undo_move_id) = recorded {
+            RenameEnd::Partly { undo_move_id }
         } else {
             RenameEnd::Failed
         };
@@ -150,7 +145,7 @@ pub(super) fn settle_error(
     let end = if partly {
         let move_id = shell.tree_queue.last_move_id();
         mark(shell, &orig, move_id, cx);
-        RenameEnd::Partly { shown: None, target_id: None, undo_move_id: Some(move_id) }
+        RenameEnd::Partly { undo_move_id: move_id }
     } else {
         RenameEnd::Failed
     };
