@@ -403,6 +403,36 @@ fn request(
 }
 
 #[test]
+fn measuring_a_former_child_as_a_root_does_not_cache_its_old_ancestors() {
+    let mut cx = TestAppContext::single();
+    let window = cx.add_window(|_, _| crate::Empty);
+    cx.update_window(window.into(), |_, window, cx| {
+        let mut engine = crate::taffy::TaffyLayoutEngine::new();
+        let room = size(px(100.), px(100.)).into();
+        let mut style = crate::Style::default();
+        style.padding.left = px(30.).into();
+        let probe = request(&mut engine, 1, &[]);
+        let row = request(&mut engine, 2, &[probe]);
+        let root = engine.request_layout(Some(3), &style, px(14.), 1., &[row]);
+        engine.compute_layout(root, room, window, cx);
+        assert_eq!(engine.layout_bounds(row, 1.).left(), px(30.));
+        engine.clear();
+
+        // Measure before the enclosing row has even requested its new children.
+        assert_eq!(request(&mut engine, 1, &[]), probe);
+        engine.compute_layout(probe, room, window, cx);
+        assert_eq!(engine.layout_bounds(probe, 1.).left(), px(0.));
+        assert!(!engine.try_keep_retained(&[2]));
+        assert_eq!(request(&mut engine, 2, &[]), row);
+        style.padding.left = px(12.).into();
+        assert_eq!(engine.request_layout(Some(3), &style, px(14.), 1., &[row]), root);
+        engine.compute_layout(root, room, window, cx);
+        assert_eq!(engine.layout_bounds(row, 1.).left(), px(12.));
+    })
+    .unwrap();
+}
+
+#[test]
 fn retained_layouts_preserve_key_order_and_skip_missing_nodes() {
     let mut engine = crate::taffy::TaffyLayoutEngine::new();
     let first = request(&mut engine, 1, &[]);
