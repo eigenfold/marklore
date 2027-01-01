@@ -212,7 +212,7 @@ pub(crate) fn reread_rewritten_editor_from(
                 if shell.disk.finish_reread(id, seq)
                     && let Some(text) = text
                     && let Some(ix) = shell.index_of(id)
-                    && shell.tabs[ix].path == path
+                    && marklore_core::paths::same_file_path(&shell.tabs[ix].path, &path)
                     && let Some(ed) = shell.tabs[ix].editor()
                     && ed.update(cx, |ed, cx| {
                         crate::treedialogs::reload_clean_editor(

@@ -28,6 +28,7 @@ use gpui::{
     Point, ScrollHandle, Size, Subscription, Window, actions, px, size,
 };
 use marklore_core::i18n::{t, tf};
+use marklore_core::paths::PathKey;
 use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
@@ -956,7 +957,7 @@ pub(crate) fn save_as_overwrite_id(
     resolved: &Path,
     picker_overwrite: Option<treeops::FileIdentity>,
 ) -> Option<treeops::FileIdentity> {
-    picker_overwrite.filter(|_| resolved == chosen)
+    picker_overwrite.filter(|_| marklore_core::paths::same_file_path(resolved, chosen))
 }
 
 pub(crate) fn same_path_save_as_overwrite_id(
@@ -1047,7 +1048,8 @@ impl Shell {
         cx: &gpui::App,
     ) -> Option<TreeMenuTarget> {
         let tree = self.tree.as_ref()?;
-        let top = tree.outside.as_deref() == Some(path) || tree.roots.index_of(path).is_some();
+        let top = tree.outside.as_deref().is_some_and(|p| marklore_core::paths::same_file_path(p, path))
+            || tree.roots.index_of(path).is_some();
         self.tree_target_for_row(path, top, cx)
     }
 
@@ -1057,7 +1059,7 @@ impl Shell {
 
     fn menu_target(&self, path: &Path, top: bool, is_dir: bool, cx: &App) -> Option<TreeMenuTarget> {
         let tree = self.tree.as_ref()?;
-        let top = if top && tree.outside.as_deref() == Some(path) {
+        let top = if top && tree.outside.as_deref().is_some_and(|p| marklore_core::paths::same_file_path(p, path)) {
             Some(TreeTop::Outside)
         } else if top {
             tree.roots.index_of(path).map(|at| TreeTop::Library { at, len: tree.roots.paths().count() })
@@ -1074,7 +1076,7 @@ impl Shell {
         let heading = if !is_dir && !is_index {
             self.tabs
                 .iter()
-                .find(|t| !t.untitled && !t.is_start() && t.path == path)
+                .find(|t| !t.untitled && !t.is_start() && marklore_core::paths::same_file_path(&t.path, path))
                 .and_then(|t| t.in_memory_text(cx))
                 .as_deref()
                 .and_then(treeops::leading_heading)
@@ -1605,9 +1607,7 @@ impl Shell {
     ) {
         if let Some(idx_path) = treeops::find_index_file(&folder) {
             let dirty = self.tabs.iter().any(|t| {
-                treeops::path_key(&t.path.to_string_lossy())
-                    == treeops::path_key(&idx_path.to_string_lossy())
-                    && t.has_changes(cx)
+                !t.is_start() && !t.untitled && t.has_changes(cx) && marklore_core::paths::same_file_path(&t.path, &idx_path)
             });
             if dirty {
                 let idx_name = idx_path
@@ -1887,14 +1887,16 @@ impl Shell {
     pub(in crate::treedialogs) fn drop_scope(&self, source: &Path, dest: &Path) -> Option<PathBuf> {
         let from = self.tree_root_for(source)?;
         let to = self.tree_root_for(dest)?;
-        if source == from || self.tree.as_ref()?.outside.as_deref() == Some(dest) {
+        if marklore_core::paths::same_file_path(source, from)
+            || self.tree.as_ref()?.outside.as_deref().is_some_and(|p| marklore_core::paths::same_file_path(p, dest))
+        {
             return None;
         }
         // Core revalidates both paths. The common ancestor is only used for
         // this move and its two indexes, never as a library to scan.
-        marklore_core::library::resolve(from, source.strip_prefix(from).ok()?).ok()?;
-        marklore_core::library::resolve(to, dest.strip_prefix(to).ok()?).ok()?;
-        from.ancestors().find(|p| p.has_root() && to.starts_with(p)).map(Path::to_owned)
+        marklore_core::library::resolve(from, &marklore_core::library::relative_to_root(from, source).ok()?).ok()?;
+        marklore_core::library::resolve(to, &marklore_core::library::relative_to_root(to, dest).ok()?).ok()?;
+        from.ancestors().find(|p| p.has_root() && marklore_core::paths::path_is_same_or_under(to, p)).map(Path::to_owned)
     }
 
     pub(crate) fn link_roots(&self, source_root: &Path) -> Vec<PathBuf> {
@@ -1913,10 +1915,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Whether a note in other letter case goes too only the disk can
-        // tell: `TrashEntry` looks before it moves anything.
-        let target = marklore_core::paths::strip_verbatim_path(target_path);
-        if self.changes_keep_from_trash(|note| marklore_core::paths::strip_verbatim_path(note).starts_with(&target), cx) {
+        let target = PathKey::for_disk(target_path);
+        if self.changes_keep_from_trash(|note| PathKey::for_disk(note).is_same_or_under(&target), cx) {
             return;
         }
         self.open_tree_l3_dialog(
@@ -2668,7 +2668,7 @@ impl Shell {
             .collect();
         for (tab, ed_ent, ed_id) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e, e.entity_id()))) {
             let key = treeops::path_key(&tab.path.to_string_lossy());
-            let reload = reloads.get(&ed_id).filter(|(path, _)| path == &tab.path);
+            let reload = reloads.get(&ed_id).filter(|(path, _)| marklore_core::paths::same_file_path(path, &tab.path));
             if rewritten_keys.contains(&key) && !ed_ent.read(cx).blocks_tree_patch(cx) {
                 let rewrite = disk_rewrite_map.get(&key).copied();
                 let (has_changes, saved_matches) = {
@@ -2677,7 +2677,7 @@ impl Shell {
                 };
                 match queue::classify_rewritten_open_note(has_changes, patched_keys.contains(&key), saved_matches) {
                     queue::RewrittenOpenNoteAction::ReloadAndClearId => {
-                        if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
+                        if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| marklore_core::paths::same_file_path(path, &tab.path)) {
                             if ed_ent.update(cx, |ed, cx| queue::take_rewrite(ed, path, before, text, cx)) {
                                 self.disk.clear_conflict_and_reread(ed_id);
                             } else if ed_ent.read(cx).saved_text() != text {
@@ -2761,9 +2761,9 @@ impl Shell {
         for path in outcome.rename.iter().flat_map(|e| std::iter::once(e.note_path()).chain(e.index_path())) {
             let key = treeops::path_key(&path.to_string_lossy());
             let open = |t: &crate::tabs::Tab| {
-                treeops::path_key(&t.path.to_string_lossy()) == key && t.in_memory_text(cx).is_some()
+                marklore_core::paths::same_file_path(&t.path, path) && t.in_memory_text(cx).is_some()
             };
-            if !patched_keys.contains(&key) && !open_copies.iter().any(|c| c.path == path) && self.tabs.iter().any(open) {
+            if !patched_keys.contains(&key) && !open_copies.iter().any(|c| marklore_core::paths::same_file_path(&c.path, path)) && self.tabs.iter().any(open) {
                 open_copies.push(treeops::OpenCopy { path: path.to_path_buf(), left_out: Vec::new() });
             }
         }

@@ -1722,7 +1722,7 @@ fn raw_block_rule_table_matches_cached_editor_queries() {
         let (ed, vcx) = open_file(&mut cx, Path::new("Rule.md"), Mode::Edit, "", |e| {
             let raw = Block::raw(source.clone(), kind);
             let top = if nested { Block::Quote(vec![raw]) } else { raw };
-            e.doc.blocks = vec![Entry::new(top, None)];
+            e.doc.mutate(|d| d.blocks = vec![Entry::new(top, None)]);
             e.bump_rev();
         });
         vcx.update(|_, cx| {
@@ -1795,7 +1795,7 @@ fn raw_texts_cache_follows_raw_version_on_edit() {
             let first = |e: &Editor| e.raw_texts_cached(&at).and_then(|t| t.slots.first().map(|s| s.flat.text.clone()));
             assert_eq!(first(e).as_deref(), Some("Before"));
             let v_before = e.raw_version();
-            e.doc.blocks[0] = marklore_core::Entry::new(marklore_core::Block::raw("<div>Behind</div>".to_string(), RawKind::Html), None);
+            e.doc.mutate(|d| d.blocks[0] = marklore_core::Entry::new(marklore_core::Block::raw("<div>Behind</div>".to_string(), RawKind::Html), None));
             e.bump_rev();
             assert_ne!(e.raw_version(), v_before);
             assert_eq!(first(e).as_deref(), Some("Behind"));
@@ -2229,5 +2229,329 @@ fn undrawn_reveal_target_stops_after_max_tries() {
     }
     vcx.update(|_, cx| {
         assert!(!ed.read(cx).has_pending_reveal(), "target never drawn must stop after max tries");
+    });
+}
+
+#[test]
+fn stale_selection_endpoints_never_touch_neighbours_or_swallow_input() {
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::Step;
+    use marklore_core::imginsert::ImportedImage;
+    use marklore_core::rules::FormatMark;
+    use crate::editor::{Backspace, Cut, Delete, Enter};
+
+    fn parse_end(spec: &str) -> Option<Caret> {
+        if spec == "-" {
+            return None;
+        }
+        let parts: Vec<&str> = spec.split(':').collect();
+        let num = |i: usize| parts[i].parse::<usize>().unwrap();
+        Some(match parts[0] {
+            "top" => Caret { path: TextPath::top(num(1)), at: num(2) },
+            "raw" => Caret { path: Document::raw_html_path(&TextPath::top(num(1)), num(2)), at: num(3) },
+            "cell" => Caret {
+                path: TextPath { cell: Some((num(2), num(3))), ..TextPath::top(num(1)) },
+                at: num(4),
+            },
+            "list" => Caret {
+                path: TextPath { block: num(1), steps: vec![Step::List(num(2), num(3))], cell: None },
+                at: num(4),
+            },
+            other => panic!("unknown endpoint spec: {other}"),
+        })
+    }
+
+    let table = include_str!("../../../marklore-core/tests/fixtures/rules/stale-selection.tsv");
+    let mut ran = 0usize;
+    for line in table.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 6, "bad row: {line:?}");
+        let case = cols[0];
+        let before = cols[1].replace("\\n", "\n");
+        let anchor = parse_end(cols[2]);
+        let caret = parse_end(cols[3]).expect("caret");
+        let action = cols[4];
+        let want_after = cols[5].replace("\\n", "\n");
+
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, Mode::Edit, &before);
+        settle(vcx);
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                w.focus(&e.focus, cx);
+                e.anchor = anchor;
+                e.caret = caret;
+                if let Some(arg) = action.strip_prefix("type:") {
+                    e.replace_text_in_range(None, arg, w, cx);
+                } else if let Some(arg) = action.strip_prefix("ime:") {
+                    e.replace_and_mark_text_in_range(None, arg, None, w, cx);
+                    e.unmark_text(w, cx);
+                } else if action == "backspace" {
+                    e.backspace(&Backspace, w, cx);
+                } else if action == "delete" {
+                    e.delete(&Delete, w, cx);
+                } else if action == "enter" {
+                    e.enter(&Enter, w, cx);
+                } else if let Some(arg) = action.strip_prefix("paste:") {
+                    e.paste_html_or_text(None, Some(arg), cx);
+                } else if action == "cut" {
+                    e.cut(&Cut, w, cx);
+                } else if let Some(url) = action.strip_prefix("drop:") {
+                    let imgs = [ImportedImage { url: url.to_string(), label: "pic".to_string() }];
+                    e.commit_inserted_images_at(&imgs, None, cx);
+                } else if let Some(arg) = action.strip_prefix("bold:") {
+                    e.toggle_format(FormatMark::Strong, cx);
+                    e.replace_text_in_range(None, arg, w, cx);
+                } else if let Some(lvl) = action.strip_prefix("heading:") {
+                    e.set_toolbar_heading(lvl.parse::<u8>().unwrap(), w, cx);
+                } else {
+                    panic!("unknown action {action:?} in {case}");
+                }
+                assert_eq!(e.doc.save(), want_after, "{case}: after");
+                if want_after != before {
+                    e.undo(&Undo, w, cx);
+                    assert_eq!(e.doc.save(), before, "{case}: undo");
+                }
+            });
+        });
+        ran += 1;
+    }
+    assert_eq!(ran, 12);
+}
+
+/// A dialog that opens during a composition does not leave it open: what is typed afterwards goes after its text.
+#[test]
+fn a_composition_ends_under_a_dialog_and_later_typing_keeps_its_text() {
+    use gpui::EntityInputHandler as _;
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "Hello\n");
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            w.focus(&e.focus, cx);
+            e.move_to(Caret { path: TextPath::top(0), at: 5 }, false, cx);
+            e.replace_and_mark_text_in_range(None, "中", None, w, cx);
+            e.sync_shell_modal(true, cx);
+            e.unmark_text(w, cx);
+            assert!(e.marked.is_none());
+            e.sync_shell_modal(false, cx);
+            e.replace_text_in_range(None, "x", w, cx);
+            assert_eq!(e.doc.save(), "Hello中x\n");
+        });
+    });
+}
+
+/// "Insert link" of the preview card says whether it put the link in.
+#[test]
+fn a_link_from_the_preview_card_reports_what_it_did() {
+    use gpui::EntityInputHandler as _;
+    let mut cfg = crate::settings::current();
+    cfg.reading_format = true;
+    crate::settings::set(cfg);
+    for mode in [Mode::Edit, Mode::Read] {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, mode, "Hello\n");
+        settle(vcx);
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                w.focus(&e.focus, cx);
+                e.caret = Caret { path: TextPath::top(0), at: 5 };
+                assert!(e.insert_link_at_caret("a", "https://a.example", cx));
+                assert_eq!(e.doc.save(), "Hello[a](https://a.example)\n");
+                if e.editable {
+                    e.replace_and_mark_text_in_range(None, "中", None, w, cx);
+                    let before = e.doc.save();
+                    assert!(!e.insert_link_at_caret("b", "https://b.example", cx));
+                    assert_eq!(e.doc.save(), before);
+                }
+            });
+        });
+    }
+}
+
+/// A snapshot in the middle of an edit leaves the count of blocks from before the edit.
+#[test]
+fn a_snapshot_inside_an_edit_keeps_the_count_of_blocks_from_before_it() {
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "One\n\nTwo\n\nThree\n");
+    settle(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.doc.mutate(|d| d.blocks.remove(1));
+            let _ = e.snapshot();
+            assert_eq!(e.undo.shadow_len(), 3);
+            e.edited_span(1, 2, cx);
+            assert_eq!(e.undo.shadow_len(), 2);
+        });
+    });
+}
+
+#[test]
+fn first_doc_change_invalidates_cached_reads_and_preserves_space_on_math_cancel() {
+    use gpui::EntityInputHandler as _;
+
+    // 1. Typing Space after `$$` and cancelling the quick formula popover keeps `"$$ "`.
+    for (initial, sel) in [("$$\n", None), ("$$x\n", Some((2usize, 3usize)))] {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, Mode::Edit, initial);
+        settle(vcx);
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                w.focus(&e.focus, cx);
+                let p = TextPath::top(0);
+                if let Some((a, b)) = sel {
+                    e.move_to(Caret { path: p.clone(), at: a }, false, cx);
+                    e.move_to(Caret { path: p.clone(), at: b }, true, cx);
+                } else {
+                    e.move_to(Caret { path: p.clone(), at: 2 }, false, cx);
+                }
+                e.replace_text_in_range(None, " ", w, cx);
+                assert!(e.math_pop.is_some(), "quick formula popover expected for {initial:?}");
+                assert!(e.finish_math_pop(false, cx));
+                assert_eq!(e.doc.flat(&TextPath::top(0)).map(|f| f.text), Some("$$ ".to_string()), "{initial:?}");
+                // Text, not the start of a formula block: written escaped.
+                assert_eq!(e.doc.save(), "\\$\\$ \n", "{initial:?}");
+            });
+        });
+    }
+
+    // 2. The very first mutation invalidates flat_cached, raw_texts_cached, and snapshot shadow before bump_rev.
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "Hello\n\n<div>Before</div>\n");
+    settle(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let p0 = TextPath::top(0);
+            let p1 = TextPath::top(1);
+            assert_eq!(e.flat_cached(&p0).map(|f| f.text), Some("Hello".to_string()));
+            assert_eq!(
+                e.raw_texts_cached(&p1).and_then(|t| t.slots.first().map(|s| s.flat.text.clone())),
+                Some("Before".to_string()),
+            );
+            let snap0 = e.snapshot();
+            assert_eq!(e.undo.snapshot_text(&snap0, &e.doc), "Hello\n\n<div>Before</div>\n");
+
+            e.doc.mutate(|d| {
+                d.insert_text(&Caret { path: p0.clone(), at: 5 }, "!");
+                d.blocks[1] = marklore_core::Entry::new(
+                    marklore_core::Block::raw("<div>After</div>".to_string(), RawKind::Html),
+                    None,
+                );
+            });
+
+            assert_eq!(e.flat_cached(&p0).map(|f| f.text), Some("Hello!".to_string()));
+            assert_eq!(
+                e.raw_texts_cached(&p1).and_then(|t| t.slots.first().map(|s| s.flat.text.clone())),
+                Some("After".to_string()),
+            );
+            let snap1 = e.snapshot();
+            assert_eq!(e.undo.snapshot_text(&snap1, &e.doc), "Hello!\n\n<div>After</div>\n");
+        });
+    });
+
+    // 3. `replace_text_in_range(Some(..))` after a block-gap / node-selection pre-mutation sees the new paragraph.
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "---\n\nTail\n");
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            w.focus(&e.focus, cx);
+            e.caret = Caret { path: TextPath::top(0), at: 0 };
+            e.anchor = None;
+            e.block_gap = None;
+            e.replace_text_in_range(Some(0..0), "Z", w, cx);
+            assert_eq!(e.doc.save(), "Z\n\nTail\n");
+        });
+    });
+}
+
+#[test]
+fn rapid_link_def_changes_invalidate_heights_across_edits_undo_redo_and_index() {
+    use gpui::EntityInputHandler as _;
+
+    // 1. Normal note: two consecutive characters in one coalesced undo group + undo/redo.
+    let note = "See [jump][r].\n\n[r]: https://a.example\n";
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, note);
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            w.focus(&e.focus, cx);
+            let def = TextPath::top(1);
+            e.open_raw_block(def.clone(), w, cx);
+            let _ = e.flush_height_updates(600.0, 400.0);
+            let end = e.doc.flat(&def).unwrap().text.len();
+            e.move_to(Caret { path: def.clone(), at: end }, false, cx);
+
+            e.replace_text_in_range(None, "1", w, cx);
+            assert!(e.flush_height_updates(600.0, 400.0), "first link-def char must invalidate all heights");
+
+            e.replace_text_in_range(None, "2", w, cx);
+            assert_eq!(e.undo.past.len(), 1, "second char must coalesce into the open undo group");
+            assert!(e.flush_height_updates(600.0, 400.0), "second coalesced link-def char must also invalidate all heights");
+
+            e.replace_text_in_range(None, "3", w, cx);
+            e.replace_text_in_range(None, "4", w, cx);
+            assert!(e.flush_height_updates(600.0, 400.0), "back-to-back link-def chars before next frame must invalidate all heights");
+
+            e.undo(&Undo, w, cx);
+            assert!(e.flush_height_updates(600.0, 400.0), "undoing link-def change must invalidate all heights");
+            assert_eq!(e.doc.save(), note);
+
+            e.redo(&Redo, w, cx);
+            assert!(e.flush_height_updates(600.0, 400.0), "redoing link-def change must invalidate all heights");
+        });
+    });
+
+    // 2. Index page: link-def edits and undo/redo invalidate layout and update referencing prose blocks.
+    let index_note = "See [jump][r].\n\n- [Alpha](alpha.md)\n\n[r]: https://a.example\n";
+    let mut cx = TestAppContext::single();
+    let page = PathBuf::from("Folder").join("_目录.md");
+    let (ed, vcx) = open_file(&mut cx, &page, Mode::Edit, index_note, |e| {
+        e.index_view = Some(crate::indexview::IndexViewState::new());
+    });
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            w.focus(&e.focus, cx);
+            let def = TextPath::top(2);
+            e.open_raw_block(def.clone(), w, cx);
+        });
+    });
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            let def = TextPath::top(2);
+            let end = e.doc.flat(&def).unwrap().text.len();
+            e.move_to(Caret { path: def, at: end }, false, cx);
+            e.replace_text_in_range(None, "1", w, cx);
+        });
+    });
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            assert!(e.drawn_layout_valid());
+            e.replace_text_in_range(None, "2", w, cx);
+            assert!(!e.drawn_layout_valid(), "second coalesced link-def char on index page must invalidate drawn layout");
+            let dest = e.flat_cached(&TextPath::top(0)).unwrap().link_ranges()[0].1.dest.clone();
+            assert_eq!(dest, "https://a.example12");
+        });
+    });
+    settle(vcx);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            assert!(e.drawn_layout_valid());
+            e.undo(&Undo, w, cx);
+            assert!(!e.drawn_layout_valid(), "undoing link-def change on index page must invalidate drawn layout");
+            let dest = e.flat_cached(&TextPath::top(0)).unwrap().link_ranges()[0].1.dest.clone();
+            assert_eq!(dest, "https://a.example");
+            e.redo(&Redo, w, cx);
+            let dest_redo = e.flat_cached(&TextPath::top(0)).unwrap().link_ranges()[0].1.dest.clone();
+            assert_eq!(dest_redo, "https://a.example12");
+        });
     });
 }

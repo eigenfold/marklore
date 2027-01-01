@@ -655,8 +655,8 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
             let end = e.doc.flat(&top(1)).unwrap().text.len();
             e.move_to(Caret { path: top(1), at: end }, false, cx);
             e.replace_text_in_range(None, "!", w, cx);
-            assert!(e.doc.set_frontmatter_source(&top(0), fm_new.to_string()));
-            e.undo.sync_block(&e.doc, 0, e.doc_rev);
+            assert!(e.doc.mutate_if(|d| d.set_frontmatter_source(&top(0), fm_new.to_string())));
+            e.undo.sync_block(&e.doc, 0, e.doc.edit_rev());
             e.undo.update_frontmatter_snapshots(&e.doc, fm_old, fm_new);
             assert_eq!(e.doc.duplicate_block_id(), None);
             e.undo(&Undo, w, cx);

@@ -208,7 +208,7 @@ impl Editor {
         // Left empty, the formula goes again: the note is as it was before it.
         if pop.fresh && pop.empty_restores_made && typed.trim().is_empty() {
             let before = pop.undo_before.as_ref().or(pop.made.as_ref())?;
-            return Some(self.undo.snapshot_text(before, &mut self.doc.clone()));
+            return Some(self.undo.snapshot_text(before, &self.doc));
         }
         apply_pending_math_to_doc(
             &self.doc,
@@ -466,13 +466,13 @@ impl Editor {
             PopTarget::Inline { path, at } => {
                 let trimmed = tex.trim();
                 let len = if trimmed.is_empty() {
-                    let len = self.doc.set_formula(path, *at, "");
+                    let len = self.doc.mutate_opt(|d| d.set_formula(path, *at, ""));
                     removed_inline = len.is_some();
                     len
                 } else if tex == pop.original && !had_made {
                     Some(ATOM.len_utf8())
                 } else {
-                    self.doc.set_formula(path, *at, &tex)
+                    self.doc.mutate_opt(|d| d.set_formula(path, *at, &tex))
                 };
                 let len = len.unwrap_or(ATOM.len_utf8());
                 self.anchor = None;
@@ -486,11 +486,11 @@ impl Editor {
                         return true;
                     } else if fresh {
                         // Made just now from a paragraph: that line comes back, empty.
-                        self.doc.empty_math_display(path);
+                        self.doc.mutate_if(|d| d.empty_math_display(path));
                         self.caret = Caret { path: path.clone(), at: 0 };
                     } else {
                         let prev = self.doc.text_paths().into_iter().rev().find(|p| p < path);
-                        removed = self.doc.remove_math_display(path);
+                        removed = self.doc.mutate_if(|d| d.remove_math_display(path));
                         self.caret = match prev {
                             Some(p) => {
                                 let at = self.doc.flat(&p).map_or(0, |f| f.text.len());
@@ -500,7 +500,8 @@ impl Editor {
                         };
                     }
                 } else {
-                    self.doc.set_math_display_tex(path, &without_blank_lines(&tex));
+                    let clean_tex = without_blank_lines(&tex);
+                    self.doc.mutate_if(|d| d.set_math_display_tex(path, &clean_tex));
                     self.caret = Caret { path: path.clone(), at: 0 };
                     if fresh {
                         if let Some((sib_path, b)) = self.doc.sibling_block(path, true)
@@ -538,8 +539,8 @@ impl Editor {
             }
         } else {
             if paint_changed {
-                self.bump_rev_follow_shadow();
-                self.undo.sync_block(&self.doc, block, self.doc_rev());
+                self.bump_rev();
+                self.undo.sync_block(&self.doc, block, self.doc.edit_rev());
             }
             if had_made {
                 self.refresh_dirty(&self.doc.save());
@@ -557,8 +558,9 @@ impl Editor {
         let first = self.undo.first_diff_live(&made.blocks, &self.doc).min(block);
         let new_len = made.blocks.len();
         self.modes.note_press_change(math_press_paths(first, old_len, new_len));
-        let rev = self.doc_rev();
-        let (lo, old_hi, new_hi) = self.undo.apply_restore_live(&mut self.doc, made.blocks, made.ref_defs, rev);
+        let rev = self.doc.edit_rev();
+        let undo = &self.undo;
+        let (lo, old_hi, new_hi) = self.doc.mutate(|d| undo.apply_restore_live(d, made.blocks, made.ref_defs, rev));
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;
@@ -567,7 +569,8 @@ impl Editor {
         } else {
             self.note_height_row(block, true);
             self.bump_rev();
-            self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
+            self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc.edit_rev());
+            self.sync_heights_for_ref_defs();
             cx.notify();
         }
         self.refresh_dirty(&self.doc.save());
@@ -606,14 +609,14 @@ impl Editor {
             && self.doc.flat(&path).is_some_and(|f| f.text.trim() == ATOM.to_string());
         let old_len = self.doc.blocks.len();
         let old_block = path.block;
-        let Some(display_path) = self.doc.split_inline_atom_to_math_display(&path, at) else {
+        let Some(display_path) = self.doc.mutate_opt(|d| d.split_inline_atom_to_math_display(&path, at)) else {
             self.math_pop = Some(MathPop { target: PopTarget::Inline { path, at }, ..pop });
             return false;
         };
         let new_len = self.doc.blocks.len();
-        self.undo.sync_span(&self.doc, old_block, old_block + 1, old_block + 1 + new_len - old_len, self.doc_rev());
+        self.undo.sync_span(&self.doc, old_block, old_block + 1, old_block + 1 + new_len - old_len, self.doc.edit_rev());
         let made = pop.made.unwrap_or_else(|| self.snapshot());
-        self.bump_rev_follow_shadow();
+        self.bump_rev();
         self.refresh_dirty(&self.doc.save());
         self.active = None;
         if new_len != old_len {

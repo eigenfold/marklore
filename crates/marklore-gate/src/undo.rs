@@ -77,8 +77,9 @@ pub(crate) struct UndoLog {
     /// An edit of the open group is under way: `ended` records where it ends.
     pending: bool,
     source_group: Cell<Option<SourceGroup>>,
-    /// Structural-sharing shadow of the live `Document::blocks` at `(doc_rev, raw_inner_rev, ref_hash)`.
-    shadow: RefCell<(Option<(u64, u64, u64)>, Vec<SavedBlock>)>,
+    /// Structural-sharing shadow of the live `Document::blocks` at `(doc_rev, raw_inner_rev, ref_hash)`,
+    /// plus the last synced block count.
+    shadow: RefCell<(Option<(u64, u64, u64)>, Vec<SavedBlock>, usize)>,
 }
 
 impl Default for UndoLog {
@@ -91,7 +92,7 @@ impl Default for UndoLog {
             end: None,
             pending: false,
             source_group: Cell::new(None),
-            shadow: RefCell::new((None, Vec::new())),
+            shadow: RefCell::new((None, Vec::new(), 0)),
         }
     }
 }
@@ -106,12 +107,12 @@ impl UndoLog {
     pub(crate) fn init_shadow(&self, doc: &Document, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
+        st.2 = doc.blocks.len();
         st.0 = Some((doc_rev, doc.raw_inner_rev(), doc.ref_defs().hash()));
     }
 
-    /// Blocks `lo..old_hi` of the note became `lo..new_hi`. Returns `true`
-    /// when document link definitions changed relative to the previous shadow.
-    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) -> bool {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`.
+    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         let ref_hash = doc.ref_defs().hash();
         let refs_changed = st.0.is_some_and(|(_, _, r)| r != ref_hash);
@@ -120,6 +121,7 @@ impl UndoLog {
             && new_hi >= lo
             && st.1.len() - (old_hi - lo) + (new_hi - lo) == doc.blocks.len()
             && new_hi <= doc.blocks.len();
+        st.2 = doc.blocks.len();
         if st.0.is_some() && !refs_changed && len_ok {
             let next: Vec<_> = doc.blocks[lo..new_hi]
                 .iter()
@@ -131,12 +133,12 @@ impl UndoLog {
             st.0 = None;
             st.1.clear();
         }
-        refs_changed
     }
 
     pub(crate) fn sync_block(&self, doc: &Document, k: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         let ref_hash = doc.ref_defs().hash();
+        st.2 = doc.blocks.len();
         if st.0.is_some_and(|(_, _, r)| r == ref_hash) && st.1.len() == doc.blocks.len() && k < st.1.len() {
             st.1[k] = SavedBlock::from_entry(&doc.blocks[k], doc);
             st.0 = Some((doc_rev, doc.raw_inner_rev(), ref_hash));
@@ -146,21 +148,14 @@ impl UndoLog {
         }
     }
 
-    pub(crate) fn follow_shadow_rev(&self, from: u64, to: u64) {
-        let mut st = self.shadow.borrow_mut();
-        if let Some((r, _, _)) = &mut st.0
-            && *r == from
-        {
-            *r = to;
-        }
-    }
-
+    /// How many blocks the note had when an edit was last announced (`sync_span`): a snapshot
+    /// taken in the middle of an edit leaves it, so the edit's span is counted from before it.
     pub(crate) fn shadow_len(&self) -> usize {
-        self.shadow.borrow().1.len()
+        self.shadow.borrow().2
     }
 
     fn ensure_shadow<'a>(
-        st: &'a mut (Option<(u64, u64, u64)>, Vec<SavedBlock>),
+        st: &'a mut (Option<(u64, u64, u64)>, Vec<SavedBlock>, usize),
         doc: &Document,
         doc_rev: u64,
     ) -> &'a Vec<SavedBlock> {
@@ -190,6 +185,7 @@ impl UndoLog {
         let mut st = self.shadow.borrow_mut();
         st.0 = None;
         st.1.clear();
+        st.2 = 0;
     }
 
     /// A tree operation patched the note, whose steps are texts now: each step gets the patch too, so
@@ -207,15 +203,13 @@ impl UndoLog {
         self.close();
     }
 
-    pub(crate) fn snapshot_text(&self, snap: &Snapshot, doc: &mut Document) -> String {
+    pub(crate) fn snapshot_text(&self, snap: &Snapshot, doc: &Document) -> String {
         if let Some(raw) = &snap.raw_text {
             return raw.clone();
         }
-        let entries: Vec<marklore_core::Entry> = snap.blocks.iter().map(|sb| sb.to_entry(doc)).collect();
-        let saved = std::mem::replace(&mut doc.blocks, entries);
-        let text = doc.save();
-        doc.blocks = saved;
-        text
+        let mut copy = doc.clone();
+        copy.blocks = snap.blocks.iter().map(|sb| sb.to_entry(doc)).collect();
+        copy.save()
     }
 
     pub(crate) fn same_blocks(&self, saved: &[SavedBlock], doc: &Document, doc_rev: u64) -> bool {
@@ -717,9 +711,43 @@ mod tests {
         assert_eq!(log.past[0].raw_text.as_deref(), Some("# Title\n\nFirst\n\nSecond\n\nThird\n"));
         assert!(log.past[0].blocks.is_empty());
 
-        let mut short_doc = Document::open("Only\n");
-        let saved = log.snapshot_text(&log.past[0], &mut short_doc);
+        let short_doc = Document::open("Only\n");
+        let saved = log.snapshot_text(&log.past[0], &short_doc);
         assert_eq!(saved, "# Title\n\nFirst\n\nSecond\n\nThird\n");
+    }
+
+    #[test]
+    fn detach_origins_survives_document_replacement() {
+        let src1 = "Old A.\n\nOld B.\n";
+        let mut doc1 = Document::open(src1);
+        let mut log = UndoLog::with_doc(&doc1, 1);
+        log.push(Snapshot {
+            blocks: log.snapshot_blocks(&doc1, 1),
+            caret: at(0, 0),
+            anchor: None,
+            inline_source: None,
+            block_gap: None,
+            quote_gap: None,
+            sel_edge: Default::default(),
+            cells: None,
+            ref_defs: None,
+            raw_text: None,
+            source_sel: None,
+            index_line: None,
+            index_page_op: None,
+            node_sel: None,
+            rename: None,
+        });
+        log.materialize_raw_text(&mut doc1);
+        let mut doc2 = Document::open("New only.\n");
+        log.init_shadow(&doc2, 2);
+        let snap = log.past.pop().unwrap();
+        let saved = log.snapshot_text(&snap, &doc2);
+        doc2 = Document::open(&saved);
+        assert_eq!(doc2.blocks.len(), 2);
+        assert_eq!(doc2.blocks[0].origin, Some(0));
+        assert_eq!(doc2.blocks[1].origin, Some(1));
+        assert_eq!(doc2.save(), src1);
     }
 
     #[test]
@@ -794,7 +822,7 @@ mod tests {
         let len = doc.flat(&def).unwrap().text.len();
         doc.replace_raw_range(&def, 0, len, "[ref]: https://new.example");
         doc.set_open_raw_block(None);
-        assert!(log.sync_span(&doc, 2, 3, 3, 2));
+        log.sync_span(&doc, 2, 3, 3, 2);
         let after_blocks = log.snapshot_blocks(&doc, 2);
         let after_refs = Some(Arc::clone(doc.ref_defs_arc()));
         assert_eq!(dest(&doc, &para), "https://new.example");

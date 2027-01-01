@@ -20,6 +20,7 @@ use crate::htmltarget::HtmlTargets;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
 use crate::linktarget::{LinkTarget, Place};
+use crate::paths::PathKey;
 use crate::properties::{behind_front, split_front};
 use crate::treeops::find_index_file;
 
@@ -843,21 +844,9 @@ fn check_no_open_note_under_dest(
     dest: &Path,
     open_note_paths: &[PathBuf],
 ) -> Result<(), ExportError> {
-    let dest_key = path_key(dest);
-    let canon_dest = fs::canonicalize(dest).ok().map(|p| path_key(&p));
-    for open in open_note_paths {
-        if open.as_os_str().is_empty() {
-            continue;
-        }
-        let canon = fs::canonicalize(open).unwrap_or_else(|_| open.clone());
-        let ok_raw = path_key(&canon);
-        let matches_raw = ok_raw == dest_key || ok_raw.starts_with(&format!("{dest_key}/"));
-        let matches_canon = canon_dest.as_ref().is_some_and(|cd| {
-            ok_raw == *cd || ok_raw.starts_with(&format!("{cd}/"))
-        });
-        if matches_raw || matches_canon {
-            return Err(ExportError::new(t("不能导出到包含已打开笔记的文件夹")));
-        }
+    let dest = PathKey::for_disk(dest);
+    if open_note_paths.iter().any(|open| PathKey::for_disk(open).is_same_or_under(&dest)) {
+        return Err(ExportError::new(t("不能导出到包含已打开笔记的文件夹")));
     }
     Ok(())
 }

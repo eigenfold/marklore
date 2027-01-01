@@ -2600,3 +2600,64 @@ fn table_math_pipes() {
         }
     }
 }
+
+#[test]
+fn path_keys() {
+    use marklore_core::paths::{PathKey, path_is_same_or_under, same_file_path};
+
+    let table = include_str!("fixtures/rules/path-keys.tsv");
+    for row in rows(table) {
+        let [first, second, kind, same, lies_in] = row[..] else { panic!("{row:?}") };
+        let cs = match kind {
+            "ordinary" => false,
+            "case-sensitive" => true,
+            other => panic!("unknown folder_kind: {other}"),
+        };
+        let a = PathKey::with_folder_case(first, |_| cs);
+        let b = PathKey::with_folder_case(second, |_| cs);
+        assert_eq!(a == b, same == "yes", "{first} vs {second} ({kind})");
+        assert_eq!(a.is_same_or_under(&b), lies_in == "yes", "{first} in {second} ({kind})");
+    }
+
+    // One folder of the way may tell capitals apart where the folders above it do not.
+    let key = |raw| PathKey::with_folder_case(raw, |dir| dir.to_ascii_lowercase().starts_with("d:/lib/cs"));
+    assert_eq!(key(r"\\?\D:\LIB\CS\Docs\Note.md").as_str(), "d:/lib/cs/Docs/Note.md");
+    assert_eq!(key("d:/lib/cs/docs/note.md").as_str(), "d:/lib/cs/docs/note.md");
+    assert_eq!(key(r"D:\Lib\ci\Docs\Note.md"), key(r"d:\lib\ci\docs\note.md"));
+
+    let dir = fresh("rule-path-keys");
+    let sub = dir.join("Sub");
+    let other = dir.join("Other");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let note = sub.join("Übung.html");
+    fs::write(&note, "<p>open</p>\n").unwrap();
+
+    let detour_note = other.join("..").join("Sub").join("Übung.html");
+    assert!(same_file_path(&detour_note, &note));
+    assert!(path_is_same_or_under(&detour_note, &sub));
+    assert!(!path_is_same_or_under(&detour_note, &dir.join("SubExtra")));
+    assert!(export::ExportDestination::capture(&note, std::slice::from_ref(&detour_note)).is_err());
+
+    let unwritten_open = sub.join("Draft.html");
+    let detour_unwritten = other.join("..").join("Sub").join("Draft.html");
+    assert!(export::ExportDestination::capture(&unwritten_open, &[detour_unwritten]).is_err());
+
+    #[cfg(windows)]
+    {
+        let lower_non_ascii = sub.join("übung.html");
+        assert!(same_file_path(&note, &lower_non_ascii));
+        assert!(path_is_same_or_under(&lower_non_ascii, &dir.join("sub")));
+        assert!(export::ExportDestination::capture(&lower_non_ascii, std::slice::from_ref(&note)).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let upper = sub.join("Note.html");
+        let lower = sub.join("note.html");
+        fs::write(&upper, "upper\n").unwrap();
+        fs::write(&lower, "lower\n").unwrap();
+        assert!(!same_file_path(&upper, &lower));
+        assert!(export::ExportDestination::capture(&lower, &[upper]).is_ok());
+    }
+}

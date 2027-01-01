@@ -867,7 +867,7 @@ impl Shell {
     /// Whether a tab of a note that `goes` to the Recycle Bin has unsaved
     /// changes, said in a toast: such a note does not go there.
     pub(crate) fn changes_keep_from_trash(&mut self, goes: impl Fn(&Path) -> bool, cx: &mut Context<Self>) -> bool {
-        let Some(tab) = self.tabs.iter().find(|tab| goes(&tab.path) && tab.has_changes(cx)) else { return false };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.has_changes(cx) && goes(&tab.path)) else { return false };
         let tab_name = tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.show_toast(tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name), false, cx);
         true

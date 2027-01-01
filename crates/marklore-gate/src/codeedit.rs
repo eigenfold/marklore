@@ -150,7 +150,7 @@ impl Editor {
                 return false;
             };
             if marklore_core::Document::split_raw_html_path(path).is_some() {
-                self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+                self.undo.sync_block(&self.doc, path.block, self.doc.edit_rev());
             }
             self.modes.folds.code_open.insert(key)
         } else {
@@ -181,7 +181,7 @@ impl Editor {
                 return false;
             };
             if marklore_core::Document::split_raw_html_path(path).is_some() {
-                self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+                self.undo.sync_block(&self.doc, path.block, self.doc.edit_rev());
             }
             self.modes.folds.code_unwrapped.insert(key)
         };
@@ -282,7 +282,7 @@ impl Editor {
             return false;
         }
         self.checkpoint_isolated();
-        if !self.doc.set_code_params(path, trimmed) {
+        if !self.doc.mutate_if(|d| d.set_code_params(path, trimmed)) {
             return false;
         }
         self.edited(path.block, cx);
@@ -437,7 +437,8 @@ impl Editor {
         }
         self.checkpoint_isolated();
         let block = self.caret.path.block;
-        let Some(next) = self.doc.enter_code_block(&self.caret) else {
+        let caret = self.caret.clone();
+        let Some(next) = self.doc.mutate_opt(|d| d.enter_code_block(&caret)) else {
             return false;
         };
         self.anchor = None;
@@ -470,7 +471,7 @@ impl Editor {
             return;
         }
         let snap = self.snapshot();
-        self.doc.replace_raw_range(&path, change.range.start, change.range.end, &change.insert);
+        self.doc.mutate(|d| d.replace_raw_range(&path, change.range.start, change.range.end, &change.insert));
         self.push_undo(snap);
         let block = path.block;
         self.anchor = self.anchor.is_some().then(|| Caret { path: path.clone(), at: change.anchor });
@@ -493,7 +494,8 @@ impl Editor {
         self.stored_marks = None;
         self.checkpoint_isolated();
         let block = self.caret.path.block;
-        if let Some(next) = self.doc.exit_code(&self.caret) {
+        let caret = self.caret.clone();
+        if let Some(next) = self.doc.mutate_opt(|d| d.exit_code(&caret)) {
             self.anchor = None;
             self.caret = next;
             self.edited(block, cx);
