@@ -750,7 +750,7 @@ impl Editor {
         // The undo step keeps the gap, so undo puts the caret back there.
         self.checkpoint_isolated();
         self.quote_gap = None;
-        self.caret = self.doc.insert_paragraph_beside_quote(block, after);
+        self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_quote(block, after));
         self.anchor = None;
         self.active = None;
         Some(block)
@@ -912,7 +912,7 @@ impl Editor {
         // The undo step keeps the gap, so undo puts the caret back there.
         self.checkpoint_isolated();
         self.block_gap = None;
-        self.caret = self.doc.insert_paragraph_beside_block(&gp, after);
+        self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&gp, after));
         self.anchor = None;
         self.active = None;
         Some(gp.block)
@@ -2125,7 +2125,7 @@ impl Editor {
         }
         let range = self.selection_range()?;
         let old_len = self.doc.blocks.len();
-        let landing = self.doc.delete_selection(&range);
+        let landing = self.doc.mutate(|d| d.delete_selection(&range));
         self.anchor = None;
         self.active = None;
         *self.sel_edge_mut() = SelEdge::default();
@@ -2139,7 +2139,7 @@ impl Editor {
             }
             Landing::Node(np) => {
                 if !self.doc.is_joinable_text(&np) {
-                    self.caret = self.doc.insert_paragraph_beside_block(&np, false);
+                    self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&np, false));
                 } else {
                     self.caret = Caret { path: np, at: 0 };
                 }

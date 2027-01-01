@@ -349,7 +349,7 @@ fn may_reload(
     expected_text: Option<&str>,
     cx: &gpui::App,
 ) -> bool {
-    ed.file.as_path() == expected_path
+    marklore_core::paths::same_file_path(&ed.file, expected_path)
         && ed.may_replace_from_outside(cx)
         && expected_text.is_none_or(|expected| ed.written_text() == expected)
 }
@@ -399,10 +399,10 @@ pub(super) fn take_repaired_text(
     text: &str,
     cx: &mut Context<crate::editor::Editor>,
 ) -> (bool, usize) {
-    if ed.file.as_path() == path && ed.saved_text() == text {
+    if marklore_core::paths::same_file_path(&ed.file, path) && ed.saved_text() == text {
         return (true, 0);
     }
-    let before = before.filter(|before| ed.file.as_path() == path && ed.saved_text() == before);
+    let before = before.filter(|before| marklore_core::paths::same_file_path(&ed.file, path) && ed.saved_text() == before);
     let Some(before) = before else {
         let taken = reload_clean_editor(ed, path, None, text, cx);
         if taken {
@@ -1908,27 +1908,20 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         }
         TreeOpJob::OpenPickFolder { target } => {
             let roots = this_shell.roots();
-            let src_dir_key = treeops::path_key(&target.folder.to_string_lossy());
-            let src_path_str = target.path.to_string_lossy().into_owned();
+            let src_dir = target.folder.clone();
+            let src_path = target.path.clone();
             let is_dir = target.is_dir;
             cx.spawn_in(window, async move |this, cx| {
                 let choices = cx
                     .background_executor()
                     .spawn(async move {
                         let folders = treeops::list_library_folders(&roots, &excluded);
+                        let (src_dir, src_path) = (PathKey::for_disk(&src_dir), PathKey::for_disk(&src_path));
                         folders
                             .into_iter()
                             .filter(|f| {
-                                let fk = treeops::path_key(&f.path.to_string_lossy());
-                                if fk == src_dir_key {
-                                    return false;
-                                }
-                                if is_dir
-                                    && treeops::is_under(&f.path.to_string_lossy(), &src_path_str)
-                                {
-                                    return false;
-                                }
-                                true
+                                let key = PathKey::for_disk(&f.path);
+                                key != src_dir && !(is_dir && key.is_same_or_under(&src_path))
                             })
                             .collect::<Vec<FolderOption>>()
                     })
@@ -2933,7 +2926,7 @@ pub(crate) fn upgrade_generated_editor_tab(
     }
     this_shell.open_paths(vec![index_path.clone()], window, cx);
     if let Some(ed) = this_shell.editor().cloned()
-        && ed.read(cx).file == index_path
+        && marklore_core::paths::same_file_path(&ed.read(cx).file, &index_path)
     {
         ed.update(cx, |e, cx| {
             e.set_mode(crate::modes::Mode::Edit, window, cx);

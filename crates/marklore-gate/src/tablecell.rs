@@ -184,6 +184,7 @@ impl Editor {
         let source = crate::tablesort::source_of(&self.doc, table)?;
         let version = crate::rawdraw::NoteVersion {
             doc_rev: self.doc_rev(),
+            edit_rev: self.doc.edit_rev(),
             table_writes: self.doc.table_writes(),
             sorts: self.table_sorts.version(),
             cjk_emphasis: marklore_core::read::cjk_emphasis(),
@@ -497,7 +498,7 @@ impl Editor {
             return;
         }
         self.checkpoint_isolated();
-        if self.doc.edit_table(&table, rows - 1, c, TableEdit::AddRowAfter) {
+        if self.doc.mutate_if(|d| d.edit_table(&table, rows - 1, c, TableEdit::AddRowAfter)) {
             self.anchor = None;
             self.caret = Caret { path: in_cell(&here, rows, c), at: 0 };
             self.edited(here.block, cx);
@@ -702,9 +703,9 @@ impl Editor {
                     edits.push(((r, c), Vec::new()));
                 }
             }
-            self.doc.set_cells(&sel.table, edits)
+            self.doc.mutate_if(|d| d.set_cells(&sel.table, edits))
         } else {
-            self.doc.clear_cells(sel)
+            self.doc.mutate_if(|d| d.clear_cells(sel))
         }
     }
 
@@ -735,7 +736,7 @@ impl Editor {
         let was_sorted = self.sorted_order(&sel.table).is_some();
         let places = self.cell_places(&sel);
         let snap = self.snapshot();
-        if marklore_core::rules::toggle_format_places(&mut self.doc, &places, kind) {
+        if self.doc.mutate_if(|d| marklore_core::rules::toggle_format_places(d, &places, kind)) {
             self.undo.isolated(snap);
             self.stored_marks = None;
             self.edited(sel.table.block, cx);
@@ -784,10 +785,10 @@ impl Editor {
     /// Cutting cells: copied, then emptied, the caret in the head cell (at
     /// its end: `CellSelection.replace`).
     pub(crate) fn cut_cells(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(sel) = self.valid_cell_sel() else { return false };
-        if !self.editable || self.marked.is_some() {
-            return true;
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return self.cells.sel.is_some();
         }
+        let Some(sel) = self.valid_cell_sel() else { return false };
         self.checkpoint_isolated();
         self.clear_selected_cells(&sel);
         self.cells.sel = None;
@@ -857,7 +858,7 @@ impl Editor {
                 vec![vec![(inl, marklore_core::table::Align::None, false)]]
             });
             if let Some(order) = order {
-                if apply_sorted_selection_paste(&mut self.doc, &sel, &order, &cells) {
+                if self.doc.mutate_if(|d| apply_sorted_selection_paste(d, &sel, &order, &cells)) {
                     self.edited(block, cx);
                     let still_sorted = self.sorted_order(&sel.table).is_some();
                     self.cells.sel = post_sorted_edit_selection(sel, true, still_sorted);
@@ -866,23 +867,24 @@ impl Editor {
             }
             let top_left = (*sel.rows().start(), *sel.cols().start());
             let size = (sel.cols().count(), sel.rows().count());
-            if let Some(rect) = self.doc.paste_cells(&sel.table, top_left, Some(size), cells) {
+            if let Some(rect) = self.doc.mutate_opt(|d| d.paste_cells(&sel.table, top_left, Some(size), cells)) {
                 self.edited(block, cx);
                 self.select_cells(rect, cx);
             }
             return true;
         }
+        let cur = self.caret.clone();
         let rect = if let Some(html_str) = html {
-            let (caret, rect) = self.doc.paste_html(&self.caret, html_str, text, markdown);
+            let (caret, rect) = self.doc.mutate(|d| d.paste_html(&cur, html_str, text, markdown));
             self.caret = caret;
             rect
         } else if markdown && parsed_cells.is_none() {
             if !self.commit_prepared_table_paste(prepared) {
-                self.caret = self.doc.paste(&self.caret, text);
+                self.caret = self.doc.mutate(|d| d.paste(&cur, text));
             }
             None
         } else {
-            let (caret, rect) = self.doc.paste_into_cell_with(&self.caret, text, markdown);
+            let (caret, rect) = self.doc.mutate(|d| d.paste_into_cell_with(&cur, text, markdown));
             self.caret = caret;
             rect
         };

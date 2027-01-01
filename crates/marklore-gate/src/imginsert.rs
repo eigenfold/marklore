@@ -504,7 +504,7 @@ impl Editor {
         self.checkpoint(crate::undo::Kind::Other);
         self.anchor = None;
         *self.sel_edge_mut() = Default::default();
-        self.caret = self.doc.replace_raw_range(&path, r.start, r.end, text);
+        self.caret = self.doc.mutate(|d| d.replace_raw_range(&path, r.start, r.end, text));
         self.edited_span(path.block, path.block + 1, cx);
         true
     }
@@ -577,7 +577,7 @@ impl Editor {
         }
         self.stored_marks = None;
         self.checkpoint(crate::undo::Kind::Other);
-        if self.doc.set_link(&s.path, s.at, e.at, text.trim(), "") {
+        if self.doc.mutate_if(|d| d.set_link(&s.path, s.at, e.at, text.trim(), "")) {
             self.edited(s.path.block, cx);
             return true;
         }
@@ -585,8 +585,8 @@ impl Editor {
     }
 
     pub(crate) fn paste_html_or_text(&mut self, html: Option<&str>, plain: Option<&str>, cx: &mut Context<Self>) {
-        self.commit_pending_source(cx);
-        if !self.editable || self.marked.is_some() || self.touches_raw_html_slot()
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx)
+            || self.touches_raw_html_slot()
             || self.paste_source_selection(plain, cx)
         {
             return;
@@ -608,7 +608,8 @@ impl Editor {
                         && self.doc.can_paste_task_box(&self.caret)
                     {
                         self.checkpoint(crate::undo::Kind::Other);
-                        if let Some(c) = self.doc.paste_task_box(&self.caret, checked, has_gap) {
+                        let cur = self.caret.clone();
+                        if let Some(c) = self.doc.mutate_opt(|d| d.paste_task_box(&cur, checked, has_gap)) {
                             self.anchor = None;
                             self.active = None;
                             *self.sel_edge_mut() = Default::default();
@@ -632,7 +633,8 @@ impl Editor {
                 if self.node_selection().is_some() {
                     self.checkpoint_isolated();
                     let Some((lo, hi)) = self.take_node_selection(crate::editor::NodeEdit::ReplaceBlock) else { return };
-                    let (caret, rect) = self.doc.paste_html(&self.caret, html_str, plain_str, markdown);
+                    let cur = self.caret.clone();
+                    let (caret, rect) = self.doc.mutate(|d| d.paste_html(&cur, html_str, plain_str, markdown));
                     self.caret = caret;
                     self.edited_span(lo, hi, cx);
                     if let Some(rect) = rect {
@@ -656,7 +658,8 @@ impl Editor {
                     lo = lo.min(gb);
                     hi = hi.max(gb + 1);
                 }
-                let (caret, rect) = self.doc.paste_html(&self.caret, html_str, plain_str, markdown);
+                let cur = self.caret.clone();
+                let (caret, rect) = self.doc.mutate(|d| d.paste_html(&cur, html_str, plain_str, markdown));
                 self.caret = caret;
                 self.edited_span(lo, hi, cx);
                 if let Some(rect) = rect {
@@ -969,7 +972,7 @@ impl Editor {
         .detach();
     }
 
-    fn commit_inserted_images_at(
+    pub(crate) fn commit_inserted_images_at(
         &mut self,
         images: &[ImportedImage],
         read_drop_block: Option<usize>,
@@ -1002,6 +1005,9 @@ impl Editor {
             cx.notify();
             return;
         }
+        if !self.enter_edit(crate::editor::EditGate::Editable, cx) {
+            return;
+        }
         self.stored_marks = None;
         // Without text at the caret there is no place to split: a gap gets a
         // paragraph of its own, and a rule or another block without text that
@@ -1011,7 +1017,8 @@ impl Editor {
             .or_else(|| self.materialize_block_gap())
             .or_else(|| self.paragraph_after_textless_block());
         if let Some(block) = own_paragraph {
-            self.caret = self.doc.insert_images(&self.caret, images);
+            let cur = self.caret.clone();
+            self.caret = self.doc.mutate(|d| d.insert_images(&cur, images));
             self.edited_span(block, block + 1, cx);
             return;
         }
@@ -1029,7 +1036,8 @@ impl Editor {
         } else {
             self.take_selection().unwrap_or((block, block + 1))
         };
-        self.caret = self.doc.insert_images(&self.caret, images);
+        let cur = self.caret.clone();
+        self.caret = self.doc.mutate(|d| d.insert_images(&cur, images));
         self.edited_span(lo, hi, cx);
     }
 
@@ -1049,7 +1057,7 @@ impl Editor {
         };
         self.checkpoint_isolated();
         self.clear_node_sel();
-        self.caret = self.doc.insert_paragraph_beside_block(&path, true);
+        self.caret = self.doc.mutate(|d| d.insert_paragraph_beside_block(&path, true));
         self.active = None;
         Some(path.block)
     }

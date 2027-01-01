@@ -228,15 +228,14 @@ impl Editor {
             return true;
         }
         // The whole note (Ctrl+A) is painted over its text, as bold is.
+        if !self.enter_edit(crate::editor::EditGate::FormatPaint, cx) {
+            return false;
+        }
         let whole = self.node_selection() == Some(None);
-        if !self.can_format()
-            || self.marked.is_some()
-            || self.has_l3_modal()
-            || self.link_box.is_some()
-            || (!whole
-                && (self.doc.is_code(&self.caret.path)
-                    || self.doc.is_frontmatter(&self.caret.path)
-                    || self.doc.is_math_display(&self.caret.path)))
+        if !whole
+            && (self.doc.is_code(&self.caret.path)
+                || self.doc.is_frontmatter(&self.caret.path)
+                || self.doc.is_math_display(&self.caret.path))
         {
             return false;
         }

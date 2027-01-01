@@ -2694,12 +2694,12 @@ mod tests {
             vcx.update(|_, cx| {
                 ed.update(cx, |e, cx| {
                     let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
-                    e.doc.blocks[60].block = long_doc.blocks[0].block.clone();
+                    e.doc.mutate(|d| d.blocks[60].block = long_doc.blocks[0].block.clone());
                     e.bump_rev();
                     e.blocks_edited(60, 61, 61);
                     // Second edit before drawing inserts one block at index 10.
                     let ins_doc = marklore_core::Document::open("Inserted.\n");
-                    e.doc.blocks.insert(10, ins_doc.blocks[0].clone());
+                    e.doc.mutate(|d| d.blocks.insert(10, ins_doc.blocks[0].clone()));
                     e.bump_rev();
                     e.blocks_edited(10, 10, 11);
                     cx.notify();
@@ -2724,7 +2724,7 @@ mod tests {
                 ed.update(cx, |e, cx| {
                     assert!(e.list.is_item_measured(61) && !e.list.is_item_measured(50));
                     let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
-                    e.doc.blocks[50].block = long_doc.blocks[0].block.clone();
+                    e.doc.mutate(|d| d.blocks[50].block = long_doc.blocks[0].block.clone());
                     e.bump_rev();
                     e.blocks_edited(50, 51, 51);
                     let with_head = format!("From source.\n\n{}", e.doc.save());
@@ -2916,7 +2916,7 @@ mod tests {
                 ed.update(cx, |e, cx| {
                     let len = e.doc.blocks.len();
                     let long = marklore_core::Document::open(&"word ".repeat(60));
-                    e.doc.blocks[60].block = long.blocks[0].block.clone();
+                    e.doc.mutate(|d| d.blocks[60].block = long.blocks[0].block.clone());
                     e.bump_rev();
                     e.blocks_edited(60, 61, 61);
                     e.list.splice(len..len, 1);

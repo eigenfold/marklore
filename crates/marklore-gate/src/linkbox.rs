@@ -228,6 +228,9 @@ impl Editor {
     }
 
     pub(crate) fn open_link_box(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.enter_edit(crate::editor::EditGate::Format, cx) {
+            return false;
+        }
         if !self.editable && self.sel().is_none() {
             return false;
         }
@@ -326,13 +329,15 @@ impl Editor {
             }
         } else if !(state.target.existing && href == state.target.href) {
             self.checkpoint_isolated();
-            if self.doc.set_link(
-                &state.target.path,
-                state.target.range.start,
-                state.target.range.end,
-                &href,
-                &state.target.title,
-            ) {
+            if self.doc.mutate_if(|d| {
+                d.set_link(
+                    &state.target.path,
+                    state.target.range.start,
+                    state.target.range.end,
+                    &href,
+                    &state.target.title,
+                )
+            }) {
                 self.caret = Caret {
                     path: state.target.path.clone(),
                     at: state.target.range.end,
@@ -376,7 +381,7 @@ impl Editor {
             return false;
         }
         self.checkpoint_isolated();
-        if self.doc.remove_link(path, range.start, range.end) {
+        if self.doc.mutate_if(|d| d.remove_link(path, range.start, range.end)) {
             self.edited(path.block, cx);
             return true;
         }

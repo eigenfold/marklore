@@ -554,6 +554,7 @@ impl Editor {
     pub(crate) fn reset_document_heights(&mut self) {
         self.clear_reading_pin();
         self.modes.height_dirty.reset();
+        self.modes.height_dirty.set_announced_ref_hash(self.doc.ref_defs().hash());
         self.note_heights_all();
     }
 
@@ -580,10 +581,17 @@ impl Editor {
         }
     }
 
-    /// Notes every row when the link definitions are others than those hashed
-    /// in `before`: a definition shows in rows the edit did not touch.
-    pub(crate) fn note_heights_if_refs_changed(&mut self, before: u64) {
-        if self.doc.ref_defs().hash() != before && !self.is_index_view() {
+    /// Invalidates all block heights whenever the document's link reference
+    /// definitions differ from the version last announced to the height system.
+    pub(crate) fn sync_heights_for_ref_defs(&mut self) {
+        if !self.modes.height_dirty.take_ref_hash_change(self.doc.ref_defs().hash()) {
+            return;
+        }
+        if self.is_index_view() {
+            for b in 0..self.doc.blocks.len() {
+                self.remeasure_doc_block(b);
+            }
+        } else {
             self.note_heights_all();
         }
     }

@@ -516,13 +516,12 @@ impl Editor {
     /// in either text reads like it: a twin may have come to its place.
     pub(crate) fn replace_doc_preserving_heights(
         &mut self,
-        mut doc: marklore_core::Document,
+        doc: marklore_core::Document,
     ) -> marklore_core::Document {
-        doc.adopt_from(&mut self.doc);
-        let old = std::mem::replace(&mut self.doc, doc);
+        let old = self.doc.replace(doc, true);
         self.drop_stray_gap();
         if let Some((_, source, _)) = &self.img_edit.selected_id
-            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
+            && [&old, &*self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
         {
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
@@ -1427,7 +1426,7 @@ impl Editor {
         let range = edit.range.clone();
         let selected = edit.selected.clone();
         let snap = self.snapshot();
-        edit.apply(&mut self.doc);
+        self.doc.mutate(|d| edit.apply(d));
         let (lo, old_hi, new_hi) = self.span_after_edit(range.start, range.end);
         self.push_undo(snap);
         self.bump_rev();
@@ -2666,7 +2665,7 @@ mod tests {
                 let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.select_image(first, cx);
-                ed.doc = marklore_core::Document::open(src);
+                let _ = ed.doc.replace(marklore_core::Document::open(src), false);
                 ed.snapshot_images();
                 assert!(ed.img_edit.selected.is_none(), "same src with different alt must drop selection");
             });
@@ -3295,7 +3294,7 @@ mod tests {
             let stamp = |ed: &mut Editor, day: &str| {
                 let text = src.replace("modified: 1", &format!("modified: {day}"));
                 let front = marklore_core::properties::split_front(&text).unwrap();
-                assert!(ed.doc.set_frontmatter_source(&TextPath::top(0), front.source.to_string()));
+                assert!(ed.doc.mutate_if(|d| d.set_frontmatter_source(&TextPath::top(0), front.source.to_string())));
                 ed.bump_rev();
             };
             editor.update(cx, |ed, cx| {

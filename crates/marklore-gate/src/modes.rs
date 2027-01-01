@@ -283,6 +283,7 @@ pub(crate) struct HeightDirty {
     keep_reading_scroll_gen: Option<u64>,
     last_visible: Option<DocBlock>,
     last_fn_host: Option<DocBlock>,
+    announced_ref_hash: Option<u64>,
     live_resized_all: bool,
     live_resized_vp_h: bool,
     live_resized_rows: Vec<DocBlock>,
@@ -338,6 +339,16 @@ impl HeightDirty {
 
     pub(crate) fn mark_all(&mut self) {
         self.all = true;
+    }
+
+    pub(crate) fn set_announced_ref_hash(&mut self, hash: u64) {
+        self.announced_ref_hash = Some(hash);
+    }
+
+    pub(crate) fn take_ref_hash_change(&mut self, hash: u64) -> bool {
+        let changed = self.announced_ref_hash != Some(hash);
+        self.announced_ref_hash = Some(hash);
+        changed
     }
 
     pub(crate) fn mark_viewport_h(&mut self) {
@@ -1179,7 +1190,7 @@ impl Editor {
                 return None;
             }
             let s = if redo { self.undo.future.pop() } else { self.undo.past.pop() }?;
-            let target = self.undo.snapshot_text(&s, &mut self.doc);
+            let target = self.undo.snapshot_text(&s, &self.doc);
             if target == cur_text {
                 continue;
             }
@@ -1236,8 +1247,8 @@ impl Editor {
             }
             self.list.scroll_to(top);
             if s.source_sel.is_none() {
-                self.caret = crate::editor::sanitize_caret(&self.doc, s.caret);
-                self.anchor = s.anchor.map(|a| crate::editor::sanitize_caret(&self.doc, a));
+                self.caret = self.sanitize_caret_cached(s.caret);
+                self.anchor = s.anchor.and_then(|a| self.sanitize_anchor_cached(a));
                 self.block_gap = s.block_gap;
                 self.drop_stray_gap();
                 let is_quote = |b: usize| matches!(self.doc.blocks.get(b), Some(e) if matches!(e.block, marklore_core::Block::Quote(_)));
@@ -2027,18 +2038,23 @@ impl Editor {
             let Some(orig_block) = self.doc.blocks.get(list_path.block).map(|e| e.block.clone()) else {
                 return;
             };
-            if !self.doc.toggle_task(list_path, item_ix) {
-                return;
-            }
-            let next_block = &self.doc.blocks[list_path.block].block;
-            let Some(next_text) = patch_verbatim_task_toggle(
-                &before,
-                range,
-                &orig_block,
-                next_block,
-                self.doc.ref_defs_arc(),
-            ) else {
-                self.doc.blocks[list_path.block].block = orig_block;
+            let Some(next_text) = self.doc.mutate_opt(|doc| {
+                if !doc.toggle_task(list_path, item_ix) {
+                    return None;
+                }
+                let next_block = &doc.blocks[list_path.block].block;
+                let out = patch_verbatim_task_toggle(
+                    &before,
+                    range,
+                    &orig_block,
+                    next_block,
+                    doc.ref_defs_arc(),
+                );
+                if out.is_none() {
+                    doc.blocks[list_path.block].block = orig_block;
+                }
+                out
+            }) else {
                 return;
             };
             let mut snap = self.snapshot();
@@ -2050,7 +2066,7 @@ impl Editor {
             return;
         }
         self.checkpoint_isolated();
-        if self.doc.toggle_task(list_path, item_ix) {
+        if self.doc.mutate_if(|doc| doc.toggle_task(list_path, item_ix)) {
             self.finish_task_toggle(list_path.block, cx);
         }
     }

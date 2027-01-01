@@ -1407,7 +1407,7 @@ fn main() {}
             let editor = crate::editor::state_tests::test_editor("Note.md".into(), "", cx);
             editor.update(cx, |e, cx| {
                 e.set_mode(crate::modes::Mode::Read, window, cx);
-                e.doc = doc.clone();
+                let _ = e.doc.replace(doc.clone(), false);
             });
             Card { doc: doc.clone(), editor: Some(editor), ..Card::new("") }
         });

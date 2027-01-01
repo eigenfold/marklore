@@ -27,6 +27,7 @@ use crate::images::{
     image_density, resolve_image_source,
 };
 use crate::linktarget::{LinkTarget, Place, has_drive};
+use crate::paths::PathKey;
 use crate::properties::{behind_front, split_front};
 use crate::footnotes::FootnoteIndex;
 
@@ -456,15 +457,9 @@ fn destination_snapshot(
         .map_err(|e| ExportError::new(tf!("无法访问导出目录：{}", e)))?;
     let actual = real_parent.join(file_name);
 
-    let actual_key = actual.to_string_lossy().to_ascii_lowercase();
-    for open in open_note_paths {
-        if open.as_os_str().is_empty() {
-            continue;
-        }
-        let canon = fs::canonicalize(open).unwrap_or_else(|_| open.clone());
-        if canon.to_string_lossy().to_ascii_lowercase() == actual_key {
-            return Err(ExportError::new(t("不能覆盖已打开的笔记")));
-        }
+    let key = PathKey::for_disk(&actual);
+    if open_note_paths.iter().any(|open| PathKey::for_disk(open) == key) {
+        return Err(ExportError::new(t("不能覆盖已打开的笔记")));
     }
 
     let hash = match fs::symlink_metadata(&actual) {

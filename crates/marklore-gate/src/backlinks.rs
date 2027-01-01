@@ -2616,7 +2616,7 @@ impl Editor {
     /// dialog was opened: a note that moved since has other links.
     fn repair_links(&mut self, dlg: RepairDialogState, action: RepairAction, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
-        if self.file != dlg.note_path {
+        if !marklore_core::paths::same_file_path(&self.file, &dlg.note_path) {
             self.report_repair_feedback(marklore_core::i18n::t("无效链接"), cx);
             return;
         }
@@ -2651,7 +2651,7 @@ impl Editor {
             let repaired = repair.await;
             let _ = this.update(cx, |ed, cx| {
                 ed.commit_pending_source(cx);
-                if ed.file != dlg.note_path || ed.doc_rev() != doc_rev {
+                if !marklore_core::paths::same_file_path(&ed.file, &dlg.note_path) || ed.doc_rev() != doc_rev {
                     ed.repair_links(dlg, action, cx);
                     return;
                 }

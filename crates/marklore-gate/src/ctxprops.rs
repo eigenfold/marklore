@@ -287,7 +287,7 @@ impl Editor {
         let keep_scroll = (self.caret.path.block != target_block || !self.editable)
             .then(|| self.list.logical_scroll_top());
         let snap = self.read_or_isolated_snapshot();
-        let Some(effect) = self.doc.insert_anchor(&prompt.placement, &id) else {
+        let Some(effect) = self.doc.mutate_opt(|d| d.insert_anchor(&prompt.placement, &id)) else {
             self.show_toast(t("这里无法加入锚点"), cx);
             return;
         };
@@ -417,7 +417,7 @@ impl Editor {
                     return;
                 };
                 let snap = self.read_or_isolated_snapshot();
-                if !self.doc.set_frontmatter_source(&p, candidate) {
+                if !self.doc.mutate_if(|d| d.set_frontmatter_source(&p, candidate)) {
                     return;
                 }
                 if let Some(snap) = snap {
@@ -481,11 +481,11 @@ impl Editor {
         self.modes.note_press_change(0..self.doc.blocks.len());
         let alone = self.doc.blocks.len() == 1;
         let old_ids: Vec<_> = self.doc.blocks.iter().map(|e| e.id).collect();
-        if !self.doc.remove_frontmatter() {
+        if !self.doc.mutate_if(|d| d.remove_frontmatter()) {
             return;
         }
         self.clear_image_on_history(cx);
-        self.undo.sync_span(&self.doc, 0, 1, usize::from(alone), self.doc_rev());
+        self.undo.sync_span(&self.doc, 0, 1, usize::from(alone), self.doc.edit_rev());
         self.shift_block_places(&old_ids);
         self.prop_card.source_open = None;
         self.prop_card.focused_target = None;
@@ -519,10 +519,10 @@ impl Editor {
 
     fn insert_frontmatter_and_open_inner(&mut self, yaml: &str, cx: &mut Context<Self>) -> bool {
         let old_ids: Vec<_> = self.doc.blocks.iter().map(|e| e.id).collect();
-        if !self.doc.insert_frontmatter(yaml) {
+        if !self.doc.mutate_if(|d| d.insert_frontmatter(yaml)) {
             return false;
         }
-        self.undo.sync_span(&self.doc, 0, 0, 1, self.doc_rev());
+        self.undo.sync_span(&self.doc, 0, 0, 1, self.doc.edit_rev());
         self.shift_block_places(&old_ids);
         self.modes.folds.changed();
         self.undo.close();

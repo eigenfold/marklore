@@ -1115,7 +1115,7 @@ mod render_io {
             let ed = cx.update(|cx| crate::editor::state_tests::test_editor(dir.join("note.md"), text, cx));
             cx.update(|cx| {
                 ed.update(cx, |e, cx| {
-                    assert!(e.doc.set_link(&TextPath::top(1), 0, 1, "<#draft>", ""));
+                    assert!(e.doc.mutate_if(|d| d.set_link(&TextPath::top(1), 0, 1, "<#draft>", "")));
                     e.bump_rev();
                     e.invalidate_backlinks();
                     e.sync_backlinks_if_needed(cx);
@@ -1146,7 +1146,7 @@ mod render_io {
         let ed = cx.update(|cx| crate::editor::state_tests::test_editor(dir.join("note.md"), text, cx));
         cx.update(|cx| {
             ed.update(cx, |e, cx| {
-                assert!(e.doc.set_link(&TextPath::top(1), 0, 1, "<#spot>", ""));
+                assert!(e.doc.mutate_if(|d| d.set_link(&TextPath::top(1), 0, 1, "<#spot>", "")));
                 e.bump_rev();
                 e.invalidate_backlinks();
                 e.sync_backlinks_if_needed(cx);
@@ -1207,7 +1207,7 @@ mod render_io {
                 for path in [item, TextPath::top(3)] {
                     let mut flat = e.doc.flat(&path).unwrap();
                     flat.insert(flat.text.len(), " edited");
-                    e.doc.set_flat(&path, &flat);
+                    e.doc.mutate(|d| d.set_flat(&path, &flat));
                 }
                 e.bump_rev();
                 e.invalidate_backlinks();
