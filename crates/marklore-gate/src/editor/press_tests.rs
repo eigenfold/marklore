@@ -357,6 +357,35 @@ fn a_pixel_of_motion_on_double_click_keeps_the_original_word() {
     }
 }
 
+// With next_click only for the second click the third takes the long paragraph.
+#[test]
+fn a_triple_click_keeps_the_paragraph_first_pressed() {
+    let text = format!(
+        "$$\nx\n$$\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n\nalpha beta gamma\n\n{}\n",
+        "word ".repeat(400).trim_end()
+    );
+    for split in [false, true] {
+        note(split, &text, |ed, vcx| {
+            formula(ed, vcx, true, true);
+            let pos = position(ed, vcx, &caret(6, 8));
+            first_click_and_draw(ed, vcx, pos);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.caret, caret(5, 8));
+                assert!(e.painted[&TextPath::top(6)].0.contains(&pos), "another paragraph under the pointer");
+            });
+            press(vcx, pos, false, 2);
+            release(vcx, pos, false, 2);
+            vcx.update(|_, cx| assert_eq!(ed.read(cx).sel(), Some((caret(5, 6), caret(5, 10)))));
+            press(vcx, pos, false, 3);
+            release(vcx, pos + point(px(1.0), px(0.0)), false, 3);
+            vcx.update(|_, cx| assert_eq!(ed.read(cx).sel(), Some((caret(5, 0), caret(5, 16)))));
+            vcx.simulate_keystrokes("z");
+            vcx.update(|_, cx| assert!(ed.read(cx).doc.save().contains("five\n\nz\n\nword")));
+        });
+    }
+}
+
 // Without after_commit's return of the first hit, or its transfer to self.text
 // on a change, the second press selects the prose now under the pointer.
 #[test]
@@ -479,14 +508,19 @@ fn a_drag_before_repaint_stops_at_the_painted_code_frame() {
         for folded in [false, true] {
             // HTML code can fold even while the surrounding note is editable.
             let body = if folded {
-                format!("<div>\n<pre><code>{}</code></pre>\n</div>\n", "let value = 123;\n".repeat(40))
+                // Without other text in it the whole HTML block is taken below its frame.
+                format!("<div>\n<p>Before</p>\n<pre><code>{}</code></pre>\n</div>\n", "let value = 123;\n".repeat(40))
             } else {
                 format!("~~~\n{}\n~~~\n", "x".repeat(400))
             };
             note(split, &format!("{ABOVE}{body}"), |ed, vcx| {
                 let raw = TextPath::top(6);
                 let path = if folded {
-                    marklore_core::Document::raw_html_path(&raw, 0)
+                    vcx.update(|_, cx| {
+                        let texts = ed.read(cx).doc.raw_texts(&raw).unwrap();
+                        let slot = texts.in_order().find(|(_, t)| t.flat.text.contains("value")).unwrap().0;
+                        marklore_core::Document::raw_html_path(&raw, slot)
+                    })
                 } else {
                     let button = shot_toolbar(Some(ed.entity_id()), &raw).unwrap().wrap_bounds.unwrap().center();
                     vcx.simulate_mouse_move(button, None, Modifiers::default());

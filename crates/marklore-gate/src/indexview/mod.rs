@@ -1712,9 +1712,12 @@ impl Editor {
         self.list.sync_item_height_hints(item_width, all, || {
             let layout = self.index_layout();
             self.with_height_view(|view| {
+                // The guesses have no place for the list of footnotes at the
+                // end: a definition counts in its own row.
+                let view = crate::sections::EstimateView { hidden_footnotes: None, ..*view };
                 slots::estimate_slot_heights(
                     &ix.slots,
-                    Some((&self.doc, view)),
+                    Some((&self.doc, &view)),
                     layout.note_px,
                     self.style.line_height,
                     layout.ui,

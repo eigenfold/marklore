@@ -3428,6 +3428,34 @@ mod suite {
         assert!((hint - drawn).abs() <= 24.0, "open index code: hint={hint} drawn={drawn}");
     }
 
+    // With the note's hidden_footnotes in sync_index_heights the row counts nothing.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn resizing_an_index_keeps_the_height_of_a_long_footnote_offscreen() {
+        use crate::sections::tests::height_estimates::{draw_frames, offscreen_estimate, scroll_to_row};
+
+        let folder = PathBuf::from("Folder");
+        let mut text = String::from("# Index\n\nText[^1].\n\n");
+        for n in 0..400 {
+            text.push_str(&format!("- [Note{n}](n{n}.md)\n"));
+        }
+        text.push_str(&format!("\n[^1]: {}\n", "word ".repeat(600).trim_end()));
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view_of(&folder, Vec::new()), Mode::Read);
+        let row = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.list.item_count() > 256);
+            e.block_to_list_item(e.doc.blocks.len() - 1).unwrap()
+        });
+        draw_frames(vcx, 2);
+        scroll_to_row(vcx, &ed, 200);
+        draw_frames(vcx, 2);
+        vcx.simulate_resize(size(px(760.0), px(400.0)));
+        draw_frames(vcx, 2);
+        let hint = offscreen_estimate(vcx, &ed, row);
+        assert!(hint > 200.0, "long footnote: hint={hint}");
+    }
+
     #[test]
     fn excerpt_height_estimate_agrees_with_drawn_row_in_window() {
         struct RestoreSettings(crate::settings::Settings);

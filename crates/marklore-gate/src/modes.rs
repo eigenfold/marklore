@@ -618,7 +618,7 @@ impl ModeState {
         self.press_change = None;
         let (effective, next_dropped) =
             preview_click_count_after_drop(self.dropped_preview_click, button, raw_count);
-        if button != MouseButton::Left || effective != 2 || rev.is_none()
+        if button != MouseButton::Left || effective < 2 || rev.is_none()
             || !self.card_hit.as_mut().is_some_and(|hit| hit.next_click(doc_rev))
         {
             self.card_hit = None;

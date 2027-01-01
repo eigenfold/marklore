@@ -952,7 +952,7 @@ impl Editor {
     }
 
     /// A handler for the original painted text (including its padding), or
-    /// capture itself for the second click, even if that text moved away.
+    /// capture itself for every further click, even if that text moved away.
     pub(crate) fn use_card_text(
         &mut self, path: Option<&TextPath>, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
@@ -1704,6 +1704,9 @@ impl Shell {
                                         ed_mouse.update(cx, |e, cx| {
                                             e.commit_pending_source(cx);
                                             e.modes.set_last_pane(ActivePane::Preview);
+                                            if e.use_card_text(None, ev, window, cx) {
+                                                cx.stop_propagation();
+                                            }
                                         });
                                     }
                                 });
