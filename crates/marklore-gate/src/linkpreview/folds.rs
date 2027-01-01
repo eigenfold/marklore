@@ -13,6 +13,11 @@ use super::{NotePeek, PreviewLoaded};
 use crate::motion::{self, FoldKey};
 use crate::shell_style::space;
 
+#[cfg(all(test, feature = "shot"))]
+thread_local! {
+    static REMEASURE_IN_RENDER: Cell<bool> = const { Cell::new(false) };
+}
+
 pub(super) fn card_inner_width(card_w: f32) -> f32 {
     (card_w - space::S6 * 2.0).max(160.0)
 }
@@ -220,6 +225,11 @@ impl NotePeek {
     /// Before the card is drawn: its moving folds take their height of this frame.
     pub(super) fn step_folds(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(loaded) = &self.loaded else { return };
+        #[cfg(all(test, feature = "shot"))]
+        if REMEASURE_IN_RENDER.take() {
+            let row = loaded.list.bounds_for_item(0).expect("the card's first row is drawn");
+            loaded.list.remeasure_item_as(0, row.size.height);
+        }
         let top = loaded.list.logical_scroll_top().item_ix;
         let step = motion::fold_step(cx.entity_id(), self.doc_rev, 0, top, window, cx);
         for r in step.remeasure {
@@ -227,6 +237,14 @@ impl NotePeek {
                 loaded.row_changed(block);
             }
         }
+    }
+
+    /// Draws the card again on the next frame and changes its list while the card renders, once:
+    /// a copied `ArrivalView` has then read a version of the list that is no longer the current one.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn change_list_in_next_render(&self, cx: &mut Context<Self>) {
+        REMEASURE_IN_RENDER.set(true);
+        self.card_view.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn finish_fold_motions(&mut self, save_for_reversal: bool, cx: &mut Context<Self>) {

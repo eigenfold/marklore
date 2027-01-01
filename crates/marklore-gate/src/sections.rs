@@ -2664,7 +2664,9 @@ mod tests {
 
         #[test]
         fn second_edit_before_draw_shifts_pending_height_update() {
-            let mut text = spacers(65);
+            // The rows edited lie past the initial maximized window and its overdraw,
+            // and further from each other than one view and its overdraw reach.
+            let mut text = spacers(200);
             text.push_str("Tail paragraph.\n");
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
@@ -2676,15 +2678,15 @@ mod tests {
             let ed = init_pane(vcx, &pane, 1000.0);
             let old_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
-                assert!(!list.is_item_measured(60));
-                f32::from(list.item_span(60).expect("row 60 hint").1)
+                assert!(!list.is_item_measured(150));
+                f32::from(list.item_span(150).expect("row 150 hint").1)
             });
             vcx.update(|_, cx| {
                 ed.update(cx, |e, cx| {
                     let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
-                    e.doc.mutate(|d| d.blocks[60].block = long_doc.blocks[0].block.clone());
+                    e.doc.mutate(|d| d.blocks[150].block = long_doc.blocks[0].block.clone());
                     e.bump_rev();
-                    e.blocks_edited(60, 61, 61);
+                    e.blocks_edited(150, 151, 151);
                     // Second edit before drawing inserts one block at index 10.
                     let ins_doc = marklore_core::Document::open("Inserted.\n");
                     e.doc.mutate(|d| d.blocks.insert(10, ins_doc.blocks[0].clone()));
@@ -2696,25 +2698,26 @@ mod tests {
             draw_frames(vcx, 2);
             let shifted_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
-                assert!(!list.is_item_measured(61), "shifted row 61 must remain unmeasured off-screen");
-                f32::from(list.item_span(61).expect("shifted row 61 hint").1)
+                assert!(!list.is_item_measured(151), "shifted row 151 must remain unmeasured off-screen");
+                f32::from(list.item_span(151).expect("shifted row 151 hint").1)
             });
-            assert!(shifted_est > old_est + 60.0, "second edit must shift dirty row 60 -> 61: old={old_est} shifted={shifted_est}");
-            scroll_to_row(vcx, &ed, 61);
+            assert!(shifted_est > old_est + 60.0, "second edit must shift dirty row 150 -> 151: old={old_est} shifted={shifted_est}");
+            scroll_to_row(vcx, &ed, 151);
             draw_frames(vcx, 2);
-            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(61).expect("row 61 drawn").size.height));
-            assert!((shifted_est - drawn).abs() <= 48.0, "shifted row 61: est={shifted_est} drawn={drawn}");
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(151).expect("row 151 drawn").size.height));
+            assert!((shifted_est - drawn).abs() <= 48.0, "shifted row 151: est={shifted_est} drawn={drawn}");
 
             // Source-pane range replacement also shifts pending height updates without wiping measured rows.
             scroll_to_row(vcx, &ed, 0);
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
                 ed.update(cx, |e, cx| {
-                    assert!(e.list.is_item_measured(61) && !e.list.is_item_measured(50));
+                    assert!(e.list.is_item_measured(151), "a row drawn before stays measured");
+                    assert!(!e.list.is_item_measured(95), "row 95 is out of reach of every drawn view");
                     let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
-                    e.doc.mutate(|d| d.blocks[50].block = long_doc.blocks[0].block.clone());
+                    e.doc.mutate(|d| d.blocks[95].block = long_doc.blocks[0].block.clone());
                     e.bump_rev();
-                    e.blocks_edited(50, 51, 51);
+                    e.blocks_edited(95, 96, 96);
                     let with_head = format!("From source.\n\n{}", e.doc.save());
                     e.replace_whole_document_text_from_source(&with_head, cx);
                 });
@@ -2722,10 +2725,10 @@ mod tests {
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
-                assert!(list.is_item_measured(62), "range source replacement must keep measured row 61 -> 62");
-                assert!(!list.is_item_measured(51), "shifted row 50 -> 51 must stay unmeasured off-screen");
-                let est51 = f32::from(list.item_span(51).expect("shifted row 51 hint").1);
-                assert!(est51 > old_est + 60.0, "source range replacement must shift dirty row 50 -> 51: {est51}");
+                assert!(list.is_item_measured(152), "range source replacement must keep measured row 151 -> 152");
+                assert!(!list.is_item_measured(96), "shifted row 95 -> 96 must stay unmeasured off-screen");
+                let est96 = f32::from(list.item_span(96).expect("shifted row 96 hint").1);
+                assert!(est96 > old_est + 60.0, "source range replacement must shift dirty row 95 -> 96: {est96}");
             });
         }
 
