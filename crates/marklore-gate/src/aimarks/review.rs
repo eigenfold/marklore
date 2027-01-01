@@ -43,7 +43,7 @@ use crate::floating::{
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::modes::TextKey;
-use crate::scrollbar::{OVERDRAW, Scrollbar, replace_item_height_hints, set_item_height_hints};
+use crate::scrollbar::{OVERDRAW, Scrollbar};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -95,7 +95,8 @@ struct CacheKey {
 pub(crate) struct RowLook {
     font_px: f32,
     line_height: f32,
-    /// The width the pane has for its rows, and the note's column in it.
+    /// The width of the list element, the width inside its padding, and the note's column in it.
+    list_w: f32,
     inner_w: f32,
     col_w: f32,
     settings_rev: u64,
@@ -104,22 +105,22 @@ pub(crate) struct RowLook {
 impl RowLook {
     pub(crate) fn of(ed: &Editor) -> Self {
         let font_px = f32::from(ed.style.size);
-        let pane_w = ed.chrome_insets.get().editor_w;
-        let list_w = if pane_w > 1.0 { pane_w } else { ed.live_list_width(None) };
-        let inner_w = if list_w > 1.0 {
-            crate::settings::wide_column_in(list_w)
-        } else {
-            0.0
-        };
-        let col_w = crate::settings::with_current(|s| s.column_width_in(font_px, inner_w));
-        let col_w = if inner_w > 0.0 { col_w.min(inner_w) } else { col_w };
         Self {
             font_px,
             line_height: ed.style.line_height,
-            inner_w,
-            col_w,
+            list_w: 0.0,
+            inner_w: 0.0,
+            col_w: 0.0,
             settings_rev: crate::settings::revision(),
         }
+    }
+
+    fn at_width(mut self, list_w: f32) -> Self {
+        self.list_w = list_w;
+        self.inner_w = (list_w - 2.0 * space::S6).max(0.0);
+        self.col_w = crate::settings::with_current(|s| s.column_width_in(self.font_px, self.inner_w))
+            .min(self.inner_w);
+        self
     }
 }
 
@@ -172,7 +173,7 @@ pub(crate) struct ActiveReview {
     scrollbar: Rc<Scrollbar>,
     smooth: Rc<SmoothScroller>,
     rail_height: Rc<Cell<f32>>,
-    last_diagram_compiles: Cell<u64>,
+    last_diagram_compiles: Cell<Option<u64>>,
     cache: RefCell<Option<CachedView>>,
 }
 
@@ -216,19 +217,11 @@ impl ActiveReview {
             cjk_emphasis: marklore_core::read::cjk_emphasis(),
         };
         let mut guard = self.cache.borrow_mut();
-        if let Some(cache) = guard.as_mut()
-            && cache.look != look
-        {
-            cache.look = look;
-            if let CachedBody::Revise { revise, places, .. } = &mut cache.body {
-                *places = revise_places(revise, look);
-            }
-            self.stop_scrolling();
-            replace_item_height_hints(&self.list, pane::estimate_rows(&cache.body, look));
-        }
         if guard.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
+        // Until prepaint we can still adjust answered rows at their last layout.
+        let look = guard.as_ref().map_or(look, |old| old.look);
         let states = state.states_for(&self.proposal_id, self.items());
         let colors = review_colors(pp);
         let is_note = self.kind == ProposalKind::Note;
@@ -293,7 +286,6 @@ impl ActiveReview {
         } else {
             self.stop_scrolling();
             self.list.reset(row_count);
-            set_item_height_hints(&self.list, pane::estimate_rows(&body, look));
         }
         *guard = Some(CachedView {
             key,
@@ -303,6 +295,26 @@ impl ActiveReview {
             row_count,
             change_row,
             change_kinds,
+        });
+    }
+
+    fn sync_heights(&self, look: RowLook) {
+        let mut guard = self.cache.borrow_mut();
+        let Some(cache) = guard.as_mut() else { return };
+        let changed = cache.look != look;
+        if changed {
+            if (cache.look.font_px != look.font_px || cache.look.settings_rev != look.settings_rev)
+                && let CachedBody::Revise { revise, places, .. } = &mut cache.body
+            {
+                *places = revise_places(revise, look);
+            }
+            cache.look = look;
+            self.stop_scrolling();
+        }
+        let compiles = crate::diagram_view::stats().compiles;
+        let refresh = self.last_diagram_compiles.replace(Some(compiles)) != Some(compiles);
+        self.list.sync_item_height_hints(px(look.list_w - 2.0 * space::S6), changed || refresh, || {
+            pane::estimate_rows(&cache.body, look)
         });
     }
 
@@ -1110,7 +1122,7 @@ impl Proposals {
             scrollbar: Rc::default(),
             smooth,
             rail_height: Rc::new(Cell::new(0.0)),
-            last_diagram_compiles: Cell::new(crate::diagram_view::stats().compiles),
+            last_diagram_compiles: Cell::new(None),
             cache: RefCell::new(None),
         };
         active.sync_cache(&self.state, look);
@@ -2152,7 +2164,8 @@ impl Proposals {
 
     pub(crate) fn remeasure_active_list(&self) {
         if let Some(active) = &self.active {
-            active.list.remeasure();
+            // Combine editor invalidations with width and diagram changes at prepaint.
+            active.last_diagram_compiles.set(None);
         }
     }
 }
@@ -3052,6 +3065,7 @@ mod tests {
         let look = |inner_w: f32| RowLook {
             font_px: 16.0,
             line_height: 1.7,
+            list_w: inner_w + 2.0 * space::S6,
             inner_w,
             col_w: inner_w.min(672.0),
             settings_rev: 0,
@@ -3070,11 +3084,12 @@ mod tests {
     fn a_long_review_has_heights_for_rows_not_yet_shown() {
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-heights-{}", std::process::id()));
         let filler: String = (0..400).map(|i| format!("Filler {i}.\n\n")).collect();
+        let diag = "```mermaid\ngraph TD\nReviewA-->ReviewB\n```";
         let mut cx = gpui::TestAppContext::single();
         let (shell, vcx, _) = note_with_proposals(
             &mut cx,
             &dir,
-            &format!("Alpha line.\n\n{filler}"),
+            &format!("Alpha line.\n\n{filler}{diag}\n"),
             &[&[("Alpha line.", "Alpha revised.")]],
         );
         let list = enter_review(&shell, vcx, 0);
@@ -3094,6 +3109,27 @@ mod tests {
             vcx.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
             draw_again(vcx);
         };
+        // A compile finishing on the resize frame must not clear the
+        // newly sized hints or start a second estimation pass.
+        let before = list.viewport_bounds().size.width;
+        let old_height = list.item_span(rows - 1).unwrap().1;
+        let key = crate::diagram::CompileKey::new(diag, crate::theme::current(), 16.0, 500.0);
+        pane::ESTIMATES.with(|n| n.set(0));
+        crate::diagram_view::seed_compiled_for_test(key, diag, 200.0, 320.0);
+        vcx.simulate_resize(size(px(1400.0), px(800.0)));
+        draw_list(vcx);
+        let width = list.viewport_bounds().size.width;
+        assert_ne!(width, before);
+        assert_eq!(pane::ESTIMATES.with(|n| n.get()), rows);
+        assert!(!list.is_item_measured(rows - 1));
+        let new_height = list.item_span(rows - 1).expect("off-screen diagram hint").1;
+        assert!(new_height > old_height, "diagram stayed at {old_height:?} or shrank to {new_height:?}");
+        vcx.update(|_, cx| {
+            let p = shell.read(cx).ai_marks.proposals.read(cx);
+            let active = p.active.as_ref().unwrap();
+            assert_eq!(active.last_diagram_compiles.get(), Some(crate::diagram_view::stats().compiles));
+            assert_eq!(active.cache.borrow().as_ref().unwrap().look.list_w, f32::from(width));
+        });
         let (_, content, view) = crate::scrollbar::estimated_metrics(&list);
         crate::scrollbar::scroll_to_estimated(&list, (content - view) * 0.5);
         draw_list(vcx);
@@ -3200,7 +3236,7 @@ mod tests {
 
         vcx.update(|_, cx| {
             list.splice(490..500, 10);
-            set_item_height_hints(&list, vec![px(1.0); 600]);
+            crate::scrollbar::set_item_height_hints(&list, vec![px(1.0); 600]);
             shell.update(cx, |s, cx| s.go_proposal_change(1, cx));
         });
         vcx.run_until_parked();

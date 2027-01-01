@@ -1107,8 +1107,8 @@ impl StartContents {
         }
         let count = self.list.item_count();
         for r in &ranges {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
+            let lo = r.start.0.min(count);
+            let hi = r.end.0.min(count);
             if lo < hi {
                 self.list.remeasure_items(lo..hi);
             }
@@ -1349,6 +1349,45 @@ impl StartContents {
         out
     }
 
+    fn row_heights(&self, ui: crate::shell_style::UiScale) -> Vec<gpui::Pixels> {
+        let library = !self.roots.is_empty();
+        let recent_len = self.recent_shown.len();
+        let recent_h = if recent_len == 0 {
+            space::S0
+        } else {
+            css::SECTION_GAP + ui.row_h + (recent_len as f32) * (ui.row_h + css::LIST_GAP)
+        };
+        let brand_h = ui.brand_title_lh.max(ui.control_h);
+        let slot0_h = if library {
+            css::LIB_TOP
+                + brand_h
+                + css::SECTION_GAP
+                + ui.lib_action_h
+                + recent_h
+                + css::SECTION_GAP
+                + ui.sm.line_height
+                + css::CONTENTS_HEAD_GAP
+        } else {
+            css::TOP
+                + brand_h
+                + css::BRAND_SUBTITLE_GAP
+                + ui.md.line_height
+                + css::SECTION_GAP
+                + (ui.control_h * 4.0)
+                + (css::LIST_GAP * 3.0)
+                + recent_h
+                + css::SECTION_GAP
+        };
+        let mut hints = Vec::with_capacity(1 + self.flat_rows.len());
+        hints.push(px(slot0_h));
+        let last_ix = self.flat_rows.len().saturating_sub(1);
+        for (i, row) in self.flat_rows.iter().enumerate() {
+            let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
+            hints.push(px(row_step(row, ui) + bottom));
+        }
+        hints
+    }
+
     fn sync_list(
         &mut self,
         resized: bool,
@@ -1418,7 +1457,6 @@ impl StartContents {
                 .map(|(_, r)| r)
         });
         self.flat_rows = next_rows;
-        let total = 1 + self.flat_rows.len();
         let restored_top = self.list_initialized.then(|| self.list.logical_scroll_top());
         let next_h_rows = project_start_rows(&self.flat_rows, true);
         let can_splice = self.list_initialized && self.last_had_library == Some(library);
@@ -1426,54 +1464,16 @@ impl StartContents {
             self.smooth.cancel();
         }
         let anchors: Vec<usize> = fold_started_anchor.into_iter().collect();
-        let recent_len = self.recent_shown.len();
-        let flat_rows_ref = &self.flat_rows;
-        let rebuilt = self.hierarchy.sync_variable_list(
+        let splice = self.hierarchy.sync_variable_list(
             &mut self.list,
             Some(&self.scrollbar),
             next_h_rows,
-            || {
-                let recent_h = if recent_len == 0 {
-                    space::S0
-                } else {
-                    css::SECTION_GAP + ui.row_h + (recent_len as f32) * (ui.row_h + css::LIST_GAP)
-                };
-                let brand_h = ui.brand_title_lh.max(ui.control_h);
-                let slot0_h = if library {
-                    css::LIB_TOP
-                        + brand_h
-                        + css::SECTION_GAP
-                        + ui.lib_action_h
-                        + recent_h
-                        + css::SECTION_GAP
-                        + ui.sm.line_height
-                        + css::CONTENTS_HEAD_GAP
-                } else {
-                    css::TOP
-                        + brand_h
-                        + css::BRAND_SUBTITLE_GAP
-                        + ui.md.line_height
-                        + css::SECTION_GAP
-                        + (ui.control_h * 4.0)
-                        + (css::LIST_GAP * 3.0)
-                        + recent_h
-                        + css::SECTION_GAP
-                };
-                let mut hints = Vec::with_capacity(total);
-                hints.push(px(slot0_h));
-                let last_ix = flat_rows_ref.len().saturating_sub(1);
-                for (i, row) in flat_rows_ref.iter().enumerate() {
-                    let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
-                    hints.push(px(row_step(row, ui) + bottom));
-                }
-                hints
-            },
             can_splice,
             resized,
             restored_top,
             &anchors,
         );
-        if rebuilt {
+        if splice.is_none() {
             self.smooth.cancel();
             self.smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(
                 self.list.clone(),
@@ -1812,8 +1812,8 @@ impl Render for StartContents {
         }
         let count = self.list.item_count();
         for r in step.remeasure {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
+            let lo = r.start.0.min(count);
+            let hi = r.end.0.min(count);
             if lo < hi {
                 self.list.remeasure_items(lo..hi);
             }
@@ -1850,6 +1850,7 @@ impl Render for StartContents {
         let p = crate::theme::palette();
         let entity = cx.entity();
         let list_entity = entity.clone();
+        let heights = entity.clone();
         let weak = entity.downgrade();
         let shell_weak = self.shell_weak.clone();
         let recent = self.recent_shown.clone();
@@ -1900,6 +1901,17 @@ impl Render for StartContents {
                 #[cfg(not(feature = "shot"))]
                 d
             })
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let page = heights.read(cx);
+                        page.list.sync_item_height_hints(bounds.size.width, false, || page.row_heights(ui));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 list(self.list.clone(), move |ix, _, cx| {
                     let sc = list_entity.read(cx);
@@ -3643,6 +3655,8 @@ mod tests {
         let state = |vcx: &mut gpui::VisualTestContext| {
             vcx.update(|_, cx| {
                 let s = sc.read(cx);
+                assert!(!s.list.is_item_measured(290));
+                assert_eq!(s.list.idle_unmeasured(), 0);
                 let far = s.list.item_span(290).expect("an estimate for every row").1;
                 (s.nav_size, s.list.logical_scroll_top(), f32::from(far))
             })

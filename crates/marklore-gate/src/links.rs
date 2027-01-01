@@ -1835,9 +1835,7 @@ impl Editor {
             return false;
         }
         match &req.asker {
-            RevealAsker::Caret => {
-                !self.dragging && self.zoom_pin.is_none() && !self.has_pending_pin()
-            }
+            RevealAsker::Caret => !self.dragging && self.zoom_pin.is_none(),
             RevealAsker::Find { scan_gen, match_index } => self.find.as_ref().is_some_and(|f| {
                 f.source.is_none()
                     && !f.invalid_regex

@@ -95,20 +95,20 @@ impl Editor {
         }
         let actual_folded = self.doc.fold(fold_path).is_some_and(|f| f.folded);
         let owner = cx.entity_id();
-        if actual_folded != was_folded {
+        if actual_folded != was_folded && let Some(item_ix) = self.block_to_list_item(fold_path.block) {
             let viewport_h = self
                 .viewport_h
                 .max(f32::from(self.list.viewport_bounds().size.height))
                 .max(crate::motion::FOLD_SHORT_PX);
-            crate::motion::fold_set_anchor(owner, fold_path.block);
+            crate::motion::fold_set_anchor(owner, item_ix);
             crate::motion::fold_start(
                 owner,
                 self.doc_rev(),
                 self.modes.mode as u8,
                 crate::motion::FoldKey::Details(fold_path.clone()),
                 !actual_folded,
-                fold_path.block,
-                fold_path.block..fold_path.block + 1,
+                item_ix,
+                item_ix..item_ix + 1,
                 0.0,
                 None,
                 viewport_h,
@@ -359,14 +359,10 @@ impl Editor {
             adjust(&mut a);
             self.anchor = self.sanitize_anchor_cached(a);
         }
-        if delta != 0 {
-            let new_span = (old_hi as isize - lo as isize + delta).max(0) as usize;
-            self.list.splice(lo..old_hi.min(self.list.item_count()), new_span);
-        } else if lo < self.list.item_count() {
-            self.note_height_row(lo, false);
-        }
+        let new_hi = old_hi.saturating_add_signed(delta);
+        self.sync_list_after_doc_edit(lo, old_hi, new_hi);
         self.active = None;
-        self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc.edit_rev());
+        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc.edit_rev());
         self.sync_heights_for_ref_defs();
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();

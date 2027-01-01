@@ -514,7 +514,10 @@ impl Editor {
     /// Puts `doc` in place of the whole note and gives the old one back. Which image is which is
     /// known only from their source then, so the picked one stays picked only when nothing else
     /// in either text reads like it: a twin may have come to its place.
-    pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
+    pub(crate) fn replace_doc_preserving_heights(
+        &mut self,
+        doc: marklore_core::Document,
+    ) -> marklore_core::Document {
         let old = self.doc.replace(doc, true);
         self.drop_stray_gap();
         if let Some((_, source, _)) = &self.img_edit.selected_id
@@ -523,6 +526,12 @@ impl Editor {
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
         }
+        old
+    }
+
+    pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
+        let old = self.replace_doc_preserving_heights(doc);
+        self.reset_document_heights();
         old
     }
 

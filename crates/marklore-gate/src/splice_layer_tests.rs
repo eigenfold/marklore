@@ -12,8 +12,6 @@ mod suite {
         AppContext as _, Bounds, Entity, Modifiers, MouseButton, VisualTestContext, Window, point,
         px, size,
     };
-    #[cfg(feature = "shot")]
-    use marklore_core::edit::TextPath;
 
     #[cfg(feature = "shot")]
     use crate::editor::Editor;
@@ -220,14 +218,8 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
-    fn arm_peek_details_fold(peek: &Entity<NotePeek>, vcx: &mut VisualTestContext) {
-        vcx.update(|_, cx| {
-            cx.set_reduce_motion(false);
-            peek.update(cx, |pk, cx| pk.toggle_details(&TextPath::top(1), true, cx));
-        });
-        // Frame 1: `FoldAnim` moves Pending(None) -> Pending(Some(seq1)),
-        // `FoldClip::prepaint` seeds `natural_h`, and `ArrivalView` records
-        // `loaded.list.version` in its `OffsetReads`.
+    fn settle_frame(vcx: &mut VisualTestContext) {
+        // The next frame starts with a clean `Shell`, whose last picture can be copied.
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
     }
@@ -301,7 +293,7 @@ mod suite {
         });
         vcx.run_until_parked();
 
-        arm_peek_details_fold(&peek, vcx);
+        settle_frame(vcx);
 
         // Speculative rollback frame: moving focus from `ed.focus` to
         // `card_focus` marks `Editor` and `NotePeekCardView` dirty while
@@ -309,6 +301,7 @@ mod suite {
         // `offset_reader` of `loaded.list.version`).
         vcx.update(|w, cx| {
             let card_focus = peek.read(cx).card_focus_handle().clone();
+            peek.update(cx, |pk, cx| pk.change_list_in_next_render(cx));
             w.focus(&card_focus, cx);
             let sh0 = shell_render_count();
             let ed0 = editor_render_count();
@@ -505,7 +498,7 @@ mod suite {
         });
         vcx.run_until_parked();
 
-        arm_peek_details_fold(&peek, vcx);
+        settle_frame(vcx);
 
         // Insert 5 lines at SourceView's visible top (changes `item_count` and
         // notifies only `SourceView`, leaving `Editor` and `Shell` unnotified).
@@ -523,6 +516,7 @@ mod suite {
                 )
             }));
             let card_focus = peek.read(cx).card_focus_handle().clone();
+            peek.update(cx, |pk, cx| pk.change_list_in_next_render(cx));
             w.focus(&card_focus, cx);
 
             let sh0 = shell_render_count();
@@ -632,10 +626,11 @@ mod suite {
             });
             vcx.run_until_parked();
 
-            arm_peek_details_fold(&peek, vcx);
+            settle_frame(vcx);
 
             vcx.update(|w, cx| {
                 let card_focus = peek.read(cx).card_focus_handle().clone();
+                peek.update(cx, |pk, cx| pk.change_list_in_next_render(cx));
                 w.focus(&card_focus, cx);
                 let sh0 = shell_render_count();
                 let ov0 = outline_render_count();
@@ -762,12 +757,13 @@ mod suite {
             });
             vcx.run_until_parked();
 
-            arm_peek_details_fold(&peek, vcx);
+            settle_frame(vcx);
 
             vcx.update(|w, cx| {
                 let strip_view = shell.read(cx).tab_ext.strip_view.clone();
                 strip_view.update(cx, |_, cx| cx.notify());
                 let card_focus = peek.read(cx).card_focus_handle().clone();
+                peek.update(cx, |pk, cx| pk.change_list_in_next_render(cx));
                 w.focus(&card_focus, cx);
 
                 let sh0 = shell_render_count();

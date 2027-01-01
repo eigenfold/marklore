@@ -227,15 +227,30 @@ gpui-fast crates goes with them.
   the two agree however many items there are);
   idle measurement walks `fast_unrendered.0` up to `IDLE_HINT_REFINE_LIMIT`
   (256) items so small hinted lists still refine to exact layout heights while
-  larger lists only idle-measure items with unknown height (`unknown_count`),
-  and width changes preserve `size_hint` when idle measurement is enabled.
+  larger lists only idle-measure items with unknown height (`unknown_count`).
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::remeasure_item_as`, which has one item measured again and takes
   it to be as tall as the caller says until then, without a walk over the
   others, `ListState::remeasure_with_height_hints`, which replaces all height
-  hints without splicing structure (preserving scroll anchors, `held`, and
-  `pending_reveal`; a width change keeps hints when no item is measured yet),
-  and `ListState::scroll_to_reveal_measured_item`, which
+  hints without splicing structure. It preserves scroll anchors, `held` and
+  `pending_reveal` and records the item layout width `for_width` the hints
+  match. Before layout, `ListState::sync_item_height_hints` replaces hints on
+  request or at a different item width, filling only gaps after a splice at
+  the same width. Initial hints without a width bind on first layout. Normally
+  a width change discards hints for any other width, including in idle lists.
+  Two paths retain old heights temporarily:
+  - During live resize after first layout, width invalidation waits until the
+    first prepaint after release, even if the width changed back. That pass
+    checks the final width and invalidates measurements.
+  - A list already measuring all items (`Measure(true)`) keeps old sizes as
+    provisional estimates, scaled after visible items are measured. Deferred
+    passes replace them with measurements at the new width. Another resize
+    restarts the pass, and a full remeasurement supersedes it.
+
+  `StateInner::remeasured` preserves unfinished
+  scroll requests (`Above`, `Reveal`, `pending_end` and provisional anchors).
+  The list also provides `ListState::is_item_measured` (`test-support` only), and
+  `ListState::scroll_to_reveal_measured_item`, which
   leaves a reveal to the next prepaint (`reveal_measured`), so that the item is
   placed from measured heights. `resolve_pending_reveal` no longer moves the
   list when the item is fully visible already, and places an item taller than

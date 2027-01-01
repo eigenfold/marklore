@@ -325,15 +325,27 @@ fn open_pages_and_table<'a>(
     rows: usize,
     mode: crate::modes::Mode,
 ) -> (gpui::Entity<crate::editor::Editor>, &'a mut gpui::VisualTestContext) {
+    let mut body = String::from("| Key | Value |\n| --- | --- |\n");
+    for r in 1..=rows {
+        body.push_str(&format!("| {r:04} | row-{r:04} |\n"));
+    }
+    open_pages_with_body(cx, pages, &body, mode)
+}
+
+#[cfg(feature = "shot")]
+fn open_pages_with_body<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    pages: &[String],
+    body: &str,
+    mode: crate::modes::Mode,
+) -> (gpui::Entity<crate::editor::Editor>, &'a mut gpui::VisualTestContext) {
     let folder = PathBuf::from("Folder");
     let mut src = String::from("# Folder\n\n");
     for page in pages {
         src.push_str(&format!("- [Page {page}]({page})\n"));
     }
-    src.push_str("\n| Key | Value |\n| --- | --- |\n");
-    for r in 1..=rows {
-        src.push_str(&format!("| {r:04} | row-{r:04} |\n"));
-    }
+    src.push('\n');
+    src.push_str(body);
     let children = pages_in_folder(pages);
     cx.update(|cx| cx.set_reduce_motion(true));
     let (ed, vcx) = cx.add_window_view(move |_, cx| {
@@ -354,6 +366,111 @@ fn open_pages_and_table<'a>(
     vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
     vcx.run_until_parked();
     (ed, vcx)
+}
+
+#[cfg(feature = "shot")]
+#[test]
+fn fold_motion_invalidates_the_list_row_after_the_pages_only_once() {
+    let pages: Vec<String> = (1..=100).map(|n| format!("p{n}.md")).collect();
+    let body = "<details>\n<summary>More</summary>\n\nFirst.\n\nSecond.\n\nThird.\n\n</details>\n\nTail.\n";
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_with_body(&mut cx, &pages, body, crate::modes::Mode::Read);
+    let path = marklore_core::edit::TextPath::top(2);
+    let (list, row) = vcx.update(|w, cx| {
+        w.activate_window();
+        cx.set_reduce_motion(false);
+        ed.update(cx, |e, cx| {
+            let row = e.block_to_list_item(2).unwrap();
+            assert!(row > e.doc.blocks.len());
+            e.list.pause_idle_measure(true);
+            e.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.0) });
+            cx.notify();
+            (e.list.clone(), row)
+        })
+    });
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    let closed = list.bounds_for_item(row).expect("fold visible").size.height;
+    vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_fold(&path, cx)));
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    let (moving, settle, _) = motion::fold_rows(ed.entity_id(), &FoldKey::Details(path)).expect("opening");
+    assert_eq!((moving, settle), (row, row..row + 1));
+    assert!(list.is_item_measured(row) && list.is_item_measured(row - 1));
+    // Stop an active animation on the next frame after its original
+    // document update has been consumed. Only the settle range is left.
+    vcx.update(|w, cx| {
+        cx.set_reduce_motion(true);
+        ed.update(cx, |e, cx| {
+            assert!(!e.has_pending_height_updates());
+            e.list.scroll_to(ListOffset::default());
+            cx.notify();
+        });
+        w.simulate_next_frame(cx);
+    });
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(!motion::fold_has_active(ed.entity_id()));
+    assert!(!list.laid_out_item_range().contains(&row));
+    assert!(!list.is_item_measured(row) && list.is_item_measured(row - 1));
+    vcx.update(|_, cx| ed.update(cx, |e, cx| {
+        e.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.0) });
+        cx.notify();
+    }));
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(list.bounds_for_item(row).unwrap().size.height > closed + px(40.0));
+}
+
+#[cfg(feature = "shot")]
+#[test]
+fn prose_edit_waits_for_index_rows_before_remeasurement() {
+    let pages: Vec<String> = (1..=3).map(|n| format!("p{n}.md")).collect();
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_with_body(&mut cx, &pages, "Short.\n\nTail.\n", crate::modes::Mode::Edit);
+    let (list, row, before) = vcx.update(|w, cx| {
+        w.activate_window();
+        ed.update(cx, |e, cx| {
+            let row = e.block_to_list_item(2).unwrap();
+            let before = e.list.bounds_for_item(row).unwrap().size.height;
+            assert!(row > 2 && e.list.is_item_measured(row - 1));
+            let longer = marklore_core::Document::open(&"word ".repeat(120));
+            e.doc.mutate(|d| d.blocks[2].block = longer.blocks[0].block.clone());
+            e.bump_rev();
+            e.blocks_edited(2, 3, 3);
+            assert!(e.list.is_item_measured(row), "edit must only queue the range");
+            let view = e.list.viewport_bounds();
+            e.flush_height_updates(f32::from(view.size.width), f32::from(view.size.height));
+            assert!(!e.list.is_item_measured(row) && e.list.is_item_measured(row - 1));
+            assert!(!e.has_pending_height_updates());
+            cx.notify();
+            (e.list.clone(), row, before)
+        })
+    });
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(list.bounds_for_item(row).unwrap().size.height > before + px(40.0));
+}
+
+#[cfg(feature = "shot")]
+#[test]
+fn a_list_range_remeasures_only_the_table_after_the_pages() {
+    let pages: Vec<String> = (1..=3).map(|n| format!("p{n}.md")).collect();
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_and_table(&mut cx, &pages, 100, crate::modes::Mode::Read);
+    vcx.update(|w, cx| {
+        w.activate_window();
+        ed.update(cx, |_, cx| cx.notify());
+        w.draw(cx).clear(cx);
+        let (row, height) = ed.update(cx, |e, cx| {
+            let row = e.block_to_list_item(2).expect("table row after the pages");
+            assert!(row > 2 && e.list.is_item_measured(row));
+            let height = e.list.bounds_for_item(row).unwrap().size.height;
+            assert!(e.list.is_item_measured(row - 1));
+            e.note_list_row_range(motion::ListRow(row)..motion::ListRow(row + 1));
+            e.flush_height_updates(1000.0, 700.0);
+            assert!(!e.list.is_item_measured(row) && e.list.is_item_measured(row - 1));
+            cx.notify();
+            (row, height)
+        });
+        w.draw(cx).clear(cx);
+        assert_eq!(ed.read(cx).list.bounds_for_item(row).unwrap().size.height, height);
+    });
 }
 
 #[cfg(feature = "shot")]

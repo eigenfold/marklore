@@ -494,13 +494,13 @@ impl Editor {
             matches!(self.prop_card.editing, Some(PropEdit::Add { .. })).then_some(PropEdit::First);
         self.modes.folds.changed();
         self.undo.close();
+        self.note_edited_heights(0, 1, usize::from(alone));
         if let Some(ix) = self.index_view.as_mut() {
             ix.mark_dirty();
         } else {
             if !alone {
                 self.list.splice(0..1, 0);
             }
-            self.note_height_row(0, false);
             self.sync_prop_card_leading_h1();
         }
         self.finish_frontmatter_mutation(cx);
@@ -528,6 +528,7 @@ impl Editor {
         self.undo.close();
 
         self.prop_card.unfolded = true;
+        self.note_edited_heights(0, 0, 1);
         if let Some(ix) = self.index_view.as_mut() {
             ix.mark_dirty();
             if let Some(target_item) = ix.block_to_first_item.first().copied() {
@@ -535,9 +536,6 @@ impl Editor {
             }
         } else {
             self.list.splice(0..0, 1);
-            if self.list.item_count() > 1 {
-                self.note_height_row(1, false);
-            }
             self.sync_prop_card_leading_h1();
             self.list.scroll_to_reveal_item(0);
         }

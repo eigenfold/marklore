@@ -395,15 +395,15 @@ impl HierarchyList {
         list: &mut ListState,
         scrollbar: Option<&Scrollbar>,
         next_rows: Vec<HierarchyRow>,
-        make_hints: impl FnOnce() -> Vec<Pixels>,
         can_splice: bool,
         resized: bool,
         restored_top: Option<ListOffset>,
         fold_anchors: &[usize],
-    ) -> bool {
+    ) -> Option<(usize, usize, usize)> {
         let prev = std::mem::replace(&mut self.rows, Self::from_rows(next_rows).rows);
         let total = self.rows.len();
-        let rebuilt = if can_splice {
+        // Retained rows follow this exact splice. A fresh list retains none.
+        let splice = if can_splice {
             if resized {
                 if let Some(sb) = scrollbar {
                     sb.cancel(list);
@@ -426,9 +426,6 @@ impl HierarchyList {
                 }
                 list.splice(lo..old_hi, new_hi - lo);
             }
-            if changed || resized {
-                scrollbar::set_item_height_hints(list, make_hints());
-            }
             // A resized list measures every row again as it is.
             if !resized {
                 let (rm_lo, rm_hi) = (lo.saturating_sub(1), new_hi.max(lo).min(total));
@@ -439,15 +436,12 @@ impl HierarchyList {
                     list.remeasure_items(a..(a + 1));
                 }
             }
-            false
+            Some((lo, old_hi, new_hi))
         } else {
             if let Some(sb) = scrollbar {
                 sb.cancel(list);
             }
-            *list = scrollbar::with_item_height_hints(
-                ListState::new(total, ListAlignment::Top, px(scrollbar::OVERDRAW)).measure_in_idle_frames(),
-                make_hints(),
-            );
+            *list = ListState::new(total, ListAlignment::Top, px(scrollbar::OVERDRAW)).measure_in_idle_frames();
             if let Some(mut top) = restored_top
                 && total > 0
                 && (top.item_ix > 0 || f32::from(top.offset_in_item) > 0.0)
@@ -457,10 +451,10 @@ impl HierarchyList {
                 }
                 list.scroll_to(top);
             }
-            true
+            None
         };
         self.backing = HierarchyBacking::Variable(list.clone());
-        rebuilt
+        splice
     }
 
     pub(crate) fn mount_fixed(

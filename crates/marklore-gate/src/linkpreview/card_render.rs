@@ -279,8 +279,6 @@ impl NotePeek {
             self.zoom_buttons.borrow_mut().clear();
             self.header_buttons.borrow_mut().clear();
         }
-        let body_h = super::folds::card_body_height(card_h);
-        self.card_viewport_h.set(body_h);
 
         let card_focused = self.card_focus.is_focused(window);
         let mut base_style = self.style.clone();
@@ -315,14 +313,12 @@ impl NotePeek {
             let img_store = self.images.clone();
             let lib_root = self.library_root.clone();
             let pad_x = space::S6;
-            let inner_w = px(super::folds::card_inner_width(card_w));
             let is_resizing_drag = matches!(
                 self.drag.as_ref().map(|d| d.kind),
                 Some(super::float_win::DragKind::Resize(_))
             );
-            if !is_resizing_drag || self.resize_flush_due.replace(false) {
-                self.flush_loaded_heights(f32::from(inner_w), body_h);
-            }
+            let flush_due = !is_resizing_drag || self.resize_flush_due.replace(false);
+            loaded.list.set_live_resize(!flush_due);
             let is_footnote_preview = loaded.is_footnote_preview;
             let footnote_preview_num = loaded.footnote_preview_num;
             let show_footnotes = !is_footnote_preview && !footnotes.is_empty();
@@ -330,6 +326,9 @@ impl NotePeek {
             let preview_list = loaded.list.clone();
             let peek_scroll = peek_weak.clone();
             let peek_flats = peek_weak.clone();
+            let peek_flush = peek_weak.clone();
+            let metrics = Rc::new(Cell::new((px(super::folds::card_inner_width(card_w)), self.card_viewport_h.get())));
+            let laid_out = metrics.clone();
             let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
                 if let Some(ent) = peek_scroll.upgrade() {
                     ent.update(cx, |pk, _| {
@@ -351,7 +350,28 @@ impl NotePeek {
                 .size_full()
                 .text_size(base_style.size)
                 .child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            let list_w = f32::from(bounds.size.width);
+                            let inner_w = super::folds::card_inner_width(list_w);
+                            let body_h = f32::from(bounds.size.height);
+                            laid_out.set((px(inner_w), body_h));
+                            if let Some(ent) = peek_flush.upgrade() {
+                                let peek = ent.read(cx);
+                                peek.card_viewport_h.set(body_h);
+                                if flush_due {
+                                    peek.flush_loaded_heights(list_w, inner_w, body_h);
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
                     list(loaded.list.clone(), move |ix, window, _cx| {
+                        let (inner_w, body_h) = metrics.get();
                         #[cfg(test)]
                         super::arrival::worked::ROWS.with(|n| n.set(n.get() + 1));
                         let Some(entry) = doc.blocks.get(ix) else {

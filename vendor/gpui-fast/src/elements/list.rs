@@ -96,6 +96,10 @@ pub(crate) struct StateInner {
     pub(crate) last_laid_out_range: Range<usize>,
     /// marklore: index range of items held by the list's layer (visible + overscan).
     pub(crate) last_retained_range: Range<usize>,
+    /// marklore: the item layout width for which the current unmeasured height
+    /// hints were supplied by `remeasure_with_height_hints`; `None` once cleared
+    /// by reset, remeasure, or a mismatched width change.
+    height_hints_width: Option<Pixels>,
     /// marklore: see `ListState::own_wheel`.
     wheel_owner: crate::fast::page_wheel::WheelOwner,
 }
@@ -422,6 +426,7 @@ impl ListState {
             content_gen: 0,
             last_laid_out_range: 0..0,
             last_retained_range: 0..0,
+            height_hints_width: None,
             wheel_owner: crate::fast::page_wheel::WheelOwner::default(),
         })))
     }
@@ -489,6 +494,29 @@ impl ListState {
         self.apply_item_height_hints(heights);
     }
 
+    /// marklore: supply hints before laying out rows at their actual width.
+    /// A splice at the same width needs only its gaps filled. Return whether
+    /// all measurements were replaced.
+    pub fn sync_item_height_hints(
+        &self,
+        item_width: Pixels,
+        refresh: bool,
+        heights: impl FnOnce() -> Vec<Pixels>,
+    ) -> bool {
+        let (replace, gaps) = {
+            let mut state = self.0.borrow_mut();
+            let deferred = state.fast_measure.live_resize && state.last_layout_bounds.is_some();
+            let changed = !state.bind_initial_hints(item_width) || state.fast_measure.live_resize_dirty;
+            (refresh || (changed && !deferred), state.items.summary().has_unknown_height)
+        };
+        if replace {
+            self.remeasure_with_height_hints(Some(item_width), heights());
+        } else if gaps {
+            self.set_item_height_hints(heights());
+        }
+        replace
+    }
+
     /// Reset this instantiation of the list state.
     ///
     /// Note that this will cause scroll events to be dropped until the next paint.
@@ -520,6 +548,7 @@ impl ListState {
         state.fast_measure.idle_settled = None;
         state.fast_measure.idle_lookahead_settled = None;
         state.fast_measure.live_resize_dirty = false;
+        state.height_hints_width = None;
         state.last_laid_out_range = 0..0;
         state.last_retained_range = 0..0;
         state.set_scroll_anchor(None, crate::fast::layers::lists::Scroll::Jump);
@@ -599,8 +628,13 @@ impl ListState {
 
     /// marklore: marks every item as needing remeasurement and replaces each
     /// item's height hint with the next item from `heights` (or clears it when
-    /// `heights` ends), preserving scroll anchors, held place and pending reveal.
-    pub fn remeasure_with_height_hints(&self, heights: impl IntoIterator<Item = Pixels>) {
+    /// `heights` ends), recording `for_width` as the item layout width those
+    /// hints match, while preserving scroll anchors, held place and pending reveal.
+    pub fn remeasure_with_height_hints(
+        &self,
+        for_width: Option<Pixels>,
+        heights: impl IntoIterator<Item = Pixels>,
+    ) {
         let count = self.item_count();
         let range = 0..count;
         let state = &mut *self.0.borrow_mut();
@@ -624,6 +658,7 @@ impl ListState {
             (),
         );
         state.items = new_items;
+        state.height_hints_width = for_width;
         state.measuring_behavior.reset();
         state.fast_measure.idle_next = None;
         state.fast_measure.idle_settled = None;
@@ -634,6 +669,10 @@ impl ListState {
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.content_gen = state.content_gen.wrapping_add(1);
+        // Invalidating individual rows does not change the layout of the others.
+        if matches!(mode, ScrollAnchorMode::Proportional) {
+            state.height_hints_width = None;
+        }
 
         state.scroll_anchor = state
             .scroll_anchor
@@ -1024,6 +1063,15 @@ impl ListState {
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.follow_state.stop_following();
         crate::fast::list_measure::reveal_measured(state, ix);
+    }
+
+    /// marklore (`test-support` only): whether item `ix` currently holds a
+    /// measured height rather than an unmeasured estimate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_item_measured(&self, ix: usize) -> bool {
+        let state = self.0.borrow();
+        let (_, _, item) = state.items.find::<Count, _>((), &Count(ix), Bias::Right);
+        matches!(item, Some(ListItem::Measured { .. }))
     }
 
     /// Get the bounds for the given item in window coordinates, if it's
@@ -1428,6 +1476,14 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    /// Bind a seed only on first layout. Later, a missing width cannot vouch for hints.
+    fn bind_initial_hints(&mut self, item_width: Pixels) -> bool {
+        if self.last_layout_bounds.is_none() && self.height_hints_width.is_none() {
+            self.height_hints_width = Some(item_width);
+        }
+        self.height_hints_width == Some(item_width)
+    }
+
     pub(crate) fn item_fraction(
         &self,
         pos: ListOffset,
@@ -1499,19 +1555,20 @@ impl StateInner {
         if !range.contains(&anchor.position.item_ix) {
             return anchor;
         }
+        if anchor.provisional || anchor.pending_end {
+            return anchor;
+        }
         let anchor = self.settled(anchor);
-        let pending = match (mode, anchor.pending) {
-            (
-                ScrollAnchorMode::Absolute,
-                Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)),
-            ) => anchor.pending,
-            (ScrollAnchorMode::Absolute, _) => {
-                Some(PendingScroll::Absolute(anchor.position.offset_in_item))
-            }
-            (ScrollAnchorMode::Proportional, _) => self
+        // Above and Reveal describe distances still to travel, even when
+        // the item the request starts at is already measured.
+        if anchor.pending.is_some() {
+            return anchor;
+        }
+        let pending = match mode {
+            ScrollAnchorMode::Absolute => Some(PendingScroll::Absolute(anchor.position.offset_in_item)),
+            ScrollAnchorMode::Proportional => self
                 .item_fraction(anchor.position, true, None)
-                .map(PendingScroll::Proportional)
-                .or(anchor.pending),
+                .map(PendingScroll::Proportional),
         };
         ScrollAnchor { pending, ..anchor }
     }
@@ -2494,31 +2551,40 @@ impl Element for List {
         let width_changed = last_item_width.is_none_or(|width| width != new_item_width);
         let deferred_resize_due =
             !state.fast_measure.live_resize && state.fast_measure.live_resize_dirty;
-        if (width_changed || deferred_resize_due)
+        let hints_mismatch = state.height_hints_width.is_some_and(|w| w != new_item_width);
+        if (width_changed || deferred_resize_due || hints_mismatch)
             && !crate::fast::list_measure::skips_width_invalidation(state)
         {
             state.fast_measure.live_resize_dirty = false;
-            if !crate::fast::list_measure::defers_width_change(state) {
-                // marklore: with nothing measured at the old width the hints
-                // were just replaced for the new one, so they stay.
-                let summary = state.items.summary();
-                let keep_hints = last_item_width.is_none()
-                    || state.fast_measure.idle_on
-                    || summary.fast_unrendered.0 == summary.count;
-                let default_hint = crate::fast::list_height_hint::size_hint(state);
-                let new_items = SumTree::from_iter(
-                    state.items.iter().map(|item| ListItem::Unmeasured {
-                        size_hint: if keep_hints {
-                            item.size_hint().or(default_hint)
-                        } else {
-                            default_hint
-                        },
-                        focus_handle: item.focus_handle(),
-                    }),
-                    (),
-                );
+            if crate::fast::list_measure::defers_width_change(state) {
+                // The deferred pass now owns the provisional sizes. A stale
+                // width must not restart it on every subsequent prepaint.
+                state.height_hints_width = None;
+            } else {
+                // A new list can be seeded before its first layout. Once laid out,
+                // neither idle measurement nor an entirely unmeasured list says
+                // anything about the width used to produce the next estimates.
+                let keep_hints = state.bind_initial_hints(new_item_width);
+                state.height_hints_width = keep_hints.then_some(new_item_width);
 
-                state.items = new_items;
+                // A complete replacement at this width already built this tree.
+                let summary = state.items.summary();
+                if !keep_hints || summary.has_unknown_height || summary.fast_unrendered.0 != summary.count {
+                    let default_hint = crate::fast::list_height_hint::size_hint(state);
+                    let new_items = SumTree::from_iter(
+                        state.items.iter().map(|item| ListItem::Unmeasured {
+                            size_hint: if keep_hints {
+                                item.size_hint().or(default_hint)
+                            } else {
+                                default_hint
+                            },
+                            focus_handle: item.focus_handle(),
+                        }),
+                        (),
+                    );
+
+                    state.items = new_items;
+                }
                 state.measuring_behavior.reset();
                 state.fast_measure.idle_next = None;
                 state.fast_measure.idle_settled = None;

@@ -13,13 +13,13 @@ use super::{NotePeek, PreviewLoaded};
 use crate::motion::{self, FoldKey};
 use crate::shell_style::space;
 
-pub(super) fn card_inner_width(card_w: f32) -> f32 {
-    (card_w - space::S6 * 2.0).max(160.0)
+#[cfg(all(test, feature = "shot"))]
+thread_local! {
+    static REMEASURE_IN_RENDER: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn card_body_height(card_h: f32) -> f32 {
-    let ui = crate::shell_style::ui_scale();
-    (card_h - ui.card_header_h - ui.peek_footer_h).max(0.0)
+pub(super) fn card_inner_width(card_w: f32) -> f32 {
+    (card_w - space::S6 * 2.0).max(160.0)
 }
 
 /// Pending height-estimate updates collected for a preview card and flushed
@@ -27,7 +27,8 @@ pub(super) fn card_body_height(card_h: f32) -> f32 {
 #[derive(Default)]
 pub(super) struct PreviewHeightDirty {
     all: bool,
-    viewport_h: bool,
+    // A loaded document is immutable. Build this index once, on the first height change.
+    diagrams: Option<Vec<usize>>,
     rows: Vec<usize>,
 }
 
@@ -83,24 +84,19 @@ impl NotePeek {
     }
 
     /// Flushes all pending row-height updates for the card in one pass using its
-    /// actual laid-out `(inner_w, body_h)`.
-    pub(super) fn flush_loaded_heights(&self, inner_w: f32, body_h: f32) {
+    /// actual laid-out `(list_w, inner_w, body_h)`.
+    pub(super) fn flush_loaded_heights(&self, list_w: f32, inner_w: f32, body_h: f32) {
         let Some(loaded) = &self.loaded else {
             return;
         };
-        let (mut all, mut vp_h_dirty, mut rows) = {
-            let mut dirty = loaded.height_dirty.borrow_mut();
-            (
-                std::mem::take(&mut dirty.all),
-                std::mem::take(&mut dirty.viewport_h),
-                std::mem::take(&mut dirty.rows),
-            )
-        };
-        if (loaded.estimated_inner_w.get() - inner_w).abs() > 0.5 {
-            all = true;
-        } else if (loaded.estimated_viewport_h.get() - body_h).abs() > 0.5 {
-            vp_h_dirty = true;
+        let len = loaded.doc.blocks.len();
+        if loaded.list.item_count() != len {
+            return;
         }
+        let (all, mut rows) = {
+            let mut dirty = loaded.height_dirty.borrow_mut();
+            (std::mem::take(&mut dirty.all), std::mem::take(&mut dirty.rows))
+        };
         let prev_lv = loaded.last_estimated_visible.replace(loaded.last_visible);
         if prev_lv != loaded.last_visible {
             if let Some(prev) = prev_lv {
@@ -110,30 +106,29 @@ impl NotePeek {
                 rows.push(cur);
             }
         }
-        if !all && !vp_h_dirty && rows.is_empty() {
+        if len == 0 {
             return;
         }
-        let len = loaded.doc.blocks.len();
-        if len == 0 || loaded.list.item_count() != len {
-            return;
-        }
-        if all {
-            let hints = self.loaded_heights(loaded, 0..len, inner_w, body_h);
+        let refresh = all || loaded.estimated_inner_w.get() != inner_w;
+        if loaded.list.sync_item_height_hints(px(list_w), refresh, || {
+            self.loaded_heights(loaded, 0..len, inner_w, body_h)
+        }) {
             loaded.estimated_inner_w.set(inner_w);
             loaded.estimated_viewport_h.set(body_h);
-            crate::scrollbar::replace_item_height_hints(&loaded.list, hints);
             return;
         }
-        if vp_h_dirty {
+        if (loaded.estimated_viewport_h.get() - body_h).abs() > 0.5 {
             loaded.estimated_viewport_h.set(body_h);
             if let Some(lv) = loaded.last_visible {
                 rows.push(lv);
             }
-            for (ix, entry) in loaded.doc.blocks.iter().enumerate() {
-                if crate::sections::block_has_diagram(&entry.block) {
-                    rows.push(ix);
-                }
-            }
+            let mut dirty = loaded.height_dirty.borrow_mut();
+            let diagrams = dirty.diagrams.get_or_insert_with(|| {
+                loaded.doc.blocks.iter().enumerate().filter_map(|(ix, entry)| {
+                    crate::sections::block_has_diagram(&entry.block).then_some(ix)
+                }).collect()
+            });
+            rows.extend_from_slice(diagrams);
         }
         rows.retain(|&ix| ix < len);
         rows.sort_unstable();
@@ -230,11 +225,26 @@ impl NotePeek {
     /// Before the card is drawn: its moving folds take their height of this frame.
     pub(super) fn step_folds(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(loaded) = &self.loaded else { return };
+        #[cfg(all(test, feature = "shot"))]
+        if REMEASURE_IN_RENDER.take() {
+            let row = loaded.list.bounds_for_item(0).expect("the card's first row is drawn");
+            loaded.list.remeasure_item_as(0, row.size.height);
+        }
         let top = loaded.list.logical_scroll_top().item_ix;
         let step = motion::fold_step(cx.entity_id(), self.doc_rev, 0, top, window, cx);
-        for block in step.remeasure.into_iter().flatten() {
-            loaded.row_changed(block);
+        for r in step.remeasure {
+            for block in r.start.0..r.end.0 {
+                loaded.row_changed(block);
+            }
         }
+    }
+
+    /// Draws the card again on the next frame and changes its list while the card renders, once:
+    /// a copied `ArrivalView` has then read a version of the list that is no longer the current one.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn change_list_in_next_render(&self, cx: &mut Context<Self>) {
+        REMEASURE_IN_RENDER.set(true);
+        self.card_view.update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn finish_fold_motions(&mut self, save_for_reversal: bool, cx: &mut Context<Self>) {
@@ -243,8 +253,10 @@ impl NotePeek {
             return;
         }
         if let Some(loaded) = &self.loaded {
-            for block in ranges.into_iter().flatten() {
-                loaded.row_changed(block);
+            for r in ranges {
+                for block in r.start.0..r.end.0 {
+                    loaded.row_changed(block);
+                }
             }
         }
         cx.notify();

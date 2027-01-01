@@ -608,16 +608,21 @@ pub(crate) fn set_item_height_hints(
 /// Drops the heights of a list whose rows all get another size, estimates included,
 /// without splicing structure so scroll anchors, held places, and pending reveals stay intact.
 pub(crate) fn forget_heights(list: &ListState) {
-    list.remeasure_with_height_hints(std::iter::empty());
+    list.remeasure_with_height_hints(None, std::iter::empty());
 }
 
 /// Replaces all row height estimates (including the top row) while keeping scroll
-/// anchors, held places, and pending reveals intact.
-pub(crate) fn replace_item_height_hints(list: &ListState, hints: Vec<Pixels>) {
+/// anchors, held places, and pending reveals intact. `item_width` is the list's
+/// content width those estimates were computed for (`None` if unknown).
+pub(crate) fn replace_item_height_hints(
+    list: &ListState,
+    item_width: Option<Pixels>,
+    heights: Vec<Pixels>,
+) {
     if list.item_count() == 0 {
         return;
     }
-    list.remeasure_with_height_hints(hints);
+    list.remeasure_with_height_hints(item_width, heights);
 }
 
 fn scroll_delta_from(
@@ -900,20 +905,194 @@ mod tests {
             ListView { list: state }
         });
         vcx.simulate_resize(size(px(400.0), px(200.0)));
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
+
+        let state = view.read_with(vcx, |v, _| v.list.clone());
+        // The held place is halfway down an unmeasured row. Both its
+        // prefix and the height of the row itself change before the reveal.
+        let held_row = 14;
+        let expected = vcx.update(|w, cx| {
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(20.0); 40]);
+            view.update(cx, |_, cx| cx.notify());
+            w.draw(cx).clear(cx);
+            let vp = state.viewport_bounds();
+            assert!(!state.is_item_measured(held_row));
+            let (y, h) = state.item_span(held_row).unwrap();
+            assert_eq!(h, px(20.0));
+            let before = y - vp.top() + h * 0.5;
+            state.hold_place_at(before);
+            assert!((state.held_offset().unwrap() - before).abs() <= px(1.0));
+            state.scroll_to_reveal_measured_item(30);
+            let mut heights = vec![px(36.0); 40];
+            heights[held_row] = px(42.0);
+            super::replace_item_height_hints(&state, Some(px(400.0)), heights);
+            let expected = px(36.0 * held_row as f32 + 21.0);
+            assert!(expected > before + px(40.0));
+            let held = state.held_offset().expect("held place after replacement");
+            assert!((held - expected).abs() <= px(1.0), "held {held:?}, expected {expected:?}");
+            view.update(cx, |_, cx| cx.notify());
+            w.draw(cx).clear(cx);
+            expected
+        });
+        vcx.update(|_, _| {
+            let held = state.held_offset().expect("held place after drawing");
+            assert!((held - expected).abs() <= px(1.0), "held {held:?}, expected {expected:?}");
+            assert!(!state.is_item_measured(held_row));
+            let vp = state.viewport_bounds();
+            assert!(state.laid_out_item_range().contains(&30));
+            let b30 = state.bounds_for_item(30).expect("pending reveal must survive replacing hints");
+            assert!(
+                b30.top() >= vp.top() - px(0.5) && b30.bottom() <= vp.bottom() + px(0.5),
+                "revealed item 30 must lie inside viewport: item={b30:?} vp={vp:?}"
+            );
+            state.scroll_to_held_place();
+            let top = state.logical_scroll_top();
+            assert_eq!(top.item_ix, held_row);
+            assert!((top.offset_in_item - px(21.0)).abs() <= px(1.0));
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn width_change_keeps_hints_only_for_matching_layout() {
+        use gpui::{Context, IntoElement, ListAlignment, ListState, ParentElement, Render, Styled, Window, canvas, div, list, size};
+
+        struct ListView {
+            list: ListState,
+            width: f32,
+            hints: Option<(f32, f32)>,
+        }
+
+        impl Render for ListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let state = self.list.clone();
+                let hints = self.hints.take();
+                div().size_full().child(div().relative().w(px(self.width)).h_full()
+                    .child(canvas(move |_, _, _| {
+                        if let Some((width, height)) = hints {
+                            super::replace_item_height_hints(&state, Some(px(width)), vec![px(height); 40]);
+                        }
+                    }, |_, _, _, _| {}).absolute().size_full())
+                    .child(list(self.list.clone(), |_, _, _| div().w_full().h(px(30.0)).into_any_element()).size_full()))
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (view, vcx) = cx.add_window_view(|_, _| {
+            let state = ListState::new(40, ListAlignment::Top, px(0.0))
+                .measure_in_idle_frames()
+                .with_item_height_hints(vec![px(20.0); 40]);
+            state.pause_idle_measure(true);
+            ListView { list: state, width: 400.0, hints: None }
+        });
+        vcx.simulate_resize(size(px(400.0), px(200.0)));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
 
         let state = view.read_with(vcx, |v, _| v.list.clone());
         vcx.update(|w, cx| {
-            state.hold_place_at(px(200.0));
-            state.scroll_to_reveal_measured_item(30);
-            super::replace_item_height_hints(&state, vec![px(30.0); 40]);
-            assert!(state.held_offset().is_some(), "replacing hints must keep held place");
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(20.0); 40]);
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        assert_eq!(state.item_span(35).unwrap().1, px(20.0));
+        assert!(!state.is_item_measured(35));
+        // Plain remeasure() leaves all rows unmeasured without matching width: width change must drop hints.
+        view.update(vcx, |view, cx| {
+            state.remeasure();
+            view.width = 300.0;
+            cx.notify();
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, _| {
+            assert!(state.item_span(35).is_none(), "plain remeasure + width change must drop stale hints");
+        });
+
+        // Hints supplied for the exact new width (320) must stay on resize from 300 to 320.
+        view.update(vcx, |view, cx| {
+            view.width = 320.0;
+            view.hints = Some((320.0, 42.0));
+            cx.notify();
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(state.viewport_bounds().size.width, px(320.0));
+        vcx.update(|_, _| {
+            assert!(!state.is_item_measured(35));
+            assert_eq!(state.item_span(35).map(|(_, h)| h), Some(px(42.0)), "matching width hints must stay");
+        });
+
+        vcx.update(|w, cx| {
+            state.scroll_to(gpui::ListOffset { item_ix: 35, offset_in_item: px(0.0) });
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert_eq!(state.bounds_for_item(35).unwrap().size.height, px(30.0));
+            state.scroll_to(gpui::ListOffset::default());
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+
+        // Hints supplied for another width (350) must be dropped on resize to 280.
+        view.update(vcx, |view, cx| {
+            view.width = 280.0;
+            view.hints = Some((350.0, 55.0));
+            cx.notify();
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(state.viewport_bounds().size.width, px(280.0));
+        vcx.update(|_, _| {
+            assert!(state.item_span(35).is_none(), "mismatched width hints must be dropped on width change");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn replace_item_height_hints_preserves_pending_upward_scroll() {
+        use gpui::{Context, IntoElement, ListAlignment, ListOffset, ListState, Render, Styled, Window, div, list, size};
+
+        struct ListView {
+            list: ListState,
+        }
+
+        impl Render for ListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.list.clone(), |_, _, _| div().w_full().h(px(40.0)).into_any_element()).size_full()
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (view, vcx) = cx.add_window_view(|_, _| {
+            let state = ListState::new(40, ListAlignment::Top, px(0.0));
+            ListView { list: state }
+        });
+        vcx.simulate_resize(size(px(400.0), px(200.0)));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
+
+        let state = view.read_with(vcx, |v, _| v.list.clone());
+        vcx.update(|w, cx| {
+            state.reset(40);
+            state.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.update(|w, cx| {
+            // Scroll upward across unmeasured rows above item 20, setting PendingScroll::Above.
+            assert!(state.is_item_measured(20) && !state.is_item_measured(19));
+            state.scroll_by(px(-80.0));
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(40.0); 40]);
             w.refresh();
             w.draw(cx).clear(cx);
         });
         vcx.update(|_, _| {
-            assert!(state.held_offset().is_some(), "held place must survive draw after replacing hints");
-            assert!(state.bounds_for_item(30).is_some(), "pending reveal must survive replacing hints");
+            let top = state.logical_scroll_top();
+            assert_eq!(top, ListOffset { item_ix: 18, offset_in_item: px(0.0) }, "pending upward scroll of 80px must land at item 18, got {top:?}");
         });
     }
 }

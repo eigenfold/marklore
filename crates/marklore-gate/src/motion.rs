@@ -647,9 +647,14 @@ pub(crate) struct FoldFrame {
     pub(crate) viewport_h: f32,
 }
 
+/// A row index in a `ListState` (equals a document block index on normal
+/// notes, and a slot index on index pages).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ListRow(pub(crate) usize);
+
 #[derive(Default)]
 pub(crate) struct FoldStepResult {
-    pub(crate) remeasure: Vec<std::ops::Range<usize>>,
+    pub(crate) remeasure: Vec<std::ops::Range<ListRow>>,
     pub(crate) settled: Vec<FoldKey>,
     pub(crate) scroll_adjust: f32,
     pub(crate) sections_settled: bool,
@@ -666,8 +671,8 @@ enum FoldPhase {
 #[derive(Clone)]
 struct FoldAnim {
     target_expanded: bool,
-    block_ix: usize,
-    settle_range: std::ops::Range<usize>,
+    block_ix: ListRow,
+    settle_range: std::ops::Range<ListRow>,
     collapsed_h: f32,
     viewport_h: f32,
     natural_h: Option<f32>,
@@ -865,8 +870,8 @@ impl OwnerFolds {
             key,
             FoldAnim {
                 target_expanded,
-                block_ix,
-                settle_range,
+                block_ix: ListRow(block_ix),
+                settle_range: ListRow(settle_range.start)..ListRow(settle_range.end),
                 collapsed_h,
                 viewport_h: viewport_h.max(FOLD_SHORT_PX),
                 natural_h,
@@ -882,12 +887,12 @@ impl OwnerFolds {
     }
 
     /// An index fold's row moved to `item_ix` in its rebuilt list.
-    fn retarget(&mut self, key: &FoldKey, item_ix: usize) {
+    fn retarget(&mut self, key: &FoldKey, item_ix: ListRow) {
         if let Some(anim) = self.active.get_mut(key)
             && matches!(key, FoldKey::IndexGroup(_) | FoldKey::IndexUnlisted | FoldKey::Section(_))
         {
             anim.block_ix = item_ix;
-            anim.settle_range = item_ix..item_ix + 1;
+            anim.settle_range = item_ix..ListRow(item_ix.0 + 1);
         }
     }
 
@@ -899,7 +904,7 @@ impl OwnerFolds {
         }
     }
 
-    fn finish_all(&mut self, save_for_reversal: bool) -> (Vec<std::ops::Range<usize>>, bool) {
+    fn finish_all(&mut self, save_for_reversal: bool) -> (Vec<std::ops::Range<ListRow>>, bool) {
         self.anchor_block = None;
         self.just_finished.clear();
         if self.active.is_empty() {
@@ -954,7 +959,7 @@ impl OwnerFolds {
         for (k, anim) in self.active.iter_mut() {
             let prev_h = anim.cur_h;
             let running = anim.step(tick);
-            if let Some(a) = anchor && anim.block_ix >= scroll_top_ix && anim.block_ix < a {
+            if let Some(a) = anchor && anim.block_ix.0 >= scroll_top_ix && anim.block_ix.0 < a {
                 out.scroll_adjust += anim.cur_h - prev_h;
             }
             if matches!(anim.phase, FoldPhase::Done) {
@@ -964,7 +969,7 @@ impl OwnerFolds {
                 out.remeasure.push(anim.settle_range.clone());
                 done_keys.push(k.clone());
             } else if running {
-                out.remeasure.push(anim.block_ix..anim.block_ix + 1);
+                out.remeasure.push(anim.block_ix..ListRow(anim.block_ix.0 + 1));
             }
         }
         for k in done_keys {
@@ -1036,7 +1041,7 @@ pub(crate) fn fold_start(
 /// Moves a running index fold (a group, the unlisted tray or a section on an
 /// index page) to its row's place in the rebuilt list (rows above it can come
 /// and go while it moves).
-pub(crate) fn fold_retarget(owner: EntityId, key: &FoldKey, item_ix: usize) {
+pub(crate) fn fold_retarget(owner: EntityId, key: &FoldKey, item_ix: ListRow) {
     FOLD_MOTIONS.with(|m| {
         if let Some(o) = m.borrow_mut().get_mut(&owner) {
             o.retarget(key, item_ix);
@@ -1081,7 +1086,7 @@ pub(crate) fn fold_step(
     out
 }
 
-pub(crate) fn fold_cancel(owner: EntityId, key: &FoldKey) -> Option<std::ops::Range<usize>> {
+pub(crate) fn fold_cancel(owner: EntityId, key: &FoldKey) -> Option<std::ops::Range<ListRow>> {
     FOLD_MOTIONS.with(|m| {
         let mut map = m.borrow_mut();
         let o = map.get_mut(&owner)?;
@@ -1094,7 +1099,7 @@ pub(crate) fn fold_cancel(owner: EntityId, key: &FoldKey) -> Option<std::ops::Ra
     })
 }
 
-pub(crate) fn fold_finish_all(owner: EntityId, save_for_reversal: bool) -> (Vec<std::ops::Range<usize>>, bool) {
+pub(crate) fn fold_finish_all(owner: EntityId, save_for_reversal: bool) -> (Vec<std::ops::Range<ListRow>>, bool) {
     FOLD_MOTIONS.with(|m| {
         m.borrow_mut()
             .get_mut(&owner)
@@ -1112,7 +1117,7 @@ pub(crate) fn fold_rows(owner: EntityId, key: &FoldKey) -> Option<(usize, std::o
     FOLD_MOTIONS.with(|m| {
         let map = m.borrow();
         let o = map.get(&owner)?;
-        o.active.get(key).map(|a| (a.block_ix, a.settle_range.clone(), o.anchor_block))
+        o.active.get(key).map(|a| (a.block_ix.0, a.settle_range.start.0..a.settle_range.end.0, o.anchor_block))
     })
 }
 
@@ -2871,7 +2876,7 @@ mod tests {
         let mut frames = 0;
         for seq in 21..=40 {
             if seq == 21 || seq == 24 {
-                owner.retarget(&key, if seq == 21 { 4 } else { 2 });
+                owner.retarget(&key, ListRow(if seq == 21 { 4 } else { 2 }));
             }
             let result = owner.step(1, 0, 0, true, Some(tick(seq, seq, period)));
             let Some(frame) = owner.active.get(&key).map(FoldAnim::frame) else {
@@ -2898,11 +2903,11 @@ mod tests {
         let section = FoldKey::Section("s".into());
         assert!(o.start(1, 0, group.clone(), false, 9, 9..10, 0.0, Some(300.0), 800.0, true));
         assert!(o.start(1, 0, section.clone(), false, 4, 4..5, 0.0, Some(300.0), 800.0, true));
-        o.retarget(&group, 5);
-        o.retarget(&section, 1);
-        assert_eq!((o.active[&group].block_ix, o.active[&group].settle_range.clone()), (5, 5..6));
+        o.retarget(&group, ListRow(5));
+        o.retarget(&section, ListRow(1));
+        assert_eq!((o.active[&group].block_ix, o.active[&group].settle_range.clone()), (ListRow(5), ListRow(5)..ListRow(6)));
         // On an index page a section's heading is one row of the list too (#T327).
-        assert_eq!((o.active[&section].block_ix, o.active[&section].settle_range.clone()), (1, 1..2));
+        assert_eq!((o.active[&section].block_ix, o.active[&section].settle_range.clone()), (ListRow(1), ListRow(1)..ListRow(2)));
     }
 
     #[test]

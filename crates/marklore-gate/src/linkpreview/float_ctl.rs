@@ -231,10 +231,7 @@ impl NotePeek {
                 self.notify_card_view(cx); // zero Shell/Editor re-render!
             }
             DragKind::Resize(edge) => {
-                let prev_w = self
-                    .session_rect
-                    .map(|r| r.preferred.width)
-                    .unwrap_or(drag.origin.width);
+                let prev = self.session_rect.map_or(drag.origin, |r| r.preferred);
                 let next = float_win::apply_resize(drag.origin, edge, dx, dy, vw, vh);
                 let snap_right = (next.right() - (vw - layout::PEEK_WIN_MARGIN)).abs() < 1.0;
                 let snap_bottom = (next.bottom() - (vh - layout::PEEK_WIN_MARGIN)).abs() < 1.0;
@@ -245,7 +242,7 @@ impl NotePeek {
                 });
                 self.last_custom_rect = Some(next);
                 self.drag = Some(drag);
-                if (next.width - prev_w).abs() >= 1.0 {
+                if next.width != prev.width || next.height != prev.height {
                     let now = Instant::now();
                     let due = self.last_resize_remeasure.is_none_or(|t| {
                         now.duration_since(t) >= Duration::from_millis(motion::PEEK_RESIZE_REMEASURE_MS)

@@ -1707,11 +1707,21 @@ impl Editor {
         render::render_clip_non_prose_slot(self, this, ix, slot, col_w, window, cx)
     }
 
-    pub(crate) fn remeasure_doc_block(&mut self, block_ix: usize) {
-        if let Some(item_ix) = self.block_to_list_item(block_ix) {
-            self.invalidate_drawn_layout();
-            self.list.remeasure_items(item_ix..item_ix + 1);
-        }
+    pub(crate) fn sync_index_heights(&self, item_width: Pixels, all: bool) -> bool {
+        let Some(ix) = &self.index_view else { return false };
+        self.list.sync_item_height_hints(item_width, all, || {
+            let layout = self.index_layout();
+            slots::estimate_slot_heights(
+                &ix.slots,
+                Some(&self.doc),
+                layout.note_px,
+                self.style.line_height,
+                layout.ui,
+                layout.col_w.min(f32::from(item_width)),
+                layout.excerpt_mode,
+                ix.folder.as_ref().map(|f| &f.excerpts),
+            )
+        })
     }
 
     pub(crate) fn scroll_block_to_reveal(&mut self, block_ix: usize) {
@@ -1723,6 +1733,7 @@ impl Editor {
 
     pub(crate) fn sync_list_after_replace(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
         if self.is_index_view() {
+            self.note_edited_heights(lo, old_hi, new_hi);
             if let Some(ix) = &mut self.index_view {
                 ix.mark_dirty();
             }
@@ -1789,6 +1800,7 @@ impl Editor {
     }
 
     pub(crate) fn sync_list_after_doc_edit(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
+        self.note_edited_heights(lo, old_hi, new_hi);
         if self.is_index_view() {
             let cur_blocks = self.doc.blocks.len();
             let cur_sig = index_runs_sig(&self.doc);
@@ -1796,11 +1808,7 @@ impl Editor {
                 .index_view
                 .as_ref()
                 .is_some_and(|ix| ix.doc_block_count == cur_blocks && ix.index_runs_sig == cur_sig);
-            if same_shape {
-                for b in lo..new_hi {
-                    self.remeasure_doc_block(b);
-                }
-            } else if let Some(ix) = &mut self.index_view {
+            if !same_shape && let Some(ix) = &mut self.index_view {
                 ix.mark_dirty();
             }
             return;
@@ -1820,7 +1828,6 @@ impl Editor {
                 self.list.remeasure_items(lo - 1..lo);
             }
         }
-        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     pub(crate) fn land_caret_from_index(&mut self, block_ix: usize, from_top: bool) {
@@ -1896,12 +1903,7 @@ impl Editor {
             .map_or((None, 0), |ix| (ix.last_raw_open_block, ix.last_details_sig));
         load::sync_index_view(self, cx);
         if raw_open != prev_raw_open {
-            if let Some(b) = prev_raw_open {
-                self.remeasure_doc_block(b);
-            }
-            if let Some(b) = raw_open {
-                self.remeasure_doc_block(b);
-            }
+            self.note_height_rows(prev_raw_open.into_iter().chain(raw_open), false);
         }
         if details_sig != prev_details_sig {
             let detail_blocks: Vec<usize> = self
@@ -1911,9 +1913,7 @@ impl Editor {
                 .enumerate()
                 .filter_map(|(bi, e)| matches!(&e.block, Block::Details { .. }).then_some(bi))
                 .collect();
-            for b in detail_blocks {
-                self.remeasure_doc_block(b);
-            }
+            self.note_height_rows(detail_blocks, false);
         }
         if window.last_input_was_touch()
             && let Some(ix) = &mut self.index_view
