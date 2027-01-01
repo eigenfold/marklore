@@ -342,6 +342,11 @@ fn match_glyphs(
 ) -> (Vec<(Range<usize>, Range<usize>)>, usize) {
     let mut map = Vec::new();
     for (at, c) in flat_text.char_indices() {
+        // The reader drops the spaces a paragraph starts with. Matched, one
+        // would take a later space and shift every character after it.
+        if map.is_empty() && c.is_whitespace() && glyphs.get(next).is_some_and(|(g, _)| !g.is_whitespace()) {
+            continue;
+        }
         let matched = glyphs[next..]
             .iter()
             .take(24)

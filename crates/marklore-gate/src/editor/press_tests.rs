@@ -528,7 +528,8 @@ fn reduced_motion_keeps_the_next_line_after_entering_a_paragraph() {
                     return false;
                 }
                 let (_, lay) = e.active_layout().expect("line layout after the vertical scroll");
-                let second = lay.lines[1].range.start;
+                // The hard break itself belongs to the second line's range.
+                let second = lay.flat.text.find("second").unwrap();
                 assert_eq!(e.caret, caret(block + 1, 0));
                 assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
                 assert_eq!(ed.read(cx).caret, caret(block + 1, second));
