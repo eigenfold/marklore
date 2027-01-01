@@ -324,6 +324,112 @@ fn double_click_follows_the_word_across_inline_removal() {
     }
 }
 
+// Ignoring note_drag_position's return in drag_move or release_at extends past beta.
+#[test]
+fn a_pixel_of_motion_on_double_click_keeps_the_original_word() {
+    for split in [false, true] {
+        for move_first in [false, true] {
+            note(split, WIDE, |ed, vcx| {
+                formula(ed, vcx, false, true);
+                let pos = position(ed, vcx, &caret(0, ATOM.len_utf8() + 9));
+                first_click_and_draw(ed, vcx, pos);
+                press(vcx, pos, false, 2);
+                let beside = pos + point(px(1.0), px(0.0));
+                let word = || Some((caret(0, 7), caret(0, 11)));
+                vcx.update(|_, cx| assert_eq!(ed.read(cx).sel(), word()));
+                if move_first {
+                    vcx.simulate_mouse_move(beside, MouseButton::Left, Modifiers::default());
+                    vcx.update(|_, cx| assert_eq!(ed.read(cx).sel(), word()));
+                }
+                release(vcx, beside, false, 2);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert_eq!(e.sel(), word());
+                    if split {
+                        let buf = &e.modes.source.as_ref().unwrap().read(cx).buf;
+                        assert_eq!(&buf.text[buf.sel()], "beta");
+                    }
+                });
+                vcx.simulate_keystrokes("z");
+                vcx.update(|_, cx| assert!(ed.read(cx).doc.save().contains("alpha z gamma delta")));
+            });
+        }
+    }
+}
+
+// Without after_commit's return of the first hit, or its transfer to self.text
+// on a change, the second press selects the prose now under the pointer.
+#[test]
+fn a_second_card_keeps_the_formula_the_first_click_opened() {
+    let text = "$a+b+c+d+e+f$ alpha $x$ beta gamma delta epsilon zeta eta theta\n";
+    for split in [false, true] {
+        for keys in ["", "ctrl-a y", "ctrl-a backspace"] {
+            note(split, text, |ed, vcx| {
+                formula(ed, vcx, false, true);
+                let at = " alpha ".len();
+                let old = ATOM.len_utf8() + at;
+                let pos = vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    let (b, lay) = &e.painted[&TextPath::top(0)];
+                    let local = lay.rects(old..old + ATOM.len_utf8())[0].center();
+                    assert_eq!(lay.formula_at(local), Some(old));
+                    b.origin + local
+                });
+                first_click_and_draw(ed, vcx, pos);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert!(e.on_math_pop_formula(&TextPath::top(0), at));
+                    assert!(!e.math_pop_formula_contains(pos) && !e.preview_overlay_contains(pos, cx));
+                });
+                if !keys.is_empty() {
+                    vcx.simulate_keystrokes(keys);
+                }
+                press(vcx, pos, false, 2);
+                release(vcx, pos + point(px(1.0), px(0.0)), false, 2);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert!(e.math_pop.is_none());
+                    if keys == "ctrl-a backspace" {
+                        assert!(e.sel().is_none());
+                        assert_eq!(e.caret, caret(0, at));
+                    } else {
+                        assert_eq!(e.formula_selected(), Some(caret(0, at)));
+                        if split {
+                            let buf = &e.modes.source.as_ref().unwrap().read(cx).buf;
+                            assert_eq!(&buf.text[buf.sel()], if keys.is_empty() { "$x$" } else { "$y$" });
+                        }
+                    }
+                });
+            });
+        }
+    }
+}
+
+// Without next_click clearing an unmappable hit, the new text takes the double click.
+#[test]
+fn typing_between_clicks_cancels_the_repeated_press() {
+    for split in [false, true] {
+        note(split, WIDE, |ed, vcx| {
+            formula(ed, vcx, false, true);
+            let pos = position(ed, vcx, &caret(0, ATOM.len_utf8() + 9));
+            first_click_and_draw(ed, vcx, pos);
+            vcx.simulate_keystrokes("z");
+            let before = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert!(e.doc.save().contains("bezta") && e.sel().is_none());
+                e.caret.clone()
+            });
+            press(vcx, pos, false, 2);
+            release(vcx, pos + point(px(1.0), px(0.0)), false, 2);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.caret, before);
+                assert!(e.sel().is_none());
+            });
+        });
+    }
+}
+
 // Without CardHit::drag_target the release uses the three extra bytes of the atom.
 #[test]
 fn drag_and_release_before_paint_use_the_same_inline_change() {
@@ -362,6 +468,77 @@ fn unchanged_formula(ed: &Entity<Editor>, vcx: &mut VisualTestContext, path: Tex
 }
 
 const ABOVE: &str = "$x$ here\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n\n";
+
+// Without clip: *clip in Place the release reaches a hidden column or line.
+#[test]
+fn a_drag_before_repaint_stops_at_the_painted_code_frame() {
+    use crate::quoteedit::CodeClip;
+    use crate::rawdraw::codetoolbar::shot_toolbar;
+
+    for split in [false, true] {
+        for folded in [false, true] {
+            // HTML code can fold even while the surrounding note is editable.
+            let body = if folded {
+                format!("<div>\n<pre><code>{}</code></pre>\n</div>\n", "let value = 123;\n".repeat(40))
+            } else {
+                format!("~~~\n{}\n~~~\n", "x".repeat(400))
+            };
+            note(split, &format!("{ABOVE}{body}"), |ed, vcx| {
+                let raw = TextPath::top(6);
+                let path = if folded {
+                    marklore_core::Document::raw_html_path(&raw, 0)
+                } else {
+                    let button = shot_toolbar(Some(ed.entity_id()), &raw).unwrap().wrap_bounds.unwrap().center();
+                    vcx.simulate_mouse_move(button, None, Modifiers::default());
+                    vcx.simulate_click(button, Modifiers::default());
+                    vcx.run_until_parked();
+                    raw
+                };
+                formula(ed, vcx, false, false);
+                let start = Caret { path: path.clone(), at: 2 };
+                let down = position(ed, vcx, &start);
+                vcx.simulate_mouse_move(down, None, Modifiers::default());
+                vcx.update(|w, cx| {
+                    let e = ed.read(cx);
+                    let (b, lay) = &e.painted[&path];
+                    let clip = e.code_clip(&path).unwrap();
+                    let (edge, outside) = match clip {
+                        CodeClip::Scroll(f) if !folded => (
+                            point(f.right(), down.y), point(f.right() + px(32.0), down.y),
+                        ),
+                        CodeClip::Folded(f) if folded => (
+                            point(down.x, f.bottom() - px(1.0)), point(down.x, f.bottom() + px(40.0)),
+                        ),
+                        _ => panic!("unexpected code frame {clip:?}"),
+                    };
+                    let up = outside + point(px(1.0), px(0.0));
+                    let edge = if folded { edge + point(px(1.0), px(0.0)) } else { edge };
+                    let at = lay.hit_for(edge - b.origin).0;
+                    assert!(start.at < at && at < lay.hit_for(up - b.origin).0);
+                    let end = Caret { path: path.clone(), at };
+                    let rev = e.doc_rev();
+                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position: down, modifiers: Default::default(),
+                        click_count: 1, first_mouse: false,
+                    }), cx);
+                    let e = ed.read(cx);
+                    assert_ne!(e.doc_rev(), rev);
+                    assert_eq!(e.caret, start);
+                    assert_eq!(e.code_clip(&path), Some(clip));
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                        position: outside, pressed_button: Some(MouseButton::Left), modifiers: Default::default(),
+                    }), cx);
+                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        position: up, button: MouseButton::Left, modifiers: Default::default(), click_count: 1,
+                    }), cx);
+                    assert_eq!(ed.read(cx).sel(), Some((start, end)));
+                });
+                vcx.run_until_parked();
+                vcx.update(|_, cx| assert!(ed.read(cx).card_drag().is_none()));
+            });
+        }
+    }
+}
 
 // Without the padding hit in PaintedPress::capture neither wrapper finds a caret.
 #[test]

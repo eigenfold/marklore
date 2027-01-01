@@ -1936,7 +1936,7 @@ impl Editor {
             }
             return;
         }
-        self.note_drag_position(ev, cx);
+        if !self.note_drag_position(ev, cx) { return; }
         let view = self.effective_drag_viewport();
         if crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_none() {
             self.autoscroll = None;

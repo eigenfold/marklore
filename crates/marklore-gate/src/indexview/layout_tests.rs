@@ -3383,6 +3383,51 @@ mod suite {
         }
     }
 
+    // Replacing TextPath::top(*block_ix) in slots.rs with top(0) loses the open code key.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn resizing_an_index_keeps_the_height_of_open_code_offscreen() {
+        use crate::sections::tests::height_estimates::{draw_frames, offscreen_estimate, scroll_to_row};
+        use marklore_core::edit::TextPath;
+
+        let folder = PathBuf::from("Folder");
+        let mut text = format!("# Index\n\n```rust\n{}```\n\n", "x\n".repeat(80));
+        for n in 0..400 {
+            text.push_str(&format!("- [Note{n}](n{n}.md)\n"));
+        }
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view_of(&folder, Vec::new()), Mode::Read);
+        let path = TextPath::top(1);
+        let row = vcx.update(|w, cx| {
+            w.activate_window();
+            ed.update(cx, |e, cx| {
+                // open_index sets the mode directly. Match the Read pane's editability too.
+                e.editable = e.rich_active();
+                cx.notify();
+                assert!(e.list.item_count() > 256);
+                e.block_to_list_item(path.block).unwrap()
+            })
+        });
+        draw_frames(vcx, 2);
+        let toolbar = || crate::rawdraw::codetoolbar::shot_toolbar(Some(ed.entity_id()), &path).unwrap();
+        assert!(toolbar().collapsed);
+        let at = toolbar().fold_bounds.unwrap().center();
+        vcx.simulate_mouse_move(at, None, Modifiers::default());
+        vcx.simulate_click(at, Modifiers::default());
+        draw_frames(vcx, 2);
+        assert!(!toolbar().collapsed);
+        scroll_to_row(vcx, &ed, 200);
+        draw_frames(vcx, 2);
+        vcx.simulate_resize(size(px(760.0), px(400.0)));
+        draw_frames(vcx, 2);
+        let hint = offscreen_estimate(vcx, &ed, row);
+        scroll_to_row(vcx, &ed, row);
+        draw_frames(vcx, 2);
+        let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(row).unwrap().size.height));
+        assert!(!toolbar().collapsed);
+        assert!((hint - drawn).abs() <= 24.0, "open index code: hint={hint} drawn={drawn}");
+    }
+
     #[test]
     fn excerpt_height_estimate_agrees_with_drawn_row_in_window() {
         struct RestoreSettings(crate::settings::Settings);
@@ -3440,16 +3485,18 @@ mod suite {
             let e = ed.read(cx);
             let ix = e.index_view.as_ref().unwrap();
             let layout = e.index_layout();
-            let estimates = super::super::slots::estimate_slot_heights(
-                &ix.slots,
-                Some(&e.doc),
-                layout.note_px,
-                crate::settings::current().prose_line_height(),
-                layout.ui,
-                layout.col_w,
-                layout.excerpt_mode,
-                ix.folder.as_ref().map(|f| &f.excerpts),
-            );
+            let estimates = e.with_height_view(|view| {
+                super::super::slots::estimate_slot_heights(
+                    &ix.slots,
+                    Some((&e.doc, view)),
+                    layout.note_px,
+                    crate::settings::current().prose_line_height(),
+                    layout.ui,
+                    layout.col_w,
+                    layout.excerpt_mode,
+                    ix.folder.as_ref().map(|f| &f.excerpts),
+                )
+            });
             for (title, expect_missing) in [
                 ("LinkNote", false),
                 ("Twelve", false),

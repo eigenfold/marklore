@@ -289,11 +289,20 @@ impl Editor {
         true
     }
 
-    /// Where the code block at `path` was painted at this document revision.
-    /// Only code cards record a clip, so one of this revision is a code block's.
+    /// Use the same painted paths as the text hit test. Between a card commit
+    /// and the next draw these still belong to the page at mouse down.
+    fn code_clip_lookup(&self) -> impl Fn(&TextPath) -> Option<CodeClip> + '_ {
+        let card = self.card_drag();
+        let clips = self.drag_state().code_clips.borrow();
+        let revision = self.doc_rev();
+        move |path| match card {
+            Some(hit) => hit.code_clip(path),
+            None => clips.get(path).filter(|(rev, _)| *rev == revision).map(|&(_, clip)| clip),
+        }
+    }
+
     pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
-        let found = self.drag_state().code_clips.borrow().get(path).copied();
-        found.filter(|&(rev, _)| rev == self.doc_rev()).map(|(_, clip)| clip)
+        self.code_clip_lookup()(path)
     }
 
     /// The painted text blocks a pointer over, beside or between them may
@@ -303,10 +312,10 @@ impl Editor {
     /// its longest line. When `keep_folded_below` is set, a folded code block
     /// stays in reach below its frame, clamped to the frame's bottom.
     pub(crate) fn painted_beside(&self, pos: Point<Pixels>, keep_folded_below: bool) -> impl Iterator<Item = (&TextPath, Bounds<Pixels>, &BlockLayout)> {
-        let clips = self.drag_state().code_clips.borrow();
+        let clip_at = self.code_clip_lookup();
         self.painted.iter().filter_map(move |(path, (text, lay))| {
             let mut shown = *text;
-            match clips.get(path).filter(|(rev, _)| *rev == self.doc_rev()).map(|&(_, clip)| clip) {
+            match clip_at(path) {
                 Some(CodeClip::Scroll(frame)) => {
                     let folded = text.top() + lay.height > frame.bottom();
                     if folded && pos.y >= frame.bottom() && (!keep_folded_below || frame.bottom() <= text.top()) {

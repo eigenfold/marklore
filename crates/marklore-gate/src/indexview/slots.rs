@@ -2178,7 +2178,7 @@ pub(super) fn remap_scroll_top_after_placeholder(
 
 pub(super) fn estimate_slot_heights(
     slots: &[IndexSlot],
-    doc: Option<&Document>,
+    doc: Option<(&Document, &crate::sections::EstimateView<'_>)>,
     font_px: f32,
     line_height: f32,
     ui: crate::shell_style::UiScale,
@@ -2187,6 +2187,7 @@ pub(super) fn estimate_slot_heights(
     excerpts: Option<&HashMap<String, String>>,
 ) -> Vec<Pixels> {
     let eff_col_w = col_w.max(120.0);
+    let est = crate::sections::EstimateStyle::current(font_px, line_height);
     slots
         .iter()
         .map(|slot| match slot {
@@ -2223,9 +2224,11 @@ pub(super) fn estimate_slot_heights(
             }
             IndexSlot::Prose { block_ix, space_above } => {
                 let body = doc
-                    .and_then(|d| d.blocks.get(*block_ix))
-                    .map_or(font_px * line_height, |entry| {
-                        crate::sections::block_height_hint(&entry.block, font_px, line_height, eff_col_w)
+                    .and_then(|(d, view)| d.blocks.get(*block_ix).map(|entry| (&entry.block, view)))
+                    .map_or(font_px * line_height, |(block, view)| {
+                        crate::sections::block_height_hint_in(
+                            block, marklore_core::edit::TextPath::top(*block_ix), &est, eff_col_w, view,
+                        )
                     });
                 px((*space_above + body).max(0.0))
             }

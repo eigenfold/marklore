@@ -1711,16 +1711,18 @@ impl Editor {
         let Some(ix) = &self.index_view else { return false };
         self.list.sync_item_height_hints(item_width, all, || {
             let layout = self.index_layout();
-            slots::estimate_slot_heights(
-                &ix.slots,
-                Some(&self.doc),
-                layout.note_px,
-                self.style.line_height,
-                layout.ui,
-                layout.col_w.min(f32::from(item_width)),
-                layout.excerpt_mode,
-                ix.folder.as_ref().map(|f| &f.excerpts),
-            )
+            self.with_height_view(|view| {
+                slots::estimate_slot_heights(
+                    &ix.slots,
+                    Some((&self.doc, view)),
+                    layout.note_px,
+                    self.style.line_height,
+                    layout.ui,
+                    layout.col_w.min(f32::from(item_width)),
+                    layout.excerpt_mode,
+                    ix.folder.as_ref().map(|f| &f.excerpts),
+                )
+            })
         })
     }
 

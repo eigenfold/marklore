@@ -653,6 +653,21 @@ impl Editor {
         self.flush_height_updates_inner(list_w, viewport_h, live, last_visible, fn_host)
     }
 
+    pub(crate) fn with_height_view<T>(&self, estimate: impl FnOnce(&crate::sections::EstimateView<'_>) -> T) -> T {
+        let footnotes = crate::linkpreview::footnotes_now(self);
+        let is_read = self.modes.is_read();
+        let hidden_footnotes = is_read.then_some(footnotes.as_ref());
+        let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
+            self.code_look(path, block, id)
+        };
+        let view = crate::sections::EstimateView {
+            code_look: &code_look,
+            details_folded: &crate::sections::default_details_folded,
+            hidden_footnotes,
+        };
+        estimate(&view)
+    }
+
     pub(super) fn estimate_doc_rows(
         &self,
         list_w: f32,
@@ -666,32 +681,23 @@ impl Editor {
         let layout = self.column_layout_for(list_w);
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
         let bottom_pad_px = f32::from(Self::bottom_pad_for_viewport(viewport_h));
-        let footnotes = crate::linkpreview::footnotes_now(self);
-        let is_read = self.modes.is_read();
-        let hidden_footnotes = is_read.then_some(footnotes.as_ref());
-        let code_look = |path: &TextPath, block: &CodeBlock, id: Option<marklore_core::BlockId>| {
-            self.code_look(path, block, id)
-        };
-        let view = crate::sections::EstimateView {
-            code_look: &code_look,
-            details_folded: &crate::sections::default_details_folded,
-            hidden_footnotes,
-        };
-        crate::sections::estimate_block_heights_by_index(
-            |ix| &self.doc.blocks[ix].block,
-            &self.places,
-            rows,
-            &est,
-            |ix, indent| self.block_width_and_badge_slot(ix, list_w, layout.eff_col_w, indent).0,
-            top_inset,
-            |ix| if last_visible == Some(ix) { bottom_pad_px } else { 0.0 },
-            |ix, anchor| {
-                let drawn_at_end = is_read && footnotes.is_def_block(ix);
-                let carries = fn_host == Some(ix);
-                crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
-            },
-            &view,
-        )
+        self.with_height_view(|view| {
+            crate::sections::estimate_block_heights_by_index(
+                |ix| &self.doc.blocks[ix].block,
+                &self.places,
+                rows,
+                &est,
+                |ix, indent| self.block_width_and_badge_slot(ix, list_w, layout.eff_col_w, indent).0,
+                top_inset,
+                |ix| if last_visible == Some(ix) { bottom_pad_px } else { 0.0 },
+                |ix, anchor| {
+                    let drawn_at_end = view.hidden_footnotes.is_some_and(|f| f.is_def_block(ix));
+                    let carries = fn_host == Some(ix);
+                    crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
+                },
+                view,
+            )
+        })
     }
 
     fn flush_height_updates_inner(

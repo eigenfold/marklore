@@ -844,10 +844,12 @@ pub(crate) struct EstimateView<'a> {
 }
 
 /// A code block as a view that only shows it draws it, on a page of the usual scale.
-fn read_only_code(font_px: f32) -> impl Fn(&TextPath, &CodeBlock, Option<marklore_core::BlockId>) -> CodeLook {
+#[cfg(test)]
+pub(crate) fn read_only_code(font_px: f32) -> impl Fn(&TextPath, &CodeBlock, Option<marklore_core::BlockId>) -> CodeLook {
     move |_, block, _| CodeLook::read_only(block, font_px, 0.0, 1.0)
 }
 
+#[cfg(test)]
 pub(crate) fn block_height_hint(
     block: &Block,
     font_px: f32,
@@ -1219,7 +1221,7 @@ fn estimate_inlines_walk(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         EstimateStyle, EstimateView, LIST_ITEMS_VISITED, block_height_hint, block_height_hint_in,
         default_details_folded, estimate_block_heights_by_index, list_child_gap, list_item_gap,
@@ -1778,7 +1780,7 @@ mod tests {
     }
 
     #[cfg(feature = "shot")]
-    mod height_estimates {
+    pub(crate) mod height_estimates {
         use crate::editor::Editor;
         use crate::editor::state_tests::test_editor;
         use crate::modes::Mode;
@@ -1796,7 +1798,7 @@ mod tests {
             }
         }
 
-        fn scroll_to_row(vcx: &mut VisualTestContext, ed: &Entity<Editor>, item_ix: usize) {
+        pub(crate) fn scroll_to_row(vcx: &mut VisualTestContext, ed: &Entity<Editor>, item_ix: usize) {
             vcx.update(|_, cx| ed.update(cx, |e, cx| {
                 e.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.0) });
                 cx.notify();
@@ -1827,7 +1829,7 @@ mod tests {
             });
         }
 
-        fn offscreen_estimate(vcx: &mut VisualTestContext, ed: &Entity<Editor>, row: usize) -> f32 {
+        pub(crate) fn offscreen_estimate(vcx: &mut VisualTestContext, ed: &Entity<Editor>, row: usize) -> f32 {
             vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
                 assert!(!list.laid_out_item_range().contains(&row), "row {row} is visible");
@@ -1836,7 +1838,7 @@ mod tests {
             })
         }
 
-        fn draw_frames(vcx: &mut VisualTestContext, count: usize) {
+        pub(crate) fn draw_frames(vcx: &mut VisualTestContext, count: usize) {
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             for _ in 0..count {
                 vcx.run_until_parked();

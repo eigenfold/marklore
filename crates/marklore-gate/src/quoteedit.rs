@@ -1301,15 +1301,19 @@ impl Editor {
         }
     }
 
-    pub(crate) fn note_drag_position(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// A word or block stays selected until a real drag starts or the page scrolls.
+    pub(crate) fn note_drag_position(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
         let last = self.drag_state_mut().last_pos.replace(ev.position);
-        self.drag_state_mut().follows_page |= last != Some(ev.position);
         if let Some(p) = self.pressed.as_mut()
             && let Some(down) = p.press_pos
         {
             p.moved |= f32::from(ev.position.x - down.x).abs() > 4.0
                 || f32::from(ev.position.y - down.y).abs() > 4.0;
+            if !p.open_on_release && !p.moved && !self.drag_state().follows_page {
+                return false;
+            }
         }
+        self.drag_state_mut().follows_page |= last != Some(ev.position);
         if !self.dragging
             && let Some((path, down_pos, false)) = self.math_edit.pressed.clone()
         {
@@ -1325,6 +1329,7 @@ impl Editor {
                 }
             }
         }
+        true
     }
 
     pub(crate) fn clear_pointer_competing_scroll(&mut self) {
@@ -1512,10 +1517,9 @@ impl Editor {
         let moved = self.drag_state().last_pos.is_some_and(|p| p != ev.position);
         let scrolled = self.autoscroll.is_some() || self.drag_state().pending_drag_sample.is_some();
         if (self.dragging && (pending.is_some() || moved || scrolled)) || self.math_edit.pressed.is_some() {
-            self.note_drag_position(&MouseMoveEvent {
+            if self.note_drag_position(&MouseMoveEvent {
                 position: ev.position, pressed_button: Some(ev.button), modifiers: ev.modifiers,
-            }, cx);
-            if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev()) {
+            }, cx) && pending.as_ref().is_none_or(|m| m.rev == self.doc_rev()) {
                 let crossed = pending.is_some_and(|m| m.crossed_cell || (m.pos != ev.position && self.crossed_cell(&m)));
                 self.apply_pointer_drag_at(ev.position, crossed, cx);
             }

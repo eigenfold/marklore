@@ -2577,9 +2577,15 @@ mod suite {
             make_entry_slot("short", 2, false, false, "", Some("own:short.md")),
         ];
 
+        let look = crate::sections::read_only_code(16.0);
+        let view = crate::sections::EstimateView {
+            code_look: &look,
+            details_folded: &crate::sections::default_details_folded,
+            hidden_footnotes: None,
+        };
         let narrow = estimate_slot_heights(
             &slots,
-            Some(&doc),
+            Some((&doc, &view)),
             16.0,
             1.7,
             crate::shell_style::ui_scale_for(12),
@@ -2589,7 +2595,7 @@ mod suite {
         );
         let wide = estimate_slot_heights(
             &slots,
-            Some(&doc),
+            Some((&doc, &view)),
             16.0,
             1.7,
             crate::shell_style::ui_scale_for(12),
@@ -2599,7 +2605,7 @@ mod suite {
         );
         let hover = estimate_slot_heights(
             &slots,
-            Some(&doc),
+            Some((&doc, &view)),
             16.0,
             1.7,
             crate::shell_style::ui_scale_for(12),

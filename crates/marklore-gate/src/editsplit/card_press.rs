@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use super::{ATOM, Block, Caret, Editor, Pixels, Point, Rc, TextPath, caret_path_kept_with, point, px};
 use crate::mathpop::PopTarget;
-use crate::quoteedit::{DragTarget, PointerTarget};
+use crate::quoteedit::{CodeClip, DragTarget, PointerTarget};
 
 #[derive(Clone)]
 pub(super) struct TextHit {
@@ -39,7 +39,7 @@ pub(crate) struct PaintedPress {
     atom: Option<TextPath>,
     edit: Option<PopTarget>,
     len: usize,
-    painted: HashMap<TextPath, (marklore_core::BlockId, Option<Rc<crate::textblock::BlockLayout>>)>,
+    painted: HashMap<TextPath, (marklore_core::BlockId, Option<Rc<crate::textblock::BlockLayout>>, Option<CodeClip>)>,
     leaves: Vec<TextPath>,
 }
 
@@ -62,6 +62,7 @@ struct Place {
     path: TextPath,
     offset: usize,
     inline: Option<(usize, usize)>,
+    clip: Option<CodeClip>,
 }
 
 impl Place {
@@ -87,7 +88,18 @@ pub(crate) struct CardHit {
 
 impl CardHit {
     pub(crate) fn next_click(&mut self, rev: u64) -> bool {
-        self.repeat = self.accepted && self.revision == rev;
+        self.repeat = self.accepted;
+        if self.repeat && self.revision != rev {
+            // An intervening edit predates this press's splice. Consume the
+            // double click with no target, just like a failed translation.
+            self.revision = rev;
+            self.unchanged = false;
+            self.original = None;
+            self.text = None;
+            self.local = None;
+            self.atom = None;
+            self.redrawn();
+        }
         self.repeat
     }
 
@@ -101,6 +113,10 @@ impl CardHit {
 
     pub(crate) fn live_path(&self, path: &TextPath) -> Option<&TextPath> {
         Some(&self.places.as_ref()?.get(path)?.path)
+    }
+
+    pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
+        self.places.as_ref()?.get(path)?.clip
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -145,14 +161,27 @@ impl PaintedPress {
         };
         let painted = math.iter().chain(atoms.iter()).map(|(p, _)| (p, None))
             .chain(ed.painted.iter().map(|(p, (_, lay))| (p, Some(lay.clone()))))
-            .filter_map(|(p, lay)| Some((p.clone(), (ed.doc.blocks.get(p.block)?.id, lay))))
+            .filter_map(|(p, lay)| Some((p.clone(), (ed.doc.blocks.get(p.block)?.id, lay, ed.code_clip(p)))))
             .collect();
         Some(Self { text, atom, edit, len: ed.doc.blocks.len(), painted, leaves })
     }
 
-    pub(crate) fn after_commit(self, ed: &Editor) -> Option<CardHit> {
+    pub(crate) fn after_commit(mut self, ed: &mut Editor) -> Option<CardHit> {
         let change = ed.modes.press_change.as_ref()?;
         let unchanged = ed.modes.press_arrival_rev == Some(ed.doc_rev());
+        // The first click opened this card. Its accepted hit is already in
+        // pre-commit coordinates, even when the next paint moved the text.
+        let repeat = if let Some(mut first) = ed.modes.card_hit.take().filter(|hit| hit.repeat) {
+            if unchanged {
+                first.unchanged = true;
+                return Some(first);
+            }
+            self.text = first.text;
+            self.atom = None;
+            true
+        } else {
+            false
+        };
         let display = match &self.edit {
             Some(PopTarget::Display(p)) => Some(p),
             _ => None,
@@ -168,7 +197,7 @@ impl PaintedPress {
             }
         }
         let translate = |old: &TextPath| -> Option<Place> {
-            let (id, layout) = self.painted.get(old)?;
+            let (id, layout, clip) = self.painted.get(old)?;
             let mut path = old.clone();
             let mut offset = 0;
             let mut inline = None;
@@ -232,7 +261,7 @@ impl PaintedPress {
                     return None;
                 }
             }
-            Some(Place { path, offset, inline })
+            Some(Place { path, offset, inline, clip: *clip })
         };
         let places: HashMap<_, _> = self.painted.keys()
             .filter_map(|p| Some((p.clone(), translate(p)?))).collect();
@@ -247,7 +276,7 @@ impl PaintedPress {
         let atom = self.atom.and_then(|p| places.get(&p).map(|place| (p, place.path.clone())));
         Some(CardHit {
             revision: ed.doc_rev(), unchanged, original, text, local, atom,
-            accepted: false, repeat: false, places: Some(places),
+            accepted: false, repeat, places: Some(places),
         })
     }
 }
