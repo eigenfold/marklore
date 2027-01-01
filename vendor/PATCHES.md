@@ -234,9 +234,20 @@ gpui-fast crates goes with them.
   others, `ListState::remeasure_with_height_hints`, which replaces all height
   hints without splicing structure. It preserves scroll anchors, `held` and
   `pending_reveal` and records the item layout width `for_width` the hints
-  match. Initial hints without a width bind on first layout. Subsequent width
-  changes keep per-row hints only for the matching item width, including on
-  lists measured in idle frames. `StateInner::remeasured` preserves unfinished
+  match. Before layout, `ListState::sync_item_height_hints` replaces hints on
+  request or at a different item width, filling only gaps after a splice at
+  the same width. Initial hints without a width bind on first layout. Normally
+  a width change discards hints for any other width, including in idle lists.
+  Two paths retain old heights temporarily:
+  - During live resize after first layout, width invalidation waits until the
+    first prepaint after release, even if the width changed back. That pass
+    checks the final width and invalidates measurements.
+  - A list already measuring all items (`Measure(true)`) keeps old sizes as
+    provisional estimates, scaled after visible items are measured. Deferred
+    passes replace them with measurements at the new width. Another resize
+    restarts the pass, and a full remeasurement supersedes it.
+
+  `StateInner::remeasured` preserves unfinished
   scroll requests (`Above`, `Reveal`, `pending_end` and provisional anchors).
   The list also provides `ListState::is_item_measured` (`test-support` only), and
   `ListState::scroll_to_reveal_measured_item`, which

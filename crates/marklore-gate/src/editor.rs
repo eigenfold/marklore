@@ -920,7 +920,7 @@ impl Editor {
             self.places.clear();
             self.places_cache.invalidate();
             self.places_rev = 0;
-            self.list.remeasure();
+            self.note_heights_all();
         } else {
             self.invalidate_places_and_heights();
         }
@@ -972,7 +972,7 @@ impl Editor {
                 self.places.clear();
                 self.places_cache.invalidate();
                 self.places_rev = 0;
-                self.list.remeasure();
+                self.note_heights_all();
             } else {
                 self.invalidate_places_and_heights();
             }

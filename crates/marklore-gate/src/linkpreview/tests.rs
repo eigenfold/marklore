@@ -4647,6 +4647,39 @@ mod suite {
             assert!(!list.is_item_measured(diag_row), "diag_row must be off-screen and unmeasured");
             f32::from(list.item_span(diag_row).expect("tall diag hint").1)
         });
+        // A status strip consumes real body space even while the hints wait.
+        use super::super::float_win::ResizeEdge;
+        let bottom = vcx.update(|w, cx| peek.update(cx, |pk, cx| {
+            let rect = pk.resolved_rect(w.viewport_size(), cx);
+            let start = point(px(rect.left + rect.width * 0.5), px(rect.bottom()));
+            pk.status = "Preview status".into();
+            pk.start_resize_drag(ResizeEdge::S, start, w, cx);
+            assert!(pk.update_drag(start - point(px(0.0), px(80.0)), true, false, w, cx));
+            assert!(!pk.resize_flush_due.get());
+            start
+        }));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| peek.update(cx, |pk, cx| {
+            let loaded = pk.loaded().unwrap();
+            let h = f32::from(loaded.list.viewport_bounds().size.height);
+            assert_eq!(pk.card_viewport_h.get(), h);
+            assert!(loaded.estimated_viewport_h.get() > h + 80.0);
+            assert_eq!(f32::from(loaded.list.item_span(diag_row).unwrap().1), diag_tall);
+            assert!(loaded.list.is_item_measured(code_row));
+            // The next movement is due for a refresh even at unchanged width.
+            pk.last_resize_remeasure = None;
+            assert!(pk.update_drag(bottom - point(px(0.0), px(140.0)), true, false, w, cx));
+            assert!(pk.resize_flush_due.get());
+        }));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| {
+            let loaded = pk.loaded().unwrap();
+            assert_eq!(loaded.estimated_viewport_h.get(), pk.card_viewport_h.get());
+            assert!(loaded.list.is_item_measured(code_row));
+            assert!(f32::from(loaded.list.item_span(diag_row).unwrap().1) < diag_tall - 40.0);
+            pk.status.clear();
+            assert!(pk.finish_drag(cx));
+        }));
         vcx.simulate_resize(size(px(1200.0), px(360.0)));
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let (code_kept, diag_short) = vcx.update(|_, cx| {
@@ -4666,11 +4699,27 @@ mod suite {
         });
         assert!((diag_short - diag_drawn).abs() <= 24.0, "height-only card diagram: est={diag_short} drawn={diag_drawn}");
 
-        // Clamp card in a narrow window with wrapping enabled: estimate must reflect actual clamped width.
+        // Widen the pinned card itself first. Its default width and the
+        // clamped width can wrap exactly the same number of lines.
         show_row(vcx, 0);
+        vcx.update(|w, cx| peek.update(cx, |pk, cx| {
+            let rect = pk.resolved_rect(w.viewport_size(), cx);
+            let start = point(px(rect.left), px(rect.top + rect.height * 0.5));
+            pk.start_resize_drag(ResizeEdge::W, start, w, cx);
+            assert!(pk.update_drag(start - point(px(320.0), px(0.0)), true, false, w, cx));
+        }));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| {
+            let loaded = pk.loaded().unwrap();
+            assert!(f32::from(loaded.list.viewport_bounds().size.width) > 700.0);
+            assert!(loaded.list.item_span(wrap_row).is_some());
+            assert!(pk.finish_drag(cx));
+        }));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
         let wide_wrapped_h = vcx.update(|_, cx| {
             let list = &peek.read(cx).loaded().expect("loaded").list;
             assert!(!list.is_item_measured(wrap_row), "wrap_row must be unmeasured off-screen");
+            assert!(list.viewport_bounds().size.width > px(700.0));
             f32::from(list.item_span(wrap_row).expect("wide wrapped hint").1)
         });
         vcx.simulate_resize(size(px(420.0), px(500.0)));
@@ -4678,6 +4727,7 @@ mod suite {
         let narrow_wrapped_h = vcx.update(|_, cx| {
             let list = &peek.read(cx).loaded().expect("loaded").list;
             assert!(!list.is_item_measured(wrap_row), "narrow wrap_row must remain unmeasured off-screen");
+            assert!(list.viewport_bounds().size.width < px(420.0));
             f32::from(list.item_span(wrap_row).expect("narrow wrapped hint").1)
         });
         assert!(

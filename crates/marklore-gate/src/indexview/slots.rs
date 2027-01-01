@@ -1249,7 +1249,6 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
     retarget_section_folds(this_ed, owner, &block_to_first_item);
 
     let fold_rev = load::modes_fold_rev(this_ed);
-    let line_height = this_ed.style.line_height;
     let next_h_rows = project_index_rows(&new_slots);
     let (mut hierarchy, can_splice, resized, restored_top) = {
         let ix = this_ed.index_view.as_mut().unwrap();
@@ -1297,32 +1296,15 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         (std::mem::take(&mut ix.hierarchy), same_sig, resized, restored_top)
     };
 
-    let splice = {
-        let doc_ref = &this_ed.doc;
-        let ix_ref = this_ed.index_view.as_ref().unwrap();
-        hierarchy.sync_variable_list(
-            &mut this_ed.list,
-            None,
-            next_h_rows,
-            || {
-                let excerpts = ix_ref.folder.as_ref().map(|f| &f.excerpts);
-                estimate_slot_heights(
-                    &ix_ref.slots,
-                    Some(doc_ref),
-                    layout.note_px,
-                    line_height,
-                    layout.ui,
-                    layout.col_w,
-                    layout.excerpt_mode,
-                    excerpts,
-                )
-            },
-            can_splice,
-            resized,
-            restored_top,
-            &fold_started_anchors,
-        )
-    };
+    let splice = hierarchy.sync_variable_list(
+        &mut this_ed.list,
+        None,
+        next_h_rows,
+        can_splice,
+        resized,
+        restored_top,
+        &fold_started_anchors,
+    );
     this_ed.modes.height_dirty.remap_list_rows(splice);
     let rebuilt = splice.is_none();
     if rebuilt {

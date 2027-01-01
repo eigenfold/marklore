@@ -588,9 +588,7 @@ impl Editor {
             return;
         }
         if self.is_index_view() {
-            for b in 0..self.doc.blocks.len() {
-                self.remeasure_doc_block(b);
-            }
+            self.note_height_range(0..self.doc.blocks.len(), false);
         } else {
             self.note_heights_all();
         }
@@ -704,13 +702,14 @@ impl Editor {
         last_visible: Option<usize>,
         fn_host: Option<usize>,
     ) -> bool {
-        if !self.modes.height_dirty.is_dirty() {
+        let index = self.is_index_view();
+        if !index && !self.modes.height_dirty.is_dirty() {
             return false;
         }
         let (all, vp_h_dirty, doc_rows, doc_ranges, list_ranges) = self.modes.height_dirty.take();
-        if self.is_index_view() {
-            if all {
-                self.list.remeasure();
+        let item_width = px(list_w - 2.0 * crate::shell_style::layout::NOTE_PAD_X);
+        if index {
+            if self.sync_index_heights(item_width, all) {
                 return true;
             }
             let count = self.list.item_count();
@@ -757,9 +756,11 @@ impl Editor {
                 self.modes.estimated_layout = (list_w > 1.0).then_some(layout);
                 self.modes.estimated_page_h = viewport_h;
             }
-            let item_w = (list_w > 1.0)
-                .then(|| px(list_w - 2.0 * crate::shell_style::layout::NOTE_PAD_X));
-            crate::scrollbar::replace_item_height_hints(&self.list, item_w, hints);
+            crate::scrollbar::replace_item_height_hints(
+                &self.list,
+                (list_w > 1.0).then_some(item_width),
+                hints,
+            );
             return true;
         }
         let mut rows: Vec<usize> = doc_rows.into_iter().map(|b| b.0).collect();
@@ -2095,7 +2096,7 @@ impl Render for Editor {
                                             let live = e.modes.window_live_resize.get();
                                             let flush_h = e.viewport_height(Some(window));
                                             if live {
-                                                if e.has_pending_height_updates() {
+                                                if e.is_index_view() || e.has_pending_height_updates() {
                                                     let fallback_w = if width > 1.0 {
                                                         width
                                                     } else {
@@ -2107,8 +2108,6 @@ impl Render for Editor {
                                                 return;
                                             }
                                             let is_index = e.is_index_view();
-                                            let prev_last = e.last_list_w;
-                                            let list_w_changed = width > 1.0 && width != prev_last;
                                             if width > 1.0 {
                                                 let layout_changed = !is_index && {
                                                     let next = e.column_layout_for(width);
@@ -2116,19 +2115,14 @@ impl Render for Editor {
                                                 };
                                                 let est_h_changed = !is_index
                                                     && (flush_h - e.modes.estimated_page_h).abs() > 0.5;
-                                                if list_w_changed {
-                                                    e.last_list_w = width;
-                                                }
+                                                e.last_list_w = width;
                                                 if layout_changed {
                                                     crate::diagram_view::clear_editor_host_widths(pre.entity_id());
                                                     e.note_heights_all();
                                                 } else if est_h_changed {
                                                     e.note_heights_viewport_h();
                                                 }
-                                                let rebuilt_all = e.flush_height_updates(width, flush_h);
-                                                if is_index && !rebuilt_all && list_w_changed && prev_last > 1.0 {
-                                                    e.list.remeasure();
-                                                }
+                                                e.flush_height_updates(width, flush_h);
                                                 // The heights noted since the render began
                                                 // belong to the frame painted now.
                                                 e.begin_hit_frame(e.last_list_w);

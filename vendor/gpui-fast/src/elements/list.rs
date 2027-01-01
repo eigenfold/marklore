@@ -494,6 +494,29 @@ impl ListState {
         self.apply_item_height_hints(heights);
     }
 
+    /// marklore: supply hints before laying out rows at their actual width.
+    /// A splice at the same width needs only its gaps filled. Return whether
+    /// all measurements were replaced.
+    pub fn sync_item_height_hints(
+        &self,
+        item_width: Pixels,
+        refresh: bool,
+        heights: impl FnOnce() -> Vec<Pixels>,
+    ) -> bool {
+        let (replace, gaps) = {
+            let mut state = self.0.borrow_mut();
+            let deferred = state.fast_measure.live_resize && state.last_layout_bounds.is_some();
+            let changed = !state.bind_initial_hints(item_width) || state.fast_measure.live_resize_dirty;
+            (refresh || (changed && !deferred), state.items.summary().has_unknown_height)
+        };
+        if replace {
+            self.remeasure_with_height_hints(Some(item_width), heights());
+        } else if gaps {
+            self.set_item_height_hints(heights());
+        }
+        replace
+    }
+
     /// Reset this instantiation of the list state.
     ///
     /// Note that this will cause scroll events to be dropped until the next paint.
@@ -1453,6 +1476,14 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    /// Bind a seed only on first layout. Later, a missing width cannot vouch for hints.
+    fn bind_initial_hints(&mut self, item_width: Pixels) -> bool {
+        if self.last_layout_bounds.is_none() && self.height_hints_width.is_none() {
+            self.height_hints_width = Some(item_width);
+        }
+        self.height_hints_width == Some(item_width)
+    }
+
     pub(crate) fn item_fraction(
         &self,
         pos: ListOffset,
@@ -2533,25 +2564,27 @@ impl Element for List {
                 // A new list can be seeded before its first layout. Once laid out,
                 // neither idle measurement nor an entirely unmeasured list says
                 // anything about the width used to produce the next estimates.
-                let keep_hints = match state.height_hints_width {
-                    Some(width) => width == new_item_width,
-                    None => last_item_width.is_none(),
-                };
+                let keep_hints = state.bind_initial_hints(new_item_width);
                 state.height_hints_width = keep_hints.then_some(new_item_width);
-                let default_hint = crate::fast::list_height_hint::size_hint(state);
-                let new_items = SumTree::from_iter(
-                    state.items.iter().map(|item| ListItem::Unmeasured {
-                        size_hint: if keep_hints {
-                            item.size_hint().or(default_hint)
-                        } else {
-                            default_hint
-                        },
-                        focus_handle: item.focus_handle(),
-                    }),
-                    (),
-                );
 
-                state.items = new_items;
+                // A complete replacement at this width already built this tree.
+                let summary = state.items.summary();
+                if !keep_hints || summary.has_unknown_height || summary.fast_unrendered.0 != summary.count {
+                    let default_hint = crate::fast::list_height_hint::size_hint(state);
+                    let new_items = SumTree::from_iter(
+                        state.items.iter().map(|item| ListItem::Unmeasured {
+                            size_hint: if keep_hints {
+                                item.size_hint().or(default_hint)
+                            } else {
+                                default_hint
+                            },
+                            focus_handle: item.focus_handle(),
+                        }),
+                        (),
+                    );
+
+                    state.items = new_items;
+                }
                 state.measuring_behavior.reset();
                 state.fast_measure.idle_next = None;
                 state.fast_measure.idle_settled = None;

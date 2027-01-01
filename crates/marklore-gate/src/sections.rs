@@ -1803,6 +1803,30 @@ mod tests {
             }));
         }
 
+        // simulate_click runs queued draws after each event. Send the same
+        // events and leave the changed row before the first such draw.
+        fn click_and_scroll_away(vcx: &mut VisualTestContext, ed: &Entity<Editor>, position: gpui::Point<gpui::Pixels>) {
+            use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+            vcx.update(|w, cx| {
+                let button = MouseButton::Left;
+                let modifiers = Modifiers::none();
+                w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button, position, modifiers, click_count: 1, first_mouse: false,
+                }), cx);
+                w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    button, position, modifiers, click_count: 1,
+                }), cx);
+                ed.update(cx, |e, cx| {
+                    assert!(e.has_pending_height_updates());
+                    e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    e.list.scroll_to(ListOffset::default());
+                    cx.notify();
+                });
+            });
+        }
+
         fn offscreen_estimate(vcx: &mut VisualTestContext, ed: &Entity<Editor>, row: usize) -> f32 {
             vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -1845,10 +1869,11 @@ mod tests {
 
         #[test]
         fn offscreen_rows_follow_mode_fold_wrap_and_pane_width() {
-            let mut text = spacers(40);
-            let code_row = 40usize;
-            let wrap_row = 41usize;
-            let cols_row = 82usize;
+            // Leave room for the initial maximized window and trailing overdraw.
+            let code_row = 80usize;
+            let mut text = spacers(code_row);
+            let wrap_row = code_row + 1;
+            let cols_row = wrap_row + 41;
             text.push_str(&format!("```rust\n{}```\n\n", "a\n".repeat(40)));
             text.push_str(&format!("```rust\n{}\n```\n\n", "w".repeat(200)));
             text.push_str(&spacers(40));
@@ -1902,7 +1927,7 @@ mod tests {
             let edit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("edit code measured").size.height));
             assert!((edit_est - edit_drawn).abs() <= 24.0, "edit unfolded: est={edit_est} drawn={edit_drawn}");
 
-            // 3. Switch back to Read, unfold row 40 via code_open + note_height_row.
+            // 3. Switch back to Read and unfold the long code block.
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
@@ -1921,7 +1946,7 @@ mod tests {
             });
             assert!((open_est - edit_est).abs() <= 1.0, "open code in Read must match Edit: open={open_est} edit={edit_est}");
 
-            // 4. Toggle wrap off on off-screen row 41.
+            // 4. Toggle wrap off on the next off-screen row.
             let wrap_on_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
                 assert!(!list.is_item_measured(wrap_row), "wrap row must be unmeasured off-screen");
@@ -2024,9 +2049,9 @@ mod tests {
 
         #[test]
         fn heading_fold_and_unfold_buttons_update_offscreen_estimates() {
-            let mut text = spacers(40);
-            let head_row = 40usize;
-            let target = 90usize;
+            let head_row = 80usize;
+            let mut text = spacers(head_row);
+            let target = head_row + 50;
             text.push_str("## FoldMe\n\n");
             text.push_str(&spacers(60));
             text.push_str("## After\n\nTail paragraph.\n");
@@ -2048,8 +2073,7 @@ mod tests {
             assert!(before > 10.0, "before fold must be positive: {before}");
 
             let btn = vcx.debug_bounds("section-fold:0").expect("heading fold button painted");
-            vcx.simulate_click(btn.center(), gpui::Modifiers::none());
-            scroll_to_row(vcx, &ed, 0);
+            click_and_scroll_away(vcx, &ed, btn.center());
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -2279,16 +2303,7 @@ mod tests {
                 .expect("code toolbar")
                 .fold_bounds
                 .expect("expand button");
-            vcx.simulate_click(fold_btn.center(), gpui::Modifiers::none());
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    e.clear_reading_pin();
-                    e.cancel_reveal();
-                    e.list.pause_idle_measure(true);
-                    cx.notify();
-                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                });
-            });
+            click_and_scroll_away(vcx, &ed, fold_btn.center());
             draw_frames(vcx, 2);
             let open_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -2310,16 +2325,7 @@ mod tests {
                 .expect("wrap toolbar")
                 .wrap_bounds
                 .expect("wrap button");
-            vcx.simulate_click(wrap_btn.center(), gpui::Modifiers::none());
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    e.clear_reading_pin();
-                    e.cancel_reveal();
-                    e.list.pause_idle_measure(true);
-                    cx.notify();
-                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                });
-            });
+            click_and_scroll_away(vcx, &ed, wrap_btn.center());
             draw_frames(vcx, 2);
             let wrap_off_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -2368,16 +2374,7 @@ mod tests {
                 .expect("diagram copy snapshot")
                 .zoom_in_bounds
                 .expect("zoom in bounds");
-            vcx.simulate_click(zoom_in.center(), gpui::Modifiers::none());
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    e.clear_reading_pin();
-                    e.cancel_reveal();
-                    e.list.pause_idle_measure(true);
-                    cx.notify();
-                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                });
-            });
+            click_and_scroll_away(vcx, &ed, zoom_in.center());
             draw_frames(vcx, 2);
             let zoomed_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -2392,16 +2389,7 @@ mod tests {
 
             // Open diagram source via real button.
             let code_btn = vcx.debug_bounds("diagram-code").expect("diagram source button");
-            vcx.simulate_click(code_btn.center(), gpui::Modifiers::none());
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    e.clear_reading_pin();
-                    e.cancel_reveal();
-                    e.list.pause_idle_measure(true);
-                    cx.notify();
-                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
-                });
-            });
+            click_and_scroll_away(vcx, &ed, code_btn.center());
             draw_frames(vcx, 2);
             let src_est = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
@@ -2754,24 +2742,49 @@ mod tests {
                 Pane { editor, width: 1000.0 }
             });
             let ed = init_pane(vcx, &pane, 1000.0);
-            vcx.update(|_, cx| {
+            let path = TextPath::top(20);
+            vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
-                    let h = e.list.item_span(20).unwrap().1;
-                    e.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: h * 0.5 });
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    e.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.0) });
                     cx.notify();
                 });
             });
             draw_frames(vcx, 2);
-            // (a) Top block listed second in batch must still install a reading pin.
+            // Put a known line just below the toolbar. With larger line spacing,
+            // keeping the line behind the toolbar moves this one down.
+            let (at, up) = vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                let (b, lay) = e.painted.get(&path).expect("paragraph in view");
+                let (at, up) = lay.hit_for(gpui::point(px(0.0), b.size.height * 0.5));
+                let y = b.top() + lay.caret_rect(at, up).origin.y;
+                let view = e.effective_drag_viewport();
+                assert!(view.top() > e.list.viewport_bounds().top() + px(20.0));
+                e.list.scroll_by(y - view.top() - px(2.0));
+                cx.notify();
+                (at, up)
+            }));
+            draw_frames(vcx, 2);
+            let (y, height) = vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                let (b, lay) = e.painted.get(&path).unwrap();
+                let y = b.top() + lay.caret_rect(at, up).origin.y;
+                let height = b.size.height;
+                assert!((y - e.effective_drag_viewport().top() - px(2.0)).abs() <= px(1.0));
+                e.style.line_height *= 1.5;
+                e.note_height_rows([80usize, 20usize], true);
+                cx.notify();
+                (y, height)
+            }));
+            draw_frames(vcx, 4);
             vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
-                    e.note_height_rows([80usize, 20usize], true);
-                    let (cands, scroll_gen) = e.modes.height_dirty.take_keep_reading_line().expect("candidates queued");
-                    assert_eq!(cands, vec![80, 20]);
-                    e.capture_reading_pin(&cands, scroll_gen);
-                    assert!(e.has_pending_pin(), "batch must inspect all candidates, not only first");
-                    e.clear_reading_pin();
-                });
+                let e = ed.read(cx);
+                let (b, lay) = e.painted.get(&path).expect("same paragraph after remeasurement");
+                let after = b.top() + lay.caret_rect(at, up).origin.y;
+                assert!(b.size.height > height + px(40.0));
+                assert!((after - y).abs() <= px(1.0), "reading line moved from {y:?} to {after:?}");
+                assert!(!e.has_pending_pin());
             });
             // (b) Manual scroll clears an un-taken keep-reading request.
             vcx.update(|_, cx| {
@@ -2781,34 +2794,39 @@ mod tests {
                     assert!(e.modes.height_dirty.take_keep_reading_line().is_none(), "manual scroll must clear pending keep-reading batch");
                 });
             });
-            // (c) Explicit caret reveal must stay live and beat a pending reading pin.
+            // Exercise both ordering cases. An explicit reveal clears the
+            // installed pin. A reveal already queued must also win if a pin
+            // is installed before it gets its next step.
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
-                    e.set_mode(Mode::Edit, w, cx);
-                    e.clear_reading_pin();
-                    e.list.pause_idle_measure(true);
-                    let h = e.list.item_span(20).unwrap().1;
-                    e.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: h * 0.5 });
-                    cx.notify();
-                });
-            });
-            draw_frames(vcx, 2);
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    e.note_height_rows([20usize], true);
+                    e.note_height_rows([80usize, 20usize], true);
                     let (cands, scroll_gen) = e.modes.height_dirty.take_keep_reading_line().expect("candidates");
+                    assert_eq!(cands, vec![80, 20]);
                     e.capture_reading_pin(&cands, scroll_gen);
-                    assert!(e.has_pending_pin());
+                    assert!(e.has_pending_pin(), "batch must inspect all candidates");
+                    let pin = e.capture_mode_reading_pin().expect("current reading line");
                     e.caret.path = TextPath::top(85);
                     e.caret.at = 0;
                     e.request_reveal();
                     assert!(!e.has_pending_pin(), "explicit caret reveal must cancel reading pin");
+                    e.install_mode_reading_pin(pin, false);
+                    assert!(e.has_pending_pin() && e.has_pending_reveal());
+                    e.step_pending_reveal(w, cx);
+                    assert!(e.has_pending_reveal(), "caret request must survive while layout is stale");
                     cx.notify();
                 });
             });
             draw_frames(vcx, 3);
             let revealed = vcx.update(|_, cx| ed.read(cx).list.laid_out_item_range().contains(&85));
             assert!(revealed, "explicit caret reveal must bring block 85 into view");
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let (b, lay) = e.painted.get(&TextPath::top(85)).expect("caret painted");
+                let caret = lay.caret_rect(0, false);
+                let view = e.effective_drag_viewport();
+                assert!(b.top() + caret.top() >= view.top() && b.top() + caret.bottom() <= view.bottom());
+                assert!(!e.has_pending_pin());
+            });
         }
 
         #[test]

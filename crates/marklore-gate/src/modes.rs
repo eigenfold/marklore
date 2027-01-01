@@ -4229,7 +4229,7 @@ mod tests {
         assert!(d.has_live_resized());
         d.requeue_live_resized();
         let (_, _, live_rows, _, _) = d.take();
-        assert_eq!(live_rows, vec![DocBlock(16)]);
+        assert_eq!(live_rows, vec![DocBlock(10), DocBlock(16)]);
 
         d.mark_row(DocBlock(2), Some(3));
         d.mark_list_range(crate::motion::ListRow(7)..crate::motion::ListRow(8));

@@ -111,6 +111,8 @@ mod suite {
         let state = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
+                assert!(!e.list.is_item_measured(290));
+                assert_eq!(e.list.idle_unmeasured(), 0);
                 let far = e.list.item_span(290).expect("an estimate for every row").1;
                 let ix = e.index_view.as_ref().unwrap();
                 (ix.list_layout.unwrap(), ix.list_gen, e.list.logical_scroll_top(), f32::from(far))

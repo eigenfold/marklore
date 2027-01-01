@@ -395,7 +395,6 @@ impl HierarchyList {
         list: &mut ListState,
         scrollbar: Option<&Scrollbar>,
         next_rows: Vec<HierarchyRow>,
-        make_hints: impl FnOnce() -> Vec<Pixels>,
         can_splice: bool,
         resized: bool,
         restored_top: Option<ListOffset>,
@@ -427,9 +426,6 @@ impl HierarchyList {
                 }
                 list.splice(lo..old_hi, new_hi - lo);
             }
-            if changed || resized {
-                scrollbar::set_item_height_hints(list, make_hints());
-            }
             // A resized list measures every row again as it is.
             if !resized {
                 let (rm_lo, rm_hi) = (lo.saturating_sub(1), new_hi.max(lo).min(total));
@@ -445,10 +441,7 @@ impl HierarchyList {
             if let Some(sb) = scrollbar {
                 sb.cancel(list);
             }
-            *list = scrollbar::with_item_height_hints(
-                ListState::new(total, ListAlignment::Top, px(scrollbar::OVERDRAW)).measure_in_idle_frames(),
-                make_hints(),
-            );
+            *list = ListState::new(total, ListAlignment::Top, px(scrollbar::OVERDRAW)).measure_in_idle_frames();
             if let Some(mut top) = restored_top
                 && total > 0
                 && (top.item_ix > 0 || f32::from(top.offset_in_item) > 0.0)

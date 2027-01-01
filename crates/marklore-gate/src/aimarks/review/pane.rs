@@ -53,12 +53,9 @@ impl Proposals {
     ) -> Option<AnyElement> {
         let ed = ed_entity.read(cx);
         let active = self.active.as_ref().filter(|a| a.tab_id == ed_entity.entity_id())?;
-        active.sync_cache(&self.state, RowLook::of(ed));
-        let compiles = crate::diagram_view::stats().compiles;
-        if compiles != active.last_diagram_compiles.get() {
-            active.last_diagram_compiles.set(compiles);
-            active.list.remeasure();
-        }
+        let look = RowLook::of(ed);
+        active.sync_cache(&self.state, look);
+        let heights = proposals_entity.clone();
 
         let p = theme::palette();
         let weak = self.shell.clone();
@@ -217,8 +214,11 @@ impl Proposals {
                 })
                 .child(
                     canvas(
-                        move |bounds, _, _| {
+                        move |bounds, _, cx| {
                             rail_height.set(f32::from(bounds.size.height));
+                            if let Some(active) = &heights.read(cx).active {
+                                active.sync_heights(look.at_width(f32::from(bounds.size.width)));
+                            }
                         },
                         |_, _, _, _| (),
                     )
