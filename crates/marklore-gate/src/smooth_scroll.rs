@@ -763,7 +763,11 @@ impl State {
         // A caret shift is measured from where the list is now, not from the
         // glide's target: a held arrow key re-aims the glide under way (the
         // farther of the two in one direction) rather than adding to it.
-        let wanted = if motion == Motion::Caret && prev_motion == Motion::Caret {
+        let wanted = if motion == Motion::Caret && was_active && prev_motion == Motion::Caret
+            && self.reveal_id.is_some()
+        {
+            delta - self.carry
+        } else if motion == Motion::Caret && prev_motion == Motion::Caret {
             let from_list = left + self.carry;
             if from_list * delta > 0.0 && from_list.abs() >= delta.abs() {
                 left
@@ -1092,12 +1096,7 @@ impl SmoothScroller {
         self.inner.borrow().reveal_id.is_some()
     }
 
-    pub(crate) fn rebind_caret_reveal(&self, id: u64) {
-        let mut s = self.inner.borrow_mut();
-        if s.active && s.motion == Motion::Caret {
-            s.reveal_id = Some(id);
-        }
-    }
+
 
     /// A hand takes the page: every older jump ends before it moves, the one
     /// the view still waits for as well as the one already gliding. Not

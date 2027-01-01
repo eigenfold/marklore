@@ -1241,6 +1241,7 @@ fn on_editor_action<A: gpui::Action>(
     d.on_action(cx.listener(move |e, a: &A, w, cx| {
         if !e.has_l3_modal() {
             f(e, a, w, cx);
+            e.step_new_caret_reveal(w, cx);
         }
     }))
 }
@@ -1441,6 +1442,7 @@ impl Render for Editor {
             self.capture_reading_pin(pin_block);
         }
         self.sync_cached_hit_positions();
+        self.step_new_caret_reveal(window, cx);
         self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
         let this = cx.entity();
@@ -1708,6 +1710,11 @@ impl Render for Editor {
                             if has_float {
                                 let restore_focus = ev.button != MouseButton::Right && in_view;
                                 ctx_mouse.update(cx, |e, cx| {
+                                    let press = if fresh_press && ev.button == MouseButton::Left {
+                                        e.painted_card_press(ev.position)
+                                    } else {
+                                        None
+                                    };
                                     e.dismiss_floats(
                                         crate::ctxmenu::FloatDismiss::ForPress {
                                             pos: ev.position,
@@ -1717,11 +1724,12 @@ impl Render for Editor {
                                         window,
                                         cx,
                                     );
+                                    e.modes.card_hit = press.and_then(|press| press.after_commit(e));
                                 });
                             }
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
-                                    if !e.paint_is_stale(e.doc_rev()) {
+                                    if !e.paint_is_stale(e.doc_rev()) || e.card_hit(ev.position).is_some() {
                                         e.end_navigation_before_scroll();
                                         e.note_manual_scroll(cx);
                                     }

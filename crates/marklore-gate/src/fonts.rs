@@ -694,6 +694,24 @@ pub(crate) fn apply_serif_cjk_weights(
 }
 
 #[cfg(test)]
+pub(crate) fn platform_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    #[cfg(target_os = "linux")]
+    {
+        std::sync::Arc::new(gpui_fast_wgpu::CosmicTextSystem::new_without_system_fonts(""))
+    }
+    // The headless Windows platform shapes nothing (`NoopTextSystem`); the
+    // windowed one has DirectWrite, which needs no open window or GPU.
+    #[cfg(target_os = "windows")]
+    {
+        gpui_platform::current_platform(false).text_system()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        gpui_platform::current_platform(true).text_system()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -705,23 +723,6 @@ mod tests {
     use super::*;
     use crate::settings::{SERIF_AUTO_DARK, SERIF_AUTO_LIGHT, Settings, TextWeight, Typeface, serif_weights_for};
     use crate::theme::Theme;
-
-    fn platform_text_system() -> Arc<dyn PlatformTextSystem> {
-        #[cfg(target_os = "linux")]
-        {
-            Arc::new(gpui_fast_wgpu::CosmicTextSystem::new_without_system_fonts(""))
-        }
-        // The headless Windows platform shapes nothing (`NoopTextSystem`); the
-        // windowed one has DirectWrite, which needs no open window or GPU.
-        #[cfg(target_os = "windows")]
-        {
-            gpui_platform::current_platform(false).text_system()
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        {
-            gpui_platform::current_platform(true).text_system()
-        }
-    }
 
     fn test_text_systems() -> (Arc<dyn PlatformTextSystem>, WindowTextSystem) {
         let pts = platform_text_system();

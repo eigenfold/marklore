@@ -2054,6 +2054,17 @@ impl Editor {
         true
     }
 
+    /// Run the same first step before the list draws, including before a
+    /// scheduled glide tick can spend another frame on the previous target.
+    pub(crate) fn step_new_caret_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_state().reveal.get().is_some_and(|r| {
+            r.tries == 0 && matches!(r.asker, RevealAsker::Caret)
+        }) && self.drawn_layout_valid() {
+            self.sync_cached_hit_positions();
+            self.step_pending_reveal(window, cx);
+        }
+    }
+
     /// Takes the queued reveal request one step further: when it is queued, and
     /// after each paint until it is done. It waits while the places on screen
     /// are not those of the live note and layout.
@@ -2327,20 +2338,27 @@ impl Editor {
                     let mut animating = false;
                     if view.size.height > px(0.0) {
                         let margin = px(f32::from(self.style.size) * 0.75);
+                        let top = bounds.origin.y + c.origin.y;
+                        let bottom = top + c.size.height;
+                        let visible_top = (view.top() + self.toolbar_cover()).min(view.bottom());
                         let shift = crate::smooth_scroll::bring_into_view_shift(
-                            bounds.origin.y + c.origin.y,
-                            bounds.origin.y + c.origin.y + c.size.height,
-                            (view.top() + self.toolbar_cover()).min(view.bottom()),
-                            view.bottom(),
-                            margin,
+                            top, bottom, visible_top, view.bottom(), margin,
                         );
+                        if shift == px(0.0) && self.smooth_scroll.following_caret() {
+                            self.smooth_scroll.cancel();
+                        }
                         if shift != px(0.0) {
                             crate::trace::count_scroll_adjust();
                             let jump = f32::from(shift);
                             if cx.reduce_motion() {
+                                if self.smooth_scroll.following_caret() {
+                                    self.smooth_scroll.cancel();
+                                }
                                 self.list.scroll_by(shift);
                                 moved = true;
-                            } else if jump.abs() > f32::from(view.size.height) * 0.75 {
+                            } else if !self.smooth_scroll.following_caret()
+                                && jump.abs() > f32::from(view.size.height) * 0.75
+                            {
                                 self.smooth_scroll.clone().scroll_by_reveal(jump, Some(req.id), window, cx);
                                 animating = self.smooth_scroll.is_animating_request(req.id);
                             } else {
@@ -2392,6 +2410,9 @@ impl Editor {
                     return;
                 }
                 if req.tries < req.max_tries {
+                    if self.smooth_scroll.following_caret() {
+                        self.smooth_scroll.cancel();
+                    }
                     let path = self.caret.path.clone();
                     if !self.try_scroll_to_table_row(&path, window) {
                         self.scroll_block_to_reveal(path.block);

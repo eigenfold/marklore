@@ -205,6 +205,7 @@ pub struct ModeState {
     /// Top-level indices under which this press's own edit may have moved
     /// paths. An empty range records an edit that kept the paths in place.
     pub(crate) press_change: Option<Range<usize>>,
+    pub(crate) card_hit: Option<crate::editsplit::CardHit>,
     pub(crate) dropped_preview_click: Option<(MouseButton, usize)>,
     pub(crate) last_preview_click_count: usize,
     /// The note's own hitbox as last painted (`takes_press_at`).
@@ -361,6 +362,7 @@ impl Default for ModeState {
             source_map: RefCell::new(None),
             press_arrival_rev: None,
             press_change: None,
+            card_hit: None,
             dropped_preview_click: None,
             last_preview_click_count: 0,
             page_hit: RefCell::new(None),
@@ -454,6 +456,7 @@ impl ModeState {
         let rev = (!PaintRev::at(painted_doc_rev).is_stale(self.source_pending, doc_rev)).then_some(painted_doc_rev);
         self.press_arrival_rev = rev;
         self.press_change = None;
+        self.card_hit = None;
         let (effective, next_dropped) =
             preview_click_count_after_drop(self.dropped_preview_click, button, raw_count);
         self.dropped_preview_click = next_dropped;
@@ -478,6 +481,7 @@ impl ModeState {
     pub(crate) fn clear_non_preview_press(&mut self, button: MouseButton, raw_count: usize) {
         self.press_arrival_rev = None;
         self.press_change = None;
+        self.card_hit = None;
         self.dropped_preview_click =
             preview_click_count_after_drop(self.dropped_preview_click, button, raw_count).1;
     }
@@ -489,6 +493,7 @@ impl ModeState {
     pub(crate) fn end_preview_press(&mut self) {
         self.press_arrival_rev = None;
         self.press_change = None;
+        self.card_hit = None;
     }
 
     /// Record the affected path range while the press is in progress.

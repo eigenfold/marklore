@@ -43,6 +43,8 @@ pub(crate) mod state_tests;
 #[cfg(all(test, feature = "shot"))]
 #[path = "editor_raw_inner_tests.rs"]
 mod raw_inner_tests;
+#[cfg(all(test, feature = "shot"))]
+mod press_tests;
 
 #[path = "editor_events.rs"]
 mod events;
@@ -1041,8 +1043,8 @@ impl Editor {
         }
     }
 
-    /// Keeps the caret in view through the single reveal owner: no list
-    /// scrolling runs before a frame is painted with valid places.
+    /// The action (or the next render for windowless callers) takes the
+    /// owner's first step as soon as the final caret and its places are known.
     pub(crate) fn request_reveal(&mut self) {
         if self.dragging {
             return;
@@ -1061,10 +1063,7 @@ impl Editor {
             crate::links::RevealTarget::Caret { smooth_near: true },
             6,
         );
-        let id = self.drag_state_mut().reveal.set(req);
-        if keep_glide {
-            self.smooth_scroll.rebind_caret_reveal(id);
-        }
+        self.drag_state_mut().reveal.set(req);
     }
 
     /// How far to scroll to show the caret's block when it lies wholly past

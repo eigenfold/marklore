@@ -2784,9 +2784,13 @@ impl Element for TextBlock {
                 if phase != DispatchPhase::Bubble || !matches!(ev.button, MouseButton::Left | MouseButton::Middle) || !editor.read(cx).takes_press_at(ev.position, window) {
                     return;
                 }
-                editor.update(cx, |e, _| e.sync_cached_hit_positions());
-                let Some(live_bounds) = editor.read(cx).painted.get(&path).map(|(b, _)| *b) else {
-                    return;
+                let saved = editor.read(cx).card_press_bounds(ev.position, &path, &lay);
+                let live_bounds = if let Some(bounds) = saved {
+                    bounds
+                } else {
+                    editor.update(cx, |e, _| e.sync_cached_hit_positions());
+                    let Some((bounds, _)) = editor.read(cx).painted.get(&path) else { return };
+                    *bounds
                 };
                 if live_bounds.contains(&ev.position)
                     && !has_dialog
@@ -2816,10 +2820,11 @@ impl Element for TextBlock {
                     let (at, upstream) = lay.hit_for(local);
                     let formula = lay.formula_at(local).or_else(|| lay.footnote_ref_at(local));
                     editor.update(cx, |e, cx| {
-                        if e.preview_caret_hit_is_stale(paint_rev, &path, &lay.flat.text) {
-                            e.modes.note_dropped_preview_press(ev.button, ev.click_count);
+                        let caret = Caret { path: path.clone(), at };
+                        if let Some((caret, formula)) = e.preview_caret_hit(paint_rev, ev.position, caret, formula) {
+                            e.click_at(caret, upstream, ev.modifiers.shift, ev.modifiers.alt, ev.click_count, formula, Some(ev.position), window, cx);
                         } else {
-                            e.click_at(Caret { path: path.clone(), at }, upstream, ev.modifiers.shift, ev.modifiers.alt, ev.click_count, formula, Some(ev.position), window, cx);
+                            e.modes.note_dropped_preview_press(ev.button, ev.click_count);
                         }
                     });
                 }

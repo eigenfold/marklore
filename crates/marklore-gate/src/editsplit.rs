@@ -2,6 +2,9 @@
 //! matching Electron `src/app.js` (`richActive`, `sourcePaneShown`, `richTarget`),
 //! `src/split-pane.js` (`#split` drag & arrow keys, 25%..=75%), and `src/layout.css`.
 
+mod card_press;
+pub(crate) use card_press::{CardHit, PaintedPress};
+
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -920,15 +923,30 @@ impl Editor {
         !self.drawn_layout_valid() || self.hit_is_stale(self.doc_rev(), paint_rev)
     }
 
-    /// Caret placement alone may use the paint current when the press arrived,
-    /// across that press's own commit, while `path` still names the painted text.
-    pub(crate) fn preview_caret_hit_is_stale(&self, paint_rev: u64, path: &TextPath, text: &str) -> bool {
-        let rev = self.modes.preview_press_rev(self.doc_rev());
-        if rev == self.doc_rev() {
-            return self.preview_hit_is_stale(paint_rev);
+    pub(crate) fn painted_card_press(&mut self, pos: Point<Pixels>) -> Option<PaintedPress> {
+        PaintedPress::capture(self, pos)
+    }
+
+    pub(crate) fn card_hit(&self, pos: Point<Pixels>) -> Option<&CardHit> {
+        let hit = self.modes.card_hit.as_ref()?;
+        hit.matches(pos, self.doc_rev(), self.modes.source_pending()).then_some(hit)
+    }
+
+    pub(crate) fn card_press_bounds(
+        &self, pos: Point<Pixels>, path: &TextPath, layout: &Rc<crate::textblock::BlockLayout>,
+    ) -> Option<Bounds<Pixels>> {
+        self.card_hit(pos)?.press_bounds(path, layout)
+    }
+
+    pub(crate) fn preview_caret_hit(
+        &self, paint_rev: u64, pos: Point<Pixels>, caret: Caret, formula: Option<usize>,
+    ) -> Option<(Caret, Option<usize>)> {
+        if !self.preview_hit_is_stale(paint_rev) {
+            return Some((caret, formula));
         }
-        self.hit_is_stale(rev, paint_rev)
-            || !caret_path_kept_with(self.modes.press_change.as_ref(), path, text, |p| self.flat_cached(p))
+        let hit = self.card_hit(pos)?;
+        (self.modes.press_arrival_rev == Some(paint_rev) && hit.painted_path() == &caret.path)
+            .then(|| (hit.caret.clone(), hit.formula))
     }
 }
 
@@ -1535,7 +1553,8 @@ impl Shell {
                                         (
                                             e.editable,
                                             e.has_l3_modal(),
-                                            e.paint_is_stale(e.modes.preview_press_rev(e.doc_rev())),
+                                            e.card_hit(ev.position).is_none()
+                                                && e.paint_is_stale(e.modes.preview_press_rev(e.doc_rev())),
                                             e.preview_overlay_contains(ev.position, cx),
                                         )
                                     };
@@ -1561,17 +1580,26 @@ impl Shell {
                                         let mapped = {
                                             let e = ed_mouse.read(cx);
                                             let (text, ranges) = e.cached_source_map();
-                                            preview_point_to_source_range_with_ranges(
-                                                e,
-                                                &text,
-                                                &ranges,
-                                                ev.position,
-                                                true,
-                                                cx,
-                                            )
+                                            if let Some(hit) = e.card_hit(ev.position) {
+                                                let caret = &hit.caret;
+                                                e.flat_cached(&caret.path).and_then(|flat| {
+                                                    let span = hit.formula.map_or_else(
+                                                        || crate::words::word_at(&flat.text, caret.at),
+                                                        |at| at..at + ATOM.len_utf8(),
+                                                    );
+                                                    preview_path_range_to_source_range_with_ranges(
+                                                        &e.doc, &text, &ranges, &caret.path, span,
+                                                    )
+                                                })
+                                            } else {
+                                                preview_point_to_source_range_with_ranges(
+                                                    e, &text, &ranges, ev.position, true, cx,
+                                                )
+                                            }
                                         };
                                         ed_mouse.update(cx, |e, cx| {
                                             e.commit_pending_source(cx);
+                                            e.sync_rich_to_source(cx);
                                             e.modes.set_last_pane(ActivePane::Preview);
                                         });
                                         let Some(range) = mapped else {
