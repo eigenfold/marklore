@@ -231,14 +231,43 @@ pub struct ModeState {
 /// Effective text column width and badge margin rule a page was last estimated with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ColumnLayout {
+    pub list_w: f32,
     pub eff_col_w: f32,
     pub narrow_badge: bool,
 }
 
 impl ColumnLayout {
     pub(crate) fn differs(self, other: Self) -> bool {
-        (self.eff_col_w - other.eff_col_w).abs() > 0.5 || self.narrow_badge != other.narrow_badge
+        self.list_w != other.list_w
+            || (self.eff_col_w - other.eff_col_w).abs() > 0.5
+            || self.narrow_badge != other.narrow_badge
     }
+}
+
+/// A top-level block index in `Document::blocks`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DocBlock(pub(crate) usize);
+
+fn remap_doc_block(b: DocBlock, lo: usize, old_hi: usize, new_hi: usize) -> Option<DocBlock> {
+    if b.0 < lo {
+        Some(b)
+    } else if b.0 < old_hi {
+        None
+    } else {
+        Some(DocBlock(b.0 - old_hi + new_hi))
+    }
+}
+
+/// A replacement can leave two disjoint pieces of a pending interval.
+fn retained_ranges(r: Range<usize>, lo: usize, old_hi: usize, new_hi: usize) -> impl Iterator<Item = Range<usize>> {
+    let left = r.start..r.end.min(lo);
+    let right = r.start.max(old_hi)..r.end;
+    [
+        (!left.is_empty()).then_some(left),
+        (!right.is_empty()).then(|| right.start - old_hi + new_hi..right.end - old_hi + new_hi),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Pending height-estimate updates collected between frames and flushed once
@@ -247,14 +276,66 @@ impl ColumnLayout {
 pub(crate) struct HeightDirty {
     all: bool,
     viewport_h: bool,
-    rows: Vec<usize>,
-    ranges: Vec<Range<usize>>,
-    keep_reading_line: Option<usize>,
-    last_visible: Option<usize>,
-    last_fn_host: Option<usize>,
+    rows: Vec<DocBlock>,
+    ranges: Vec<Range<DocBlock>>,
+    list_ranges: Vec<Range<crate::motion::ListRow>>,
+    keep_reading_blocks: Vec<DocBlock>,
+    keep_reading_scroll_gen: Option<u64>,
+    last_visible: Option<DocBlock>,
+    last_fn_host: Option<DocBlock>,
+    live_resized_all: bool,
+    live_resized_vp_h: bool,
+    live_resized_rows: Vec<DocBlock>,
 }
 
 impl HeightDirty {
+    /// Drops all pending updates and cached tail markers when the whole note is replaced.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Moves or drops all noted document-block indices and ranges after replacing
+    /// `lo..old_hi` with `lo..new_hi`.
+    pub(crate) fn remap_edit(
+        &mut self,
+        lo: usize,
+        old_hi: usize,
+        new_hi: usize,
+        pin: &mut Option<crate::quoteedit::ReadingPin>,
+    ) {
+        *pin = pin.take().and_then(|mut pin| {
+            pin.path.block = remap_doc_block(DocBlock(pin.path.block), lo, old_hi, new_hi)?.0;
+            Some(pin)
+        });
+        if lo == old_hi && lo == new_hi {
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        self.rows = rows.into_iter().filter_map(|b| remap_doc_block(b, lo, old_hi, new_hi)).collect();
+        let ranges = std::mem::take(&mut self.ranges);
+        for r in ranges {
+            self.ranges.extend(
+                retained_ranges(r.start.0..r.end.0, lo, old_hi, new_hi)
+                    .map(|part| DocBlock(part.start)..DocBlock(part.end)),
+            );
+        }
+        let keep = std::mem::take(&mut self.keep_reading_blocks);
+        self.keep_reading_blocks = keep
+            .into_iter()
+            .filter_map(|b| remap_doc_block(b, lo, old_hi, new_hi))
+            .collect();
+        if self.keep_reading_blocks.is_empty() {
+            self.keep_reading_scroll_gen = None;
+        }
+        self.last_visible = self.last_visible.and_then(|b| remap_doc_block(b, lo, old_hi, new_hi));
+        self.last_fn_host = self.last_fn_host.and_then(|b| remap_doc_block(b, lo, old_hi, new_hi));
+        let live_rows = std::mem::take(&mut self.live_resized_rows);
+        self.live_resized_rows = live_rows
+            .into_iter()
+            .filter_map(|b| remap_doc_block(b, lo, old_hi, new_hi))
+            .collect();
+    }
+
     pub(crate) fn mark_all(&mut self) {
         self.all = true;
     }
@@ -263,55 +344,123 @@ impl HeightDirty {
         self.viewport_h = true;
     }
 
-    pub(crate) fn mark_row(&mut self, ix: usize, keep_reading_line: bool) {
+    fn note_keep_reading(&mut self, scroll_gen: u64, blocks: impl IntoIterator<Item = DocBlock>) {
+        if self.keep_reading_scroll_gen.is_some_and(|g| g != scroll_gen) {
+            self.keep_reading_blocks.clear();
+        }
+        self.keep_reading_scroll_gen = Some(scroll_gen);
+        self.keep_reading_blocks.extend(blocks);
+    }
+
+    pub(crate) fn mark_row(&mut self, ix: DocBlock, keep_reading_gen: Option<u64>) {
         self.rows.push(ix);
-        if keep_reading_line {
-            self.keep_reading_line.get_or_insert(ix);
+        if let Some(scroll_gen) = keep_reading_gen {
+            self.note_keep_reading(scroll_gen, [ix]);
         }
     }
 
-    pub(crate) fn mark_range(&mut self, range: Range<usize>, keep_reading_line: bool) {
+    pub(crate) fn mark_range(&mut self, range: Range<DocBlock>, keep_reading_gen: Option<u64>) {
         if range.start < range.end {
-            if keep_reading_line {
-                self.keep_reading_line.get_or_insert(range.start);
+            if let Some(scroll_gen) = keep_reading_gen {
+                self.note_keep_reading(scroll_gen, (range.start.0..range.end.0).map(DocBlock));
             }
             self.ranges.push(range);
         }
     }
 
-    pub(crate) fn mark_rows(&mut self, rows: impl IntoIterator<Item = usize>, keep_reading_line: bool) {
+    pub(crate) fn mark_rows(&mut self, rows: impl IntoIterator<Item = DocBlock>, keep_reading_gen: Option<u64>) {
         for ix in rows {
-            self.mark_row(ix, keep_reading_line);
+            self.mark_row(ix, keep_reading_gen);
         }
     }
 
-    pub(crate) fn take_keep_reading_line(&mut self) -> Option<usize> {
-        self.keep_reading_line.take()
+    pub(crate) fn mark_list_range(&mut self, range: Range<crate::motion::ListRow>) {
+        if range.start < range.end {
+            self.list_ranges.push(range);
+        }
     }
 
-    pub(crate) fn clear_last_visible(&mut self) {
-        self.last_visible = None;
-        self.last_fn_host = None;
+    /// Only the splice of the actual index slots moves pending animation rows.
+    pub(crate) fn remap_list_rows(&mut self, splice: Option<(usize, usize, usize)>) {
+        use crate::motion::ListRow;
+        let pending = std::mem::take(&mut self.list_ranges);
+        if let Some((lo, old_hi, new_hi)) = splice {
+            for r in pending {
+                self.list_ranges.extend(
+                    retained_ranges(r.start.0..r.end.0, lo, old_hi, new_hi)
+                        .map(|part| ListRow(part.start)..ListRow(part.end)),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn clear_keep_reading_line(&mut self) {
+        self.keep_reading_blocks.clear();
+        self.keep_reading_scroll_gen = None;
+    }
+
+    pub(crate) fn take_keep_reading_line(&mut self) -> Option<(Vec<usize>, u64)> {
+        let scroll_gen = self.keep_reading_scroll_gen.take()?;
+        let blocks = std::mem::take(&mut self.keep_reading_blocks);
+        if blocks.is_empty() {
+            return None;
+        }
+        Some((blocks.into_iter().map(|b| b.0).collect(), scroll_gen))
     }
 
     pub(crate) fn set_last_visible(&mut self, last_visible: Option<usize>) -> Option<usize> {
-        std::mem::replace(&mut self.last_visible, last_visible)
+        std::mem::replace(&mut self.last_visible, last_visible.map(DocBlock)).map(|b| b.0)
     }
 
     pub(crate) fn set_last_fn_host(&mut self, fn_host: Option<usize>) -> Option<usize> {
-        std::mem::replace(&mut self.last_fn_host, fn_host)
+        std::mem::replace(&mut self.last_fn_host, fn_host.map(DocBlock)).map(|b| b.0)
+    }
+
+    pub(crate) fn record_live_all(&mut self) {
+        self.live_resized_all = true;
+    }
+
+    pub(crate) fn record_live_vp_h(&mut self) {
+        self.live_resized_vp_h = true;
+    }
+
+    pub(crate) fn record_live_rows(&mut self, rows: &[usize]) {
+        self.live_resized_rows.extend(rows.iter().copied().map(DocBlock));
+    }
+
+    pub(crate) fn has_live_resized(&self) -> bool {
+        self.live_resized_all || self.live_resized_vp_h || !self.live_resized_rows.is_empty()
+    }
+
+    pub(crate) fn requeue_live_resized(&mut self) {
+        if std::mem::take(&mut self.live_resized_all) {
+            self.all = true;
+        }
+        if std::mem::take(&mut self.live_resized_vp_h) {
+            self.viewport_h = true;
+        }
+        if !self.live_resized_rows.is_empty() {
+            self.rows.extend(self.live_resized_rows.drain(..));
+        }
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.all || self.viewport_h || !self.rows.is_empty() || !self.ranges.is_empty()
+        self.all
+            || self.viewport_h
+            || !self.rows.is_empty()
+            || !self.ranges.is_empty()
+            || !self.list_ranges.is_empty()
     }
 
-    pub(crate) fn take(&mut self) -> (bool, bool, Vec<usize>, Vec<Range<usize>>) {
+    pub(crate) fn take(
+        &mut self,
+    ) -> (bool, bool, Vec<DocBlock>, Vec<Range<DocBlock>>, Vec<Range<crate::motion::ListRow>>) {
         (
             std::mem::take(&mut self.all),
             std::mem::take(&mut self.viewport_h),
             std::mem::take(&mut self.rows),
             std::mem::take(&mut self.ranges),
+            std::mem::take(&mut self.list_ranges),
         )
     }
 }
@@ -4016,5 +4165,62 @@ mod tests {
             e.list.viewport_bounds().size.width
         });
         assert!(edit_w2 < px(600.0));
+    }
+
+    #[test]
+    fn pending_ranges_follow_only_their_own_splice() {
+        use crate::motion::ListRow;
+        for (edit, expected) in [
+            ((2, 2, 4), vec![5..9]),
+            ((5, 5, 6), vec![3..5, 6..8]),
+            ((3, 7, 3), vec![]),
+            ((5, 6, 6), vec![3..5, 6..7]),
+            ((7, 9, 7), vec![3..7]),
+        ] {
+            let mut d = HeightDirty::default();
+            d.mark_range(DocBlock(3)..DocBlock(7), None);
+            d.mark_list_range(ListRow(3)..ListRow(7));
+            d.remap_edit(edit.0, edit.1, edit.2, &mut None);
+            d.remap_list_rows(Some(edit));
+            let (_, _, _, blocks, rows) = d.take();
+            assert_eq!(blocks.into_iter().map(|r| r.start.0..r.end.0).collect::<Vec<_>>(), expected);
+            assert_eq!(rows.into_iter().map(|r| r.start.0..r.end.0).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn height_dirty_remaps_edits_and_resets() {
+        let mut d = HeightDirty::default();
+        d.mark_row(DocBlock(5), None);
+        d.mark_row(DocBlock(10), Some(1));
+        d.mark_row(DocBlock(15), Some(1));
+        d.mark_range(DocBlock(8)..DocBlock(16), None);
+        d.mark_list_range(crate::motion::ListRow(3)..crate::motion::ListRow(4));
+        d.set_last_visible(Some(20));
+        d.set_last_fn_host(Some(19));
+        d.record_live_rows(&[12, 18]);
+
+        // Replace 9..12 with 9..10 (removes 2 blocks covering 10 and 11).
+        d.remap_edit(9, 12, 10, &mut None);
+        let (all, vp_h, rows, ranges, list_ranges) = d.take();
+        assert!(!all && !vp_h);
+        assert_eq!(rows, vec![DocBlock(5), DocBlock(13)]);
+        assert_eq!(ranges, vec![DocBlock(8)..DocBlock(9), DocBlock(10)..DocBlock(14)]);
+        assert_eq!(list_ranges, vec![crate::motion::ListRow(3)..crate::motion::ListRow(4)]);
+        assert_eq!(d.take_keep_reading_line(), Some((vec![13], 1)));
+        assert_eq!(d.set_last_visible(None), Some(18));
+        assert_eq!(d.set_last_fn_host(None), Some(17));
+        assert!(d.has_live_resized());
+        d.requeue_live_resized();
+        let (_, _, live_rows, _, _) = d.take();
+        assert_eq!(live_rows, vec![DocBlock(16)]);
+
+        d.mark_row(DocBlock(2), Some(3));
+        d.mark_list_range(crate::motion::ListRow(7)..crate::motion::ListRow(8));
+        d.set_last_visible(Some(4));
+        d.reset();
+        assert!(!d.is_dirty());
+        assert!(d.take_keep_reading_line().is_none());
+        assert_eq!(d.set_last_visible(None), None);
     }
 }

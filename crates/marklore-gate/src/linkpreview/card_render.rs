@@ -320,8 +320,9 @@ impl NotePeek {
                 self.drag.as_ref().map(|d| d.kind),
                 Some(super::float_win::DragKind::Resize(_))
             );
-            if !is_resizing_drag || self.resize_flush_due.replace(false) {
-                self.flush_loaded_heights(f32::from(inner_w), body_h);
+            let flush_due = !is_resizing_drag || self.resize_flush_due.replace(false);
+            if !flush_due {
+                loaded.note_all_dirty();
             }
             let is_footnote_preview = loaded.is_footnote_preview;
             let footnote_preview_num = loaded.footnote_preview_num;
@@ -330,6 +331,9 @@ impl NotePeek {
             let preview_list = loaded.list.clone();
             let peek_scroll = peek_weak.clone();
             let peek_flats = peek_weak.clone();
+            let peek_flush = peek_weak.clone();
+            let metrics = Rc::new(Cell::new((inner_w, body_h)));
+            let laid_out = metrics.clone();
             let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
                 if let Some(ent) = peek_scroll.upgrade() {
                     ent.update(cx, |pk, _| {
@@ -351,7 +355,30 @@ impl NotePeek {
                 .size_full()
                 .text_size(base_style.size)
                 .child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            if flush_due
+                                && let Some(ent) = peek_flush.upgrade()
+                            {
+                                let list_w = f32::from(bounds.size.width);
+                                let actual_inner_w = super::folds::card_inner_width(list_w);
+                                let actual_body_h = if f32::from(bounds.size.height) > 1.0 {
+                                    f32::from(bounds.size.height)
+                                } else {
+                                    body_h
+                                };
+                                laid_out.set((px(actual_inner_w), actual_body_h));
+                                ent.read(cx).flush_loaded_heights(list_w, actual_inner_w, actual_body_h);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
                     list(loaded.list.clone(), move |ix, window, _cx| {
+                        let (inner_w, body_h) = metrics.get();
                         #[cfg(test)]
                         super::arrival::worked::ROWS.with(|n| n.set(n.get() + 1));
                         let Some(entry) = doc.blocks.get(ix) else {

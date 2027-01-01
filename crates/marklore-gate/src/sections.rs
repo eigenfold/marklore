@@ -1796,14 +1796,31 @@ mod tests {
             }
         }
 
+        fn scroll_to_row(vcx: &mut VisualTestContext, ed: &Entity<Editor>, item_ix: usize) {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.0) });
+                cx.notify();
+            }));
+        }
+
+        fn offscreen_estimate(vcx: &mut VisualTestContext, ed: &Entity<Editor>, row: usize) -> f32 {
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.laid_out_item_range().contains(&row), "row {row} is visible");
+                assert!(!list.is_item_measured(row), "row {row} was measured");
+                f32::from(list.item_span(row).expect("offscreen estimate").1)
+            })
+        }
+
         fn draw_frames(vcx: &mut VisualTestContext, count: usize) {
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             for _ in 0..count {
                 vcx.run_until_parked();
-                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                let callbacks = vcx.update(|w, cx| w.simulate_next_frame(cx));
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                if callbacks == 0 {
                     break;
                 }
-                vcx.update(|w, cx| w.draw(cx).clear(cx));
             }
         }
 
@@ -1816,6 +1833,7 @@ mod tests {
 
         fn init_pane(vcx: &mut VisualTestContext, pane: &Entity<Pane>, width: f32) -> Entity<Editor> {
             let ed = pane.read_with(vcx, |p, _| p.editor.clone());
+            vcx.update(|w, _| w.activate_window());
             vcx.simulate_resize(gpui::size(px(width), px(600.0)));
             draw_frames(vcx, 2);
             ed
@@ -1826,8 +1844,190 @@ mod tests {
         }
 
         #[test]
+        fn offscreen_rows_follow_mode_fold_wrap_and_pane_width() {
+            let mut text = spacers(40);
+            let code_row = 40usize;
+            let wrap_row = 41usize;
+            let cols_row = 82usize;
+            text.push_str(&format!("```rust\n{}```\n\n", "a\n".repeat(40)));
+            text.push_str(&format!("```rust\n{}\n```\n\n", "w".repeat(200)));
+            text.push_str(&spacers(40));
+            text.push_str(
+                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n",
+            );
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+
+            // 1. Bare test editor opens in Read mode: off-screen 40-line code block is folded and unmeasured.
+            let read_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "code row must start unmeasured off-screen");
+                f32::from(list.item_span(code_row).expect("folded code hint").1)
+            });
+            scroll_to_row(vcx, &ed, code_row);
+            draw_frames(vcx, 2);
+            let read_drawn = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(list.is_item_measured(code_row), "code row must be measured after scrolling in");
+                f32::from(list.bounds_for_item(code_row).expect("code row measured").size.height)
+            });
+            assert!((read_est - read_drawn).abs() <= 24.0, "read folded: est={read_est} drawn={read_drawn}");
+
+            // 2. Scroll back to top and switch Read -> Edit: off-screen estimate grows while unmeasured.
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.cancel_reveal();
+                    e.clear_reading_pin();
+                    e.list.pause_idle_measure(true);
+                });
+            });
+            draw_frames(vcx, 2);
+            let edit_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "code row must be unmeasured off-screen after Edit switch");
+                f32::from(list.item_span(code_row).expect("edit code hint").1)
+            });
+            assert!(edit_est > read_est + 200.0, "mode switch must unfold off-screen code: read={read_est} edit={edit_est}");
+            scroll_to_row(vcx, &ed, code_row);
+            draw_frames(vcx, 2);
+            let edit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("edit code measured").size.height));
+            assert!((edit_est - edit_drawn).abs() <= 24.0, "edit unfolded: est={edit_est} drawn={edit_drawn}");
+
+            // 3. Switch back to Read, unfold row 40 via code_open + note_height_row.
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                    e.set_mode(Mode::Read, w, cx);
+                    e.clear_reading_pin();
+                    e.list.pause_idle_measure(true);
+                    assert!(e.set_code_open(&TextPath::top(code_row), true));
+                    e.note_height_row(code_row, false);
+                });
+            });
+            draw_frames(vcx, 2);
+            let open_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "open code in Read must remain unmeasured off-screen");
+                f32::from(list.item_span(code_row).expect("open code hint").1)
+            });
+            assert!((open_est - edit_est).abs() <= 1.0, "open code in Read must match Edit: open={open_est} edit={edit_est}");
+
+            // 4. Toggle wrap off on off-screen row 41.
+            let wrap_on_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(wrap_row), "wrap row must be unmeasured off-screen");
+                f32::from(list.item_span(wrap_row).expect("wrap on hint").1)
+            });
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    assert!(e.set_code_wrapped(&TextPath::top(wrap_row), false));
+                    e.note_height_row(wrap_row, false);
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 2);
+            let wrap_off_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(wrap_row), "wrap off row must remain unmeasured off-screen");
+                f32::from(list.item_span(wrap_row).expect("wrap off hint").1)
+            });
+            assert!(wrap_off_est < wrap_on_est, "unwrapping long line must reduce estimate: on={wrap_on_est} off={wrap_off_est}");
+            scroll_to_row(vcx, &ed, wrap_row);
+            draw_frames(vcx, 2);
+            let wrap_off_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap off measured").size.height));
+            assert!((wrap_off_est - wrap_off_drawn).abs() <= 24.0, "wrap off: est={wrap_off_est} drawn={wrap_off_drawn}");
+
+            // 5. Resize pane narrower while columns row is off-screen.
+            scroll_to_row(vcx, &ed, 0);
+            draw_frames(vcx, 2);
+            let cols_wide_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(cols_row), "cols row must be unmeasured off-screen");
+                f32::from(list.item_span(cols_row).expect("wide cols hint").1)
+            });
+            pane.update(vcx, |p, cx| {
+                p.width = 360.0;
+                cx.notify();
+            });
+            draw_frames(vcx, 3);
+            let cols_narrow_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(cols_row), "narrow cols row must remain unmeasured off-screen");
+                f32::from(list.item_span(cols_row).expect("narrow cols hint").1)
+            });
+            assert!(cols_narrow_est > cols_wide_est, "narrow pane must stack/grow columns: wide={cols_wide_est} narrow={cols_narrow_est}");
+            scroll_to_row(vcx, &ed, cols_row);
+            draw_frames(vcx, 2);
+            let cols_narrow_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("narrow cols measured").size.height));
+            assert!((cols_narrow_est - cols_narrow_drawn).abs() <= 48.0, "narrow cols: est={cols_narrow_est} drawn={cols_narrow_drawn}");
+        }
+
+        #[test]
+        fn diagram_height_before_and_after_compile_and_zoom() {
+            crate::diagram_view::forget_all_for_test();
+            let mut text = spacers(40);
+            let diag_row = 40usize;
+            text.push_str("```mermaid\ngraph TD\nDH1-->DH2\nDH2-->DH3\nDH3-->DH4\n```\n");
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Diagram.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+
+            // 1. Before compile finishes: assert pending placeholder estimate == first drawn height alone.
+            let pending_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "diagram row must start unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("pending diagram hint").1)
+            });
+            let compiles_before = crate::diagram_view::stats().compiles;
+            scroll_to_row(vcx, &ed, diag_row);
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            let pending_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("pending diagram measured").size.height));
+            assert!((pending_est - pending_drawn).abs() <= 1.0, "before compile: est={pending_est} drawn={pending_drawn}");
+
+            // 2. After compile finishes: record fit height, scroll away, apply 2x inline zoom,
+            //    and verify the off-screen estimate updates while unmeasured and matches drawn within 1 px.
+            draw_frames(vcx, 4);
+            assert!(crate::diagram_view::stats().compiles > compiles_before, "diagram compile must finish");
+            let fit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled diagram measured").size.height));
+            scroll_to_row(vcx, &ed, 0);
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                assert!(crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(diag_row), Some(2.0), cx));
+            });
+            draw_frames(vcx, 2);
+            let zoomed_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "zoomed diagram must remain unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("zoomed diagram hint").1)
+            });
+            assert!(zoomed_est > fit_drawn, "2x zoom must exceed fit height: fit={fit_drawn} zoomed={zoomed_est}");
+            scroll_to_row(vcx, &ed, diag_row);
+            draw_frames(vcx, 2);
+            let zoomed_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("zoomed diagram measured").size.height));
+            assert!((zoomed_est - zoomed_drawn).abs() <= 1.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
+        }
+
+        #[test]
         fn heading_fold_and_unfold_buttons_update_offscreen_estimates() {
-            let mut text = String::from("## FoldMe\n\n");
+            let mut text = spacers(40);
+            let head_row = 40usize;
+            let target = 90usize;
+            text.push_str("## FoldMe\n\n");
             text.push_str(&spacers(60));
             text.push_str("## After\n\nTail paragraph.\n");
             let mut cx = gpui::TestAppContext::single();
@@ -1838,28 +2038,53 @@ mod tests {
                 Pane { editor, width: 1000.0 }
             });
             let ed = init_pane(vcx, &pane, 1000.0);
+            scroll_to_row(vcx, &ed, head_row);
+            draw_frames(vcx, 2);
+            let before = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(target), "target row must be unmeasured off-screen before fold");
+                f32::from(list.item_span(target).expect("before fold hint").1)
+            });
+            assert!(before > 10.0, "before fold must be positive: {before}");
+
             let btn = vcx.debug_bounds("section-fold:0").expect("heading fold button painted");
             vcx.simulate_click(btn.center(), gpui::Modifiers::none());
+            scroll_to_row(vcx, &ed, 0);
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
-                let e = ed.read(cx);
-                assert_eq!(f32::from(e.list.item_span(50).expect("folded row hint").1), 0.0);
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(target), "folded target must remain unmeasured off-screen");
+                assert_eq!(f32::from(list.item_span(target).expect("folded row hint").1), 0.0);
             });
+
+            scroll_to_row(vcx, &ed, head_row);
+            draw_frames(vcx, 2);
             let btn2 = vcx.debug_bounds("section-fold:0").expect("heading unfold button painted");
             vcx.simulate_click(btn2.center(), gpui::Modifiers::none());
             draw_frames(vcx, 2);
-            let est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(50).expect("unfolded hint").1));
+            let est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(target), "unfolded target must remain unmeasured off-screen");
+                f32::from(list.item_span(target).expect("unfolded hint").1)
+            });
             assert!(est > 10.0, "unfolded off-screen row must have positive estimate: {est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 50, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, target);
             draw_frames(vcx, 2);
-            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(50).expect("measured row 50").size.height));
-            assert!((est - drawn).abs() <= 24.0, "unfolded row 50: est={est} drawn={drawn}");
+            let drawn = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(list.is_item_measured(target), "unfolded target must measure when scrolled in");
+                f32::from(list.bounds_for_item(target).expect("measured target").size.height)
+            });
+            assert!((est - drawn).abs() <= 24.0, "unfolded target: est={est} drawn={drawn}");
         }
 
         #[test]
         fn fold_all_action_updates_offscreen_estimates() {
-            let mut text = String::from("## One\n\n");
-            text.push_str(&spacers(60));
+            let mut text = spacers(40);
+            let row_one = 50usize;
+            let row_two = 63usize;
+            text.push_str("## One\n\n");
+            text.push_str(&spacers(20));
             text.push_str("## Two\n\n");
             text.push_str(&spacers(5));
             let mut cx = gpui::TestAppContext::single();
@@ -1870,6 +2095,12 @@ mod tests {
                 Pane { editor, width: 1000.0 }
             });
             let ed = init_pane(vcx, &pane, 1000.0);
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(row_one) && !list.is_item_measured(row_two));
+                assert!(f32::from(list.item_span(row_one).expect("before 50").1) > 10.0);
+                assert!(f32::from(list.item_span(row_two).expect("before 63").1) > 10.0);
+            });
             vcx.update(|w, cx| {
                 w.activate_window();
                 let f = ed.read(cx).focus.clone();
@@ -1878,17 +2109,27 @@ mod tests {
             });
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
-                let e = ed.read(cx);
-                assert_eq!(f32::from(e.list.item_span(50).expect("folded row 50").1), 0.0);
-                assert_eq!(f32::from(e.list.item_span(63).expect("folded row 63").1), 0.0);
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(row_one), "row_one must remain unmeasured off-screen");
+                assert!(!list.is_item_measured(row_two), "row_two must remain unmeasured off-screen");
+                assert_eq!(f32::from(list.item_span(row_one).expect("folded row 50").1), 0.0);
+                assert_eq!(f32::from(list.item_span(row_two).expect("folded row 63").1), 0.0);
+            });
+            scroll_to_row(vcx, &ed, 40);
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert_eq!(f32::from(list.bounds_for_item(row_one).expect("measured folded 50").size.height), 0.0);
+                assert_eq!(f32::from(list.bounds_for_item(row_two).expect("measured folded 63").size.height), 0.0);
             });
         }
 
         #[test]
         fn search_opens_heading_and_long_code_and_updates_estimate() {
-            let mut text = String::from("## Hidden\n\n");
+            let mut text = spacers(40);
+            text.push_str("## Hidden\n\n");
             text.push_str(&spacers(60));
-            let code_row = 61usize;
+            let code_row = 101usize;
             text.push_str(&format!("```rust\n{}let needle_xyz = 1;\n```\n", "a\n".repeat(40)));
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
@@ -1905,21 +2146,110 @@ mod tests {
             });
             draw_frames(vcx, 2);
             vcx.update(|_, cx| {
+                assert!(!ed.read(cx).list.is_item_measured(code_row));
                 assert_eq!(f32::from(ed.read(cx).list.item_span(code_row).expect("folded code").1), 0.0);
             });
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     e.reveal_find_match_at("needle_xyz", Some((code_row, 0)), w, cx);
                     e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
-            let est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("opened code hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            let est = offscreen_estimate(vcx, &ed, code_row);
+            assert!(est > 0.0);
+            scroll_to_row(vcx, &ed, code_row);
             draw_frames(vcx, 2);
             let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("measured code").size.height));
             assert!((est - drawn).abs() <= 24.0, "search unfolded code: est={est} drawn={drawn}");
+        }
+
+        #[test]
+        fn search_opens_long_code_only_and_updates_offscreen_estimate() {
+            let mut text = spacers(60);
+            let code_row = 60usize;
+            text.push_str(&format!("```rust\n{}let needle_code = 1;\n```\n", "a\n".repeat(40)));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let folded_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "code row must start unmeasured off-screen");
+                f32::from(list.item_span(code_row).expect("folded code hint").1)
+            });
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.reveal_find_match_at("needle_code", Some((code_row, 0)), w, cx);
+                    e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 2);
+            let open_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "opened code must remain unmeasured off-screen");
+                f32::from(list.item_span(code_row).expect("opened code hint").1)
+            });
+            assert!(open_est > folded_est + 200.0, "search must unfold code estimate: folded={folded_est} open={open_est}");
+            scroll_to_row(vcx, &ed, code_row);
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("measured code").size.height));
+            assert!((open_est - drawn).abs() <= 24.0, "search unfolded code: est={open_est} drawn={drawn}");
+        }
+
+        #[test]
+        fn search_opens_folded_heading_only_and_updates_offscreen_estimate() {
+            let mut text = spacers(40);
+            let target = 90usize;
+            text.push_str("## Hidden\n\n");
+            text.push_str(&spacers(49));
+            text.push_str("needle_heading_body\n\n");
+            text.push_str(&spacers(10));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Heights.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(0, cx)));
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(target), "folded target must be unmeasured off-screen");
+                assert_eq!(f32::from(list.item_span(target).expect("folded target").1), 0.0);
+            });
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.reveal_find_match_at("needle_heading_body", Some((target, 0)), w, cx);
+                    e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                });
+            });
+            draw_frames(vcx, 2);
+            let open_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(target), "unfolded target must remain unmeasured off-screen");
+                f32::from(list.item_span(target).expect("unfolded target hint").1)
+            });
+            assert!(open_est > 10.0, "search unfolding heading must restore estimate: {open_est}");
+            scroll_to_row(vcx, &ed, target);
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(target).expect("measured target").size.height));
+            assert!((open_est - drawn).abs() <= 24.0, "search unfolded heading: est={open_est} drawn={drawn}");
         }
 
         #[test]
@@ -1939,8 +2269,10 @@ mod tests {
             let ed = init_pane(vcx, &pane, 1000.0);
             let eid = ed.entity_id();
 
+            let folded_est = offscreen_estimate(vcx, &ed, code_row);
+            let wrapped_est = offscreen_estimate(vcx, &ed, wrap_row);
             // Expand button on folded long code block (Read mode).
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, code_row);
             draw_frames(vcx, 2);
             let folded_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("folded code drawn").size.height));
             let fold_btn = crate::rawdraw::codetoolbar::shot_toolbar(Some(eid), &TextPath::top(code_row))
@@ -1949,21 +2281,29 @@ mod tests {
                 .expect("expand button");
             vcx.simulate_click(fold_btn.center(), gpui::Modifiers::none());
             vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
+                ed.update(cx, |e, cx| {
                     e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    cx.notify();
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
-            let open_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("open code hint").1));
+            let open_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(code_row), "expanded code must remain unmeasured off-screen");
+                f32::from(list.item_span(code_row).expect("open code hint").1)
+            });
+            assert!(open_est > folded_est);
             assert!(open_est > folded_drawn + 200.0, "expand must grow estimate: folded={folded_drawn} open={open_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, code_row);
             draw_frames(vcx, 2);
             let open_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("open code drawn").size.height));
             assert!((open_est - open_drawn).abs() <= 24.0, "expanded code: est={open_est} drawn={open_drawn}");
 
             // Wrap button on long single-line code block.
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, wrap_row);
             draw_frames(vcx, 2);
             let wrap_on_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap on drawn").size.height));
             let wrap_btn = crate::rawdraw::codetoolbar::shot_toolbar(Some(eid), &TextPath::top(wrap_row))
@@ -1972,15 +2312,23 @@ mod tests {
                 .expect("wrap button");
             vcx.simulate_click(wrap_btn.center(), gpui::Modifiers::none());
             vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
+                ed.update(cx, |e, cx| {
                     e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    cx.notify();
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
-            let wrap_off_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap off hint").1));
+            let wrap_off_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(wrap_row), "wrap off row must remain unmeasured off-screen");
+                f32::from(list.item_span(wrap_row).expect("wrap off hint").1)
+            });
+            assert!(wrap_off_est < wrapped_est);
             assert!(wrap_off_est < wrap_on_drawn, "wrap off must shrink estimate: on={wrap_on_drawn} off={wrap_off_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, wrap_row);
             draw_frames(vcx, 2);
             let wrap_off_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap off drawn").size.height));
             assert!((wrap_off_est - wrap_off_drawn).abs() <= 24.0, "wrap off: est={wrap_off_est} drawn={wrap_off_drawn}");
@@ -1988,9 +2336,10 @@ mod tests {
 
         #[test]
         fn diagram_source_and_zoom_buttons_update_offscreen_estimates() {
+            crate::diagram_view::forget_all_for_test();
             let mut text = spacers(60);
             let diag_row = 60usize;
-            text.push_str("```mermaid\ngraph TD\nS1-->S2\nS2-->S3\nS3-->S4\nS4-->S5\n```\n");
+            text.push_str("```mermaid\ngraph TD\nDSZ1-->DSZ2\nDSZ2-->DSZ3\nDSZ3-->DSZ4\nDSZ4-->DSZ5\n```\n");
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
             let (pane, vcx) = cx.add_window_view(move |_, cx| {
@@ -2001,14 +2350,17 @@ mod tests {
             let ed = init_pane(vcx, &pane, 1000.0);
             let eid = ed.entity_id();
 
+            let compiles_before = crate::diagram_view::stats().compiles;
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     e.set_mode(Mode::Edit, w, cx);
                     e.clear_reading_pin();
+                    e.list.pause_idle_measure(true);
                     e.list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 4);
+            assert!(crate::diagram_view::stats().compiles > compiles_before, "diagram compile must finish");
             let fit_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled diagram").size.height));
 
             // Zoom in via real button.
@@ -2018,31 +2370,46 @@ mod tests {
                 .expect("zoom in bounds");
             vcx.simulate_click(zoom_in.center(), gpui::Modifiers::none());
             vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
+                ed.update(cx, |e, cx| {
                     e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    cx.notify();
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
-            let zoomed_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("zoomed hint").1));
+            let zoomed_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "zoomed diagram must remain unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("zoomed hint").1)
+            });
             assert!(zoomed_est > fit_drawn, "zoom in must grow estimate: fit={fit_drawn} zoomed={zoomed_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, diag_row);
             draw_frames(vcx, 2);
             let zoomed_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("zoomed drawn").size.height));
-            assert!((zoomed_est - zoomed_drawn).abs() <= 2.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
+            assert!((zoomed_est - zoomed_drawn).abs() <= 1.0, "zoomed: est={zoomed_est} drawn={zoomed_drawn}");
 
             // Open diagram source via real button.
             let code_btn = vcx.debug_bounds("diagram-code").expect("diagram source button");
             vcx.simulate_click(code_btn.center(), gpui::Modifiers::none());
             vcx.update(|_, cx| {
-                ed.update(cx, |e, _| {
+                ed.update(cx, |e, cx| {
                     e.clear_reading_pin();
+                    e.cancel_reveal();
+                    e.list.pause_idle_measure(true);
+                    cx.notify();
                     e.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 });
             });
             draw_frames(vcx, 2);
-            let src_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("diagram source hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            let src_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "diagram source must remain unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("diagram source hint").1)
+            });
+            assert!((src_est - zoomed_drawn).abs() > 10.0, "diagram source must replace zoomed estimate: zoomed={zoomed_drawn} src={src_est}");
+            scroll_to_row(vcx, &ed, diag_row);
             draw_frames(vcx, 2);
             let src_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("diagram source drawn").size.height));
             assert!((src_est - src_drawn).abs() <= 24.0, "diagram source: est={src_est} drawn={src_drawn}");
@@ -2050,9 +2417,10 @@ mod tests {
 
         #[test]
         fn diagram_compile_finishing_updates_offscreen_estimate() {
+            crate::diagram_view::forget_all_for_test();
             let mut text = spacers(60);
             let diag_row = 60usize;
-            text.push_str("```mermaid\ngraph TD\nU1-->U2\nU2-->U3\nU3-->U4\nU4-->U5\nU5-->U6\n```\n");
+            text.push_str("```mermaid\ngraph TD\nDCF1-->DCF2\nDCF2-->DCF3\nDCF3-->DCF4\nDCF4-->DCF5\nDCF5-->DCF6\n```\n");
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
             let (pane, vcx) = cx.add_window_view(move |_, cx| {
@@ -2063,20 +2431,34 @@ mod tests {
             let ed = init_pane(vcx, &pane, 1000.0);
 
             // Pending placeholder estimate matches first drawn height alone.
-            let pending_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("pending hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            let pending_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "pending diagram must start unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("pending hint").1)
+            });
+            let compiles_before = crate::diagram_view::stats().compiles;
+            scroll_to_row(vcx, &ed, diag_row);
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             let pending_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("pending drawn").size.height));
             assert!((pending_est - pending_drawn).abs() <= 1.0, "before compile: est={pending_est} drawn={pending_drawn}");
 
+            assert!(crate::diagram_view::is_compiling_for_test());
             // Scroll away BEFORE compile finishes; once it completes, off-screen estimate must update.
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
-            draw_frames(vcx, 4);
-            let compiled_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(diag_row).expect("compiled offscreen hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, 0);
+            draw_frames(vcx, 6);
+            assert!(crate::diagram_view::stats().compiles > compiles_before, "diagram compile must finish while off-screen");
+            assert!(!crate::diagram_view::is_compiling_for_test());
+            assert!(crate::diagram_view::stats().rasters_started > 0, "diagram compilation failed");
+            let compiled_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(diag_row), "compiled diagram must remain unmeasured off-screen");
+                f32::from(list.item_span(diag_row).expect("compiled offscreen hint").1)
+            });
+            assert!((compiled_est - pending_est).abs() > 20.0, "compiled estimate must differ from pending: pending={pending_est} compiled={compiled_est}");
+            scroll_to_row(vcx, &ed, diag_row);
             draw_frames(vcx, 2);
             let compiled_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("compiled drawn").size.height));
-            assert!((compiled_est - compiled_drawn).abs() <= 2.0, "compiled offscreen: est={compiled_est} drawn={compiled_drawn}");
+            assert!((compiled_est - compiled_drawn).abs() <= 1.0, "compiled offscreen: est={compiled_est} drawn={compiled_drawn}");
         }
 
         #[test]
@@ -2131,6 +2513,7 @@ mod tests {
 
             // 1. Wide pane shrink 1000 -> 960 updates off-screen layout and wrap_row estimate (bug 2).
             resize_and_settle(vcx, 1000.0, 600.0);
+            let wrap_1000_est = offscreen_estimate(vcx, &ed, wrap_row);
             let layout_1000 = vcx.update(|_, cx| ed.read(cx).modes.estimated_layout.expect("layout 1000"));
             resize_and_settle(vcx, 960.0, 600.0);
             let layout_960 = vcx.update(|_, cx| ed.read(cx).modes.estimated_layout.expect("layout 960"));
@@ -2138,30 +2521,36 @@ mod tests {
                 layout_960.eff_col_w < layout_1000.eff_col_w - 20.0,
                 "wide shrink 1000->960 must shrink estimated eff_col_w: {layout_1000:?} -> {layout_960:?}"
             );
-            let wrap_960_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(wrap_row).expect("wrap 960 hint").1));
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            let wrap_960_est = offscreen_estimate(vcx, &ed, wrap_row);
+            assert!(wrap_960_est >= wrap_1000_est);
+            scroll_to_row(vcx, &ed, wrap_row);
             draw_frames(vcx, 2);
             let wrap_960_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(wrap_row).expect("wrap 960 drawn").size.height));
             assert!((wrap_960_est - wrap_960_drawn).abs() <= one_line, "wide shrink 960 wrap: est={wrap_960_est} drawn={wrap_960_drawn}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, 0);
             draw_frames(vcx, 2);
 
             // 2. Narrow window 360 stacks columns off-screen.
-            let cols_wide_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("wide cols").1));
+            let cols_wide_est = offscreen_estimate(vcx, &ed, cols_row);
             resize_and_settle(vcx, 360.0, 600.0);
-            let cols_narrow_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(cols_row).expect("narrow cols").1));
+            let cols_narrow_est = offscreen_estimate(vcx, &ed, cols_row);
             assert!(cols_narrow_est > cols_wide_est, "narrow pane must stack columns: wide={cols_wide_est} narrow={cols_narrow_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: cols_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, cols_row);
             draw_frames(vcx, 2);
             let cols_narrow_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("narrow cols drawn").size.height));
             assert!((cols_narrow_est - cols_narrow_drawn).abs() <= 2.0 * one_line, "narrow cols: est={cols_narrow_est} drawn={cols_narrow_drawn}");
 
-            // 3. Height-only resize keeps already-measured non-diagram row and updates off-screen diagram row.
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) }));
+            // 3. Height-only resize keeps already-measured off-screen non-diagram row and updates off-screen diagram row.
+            scroll_to_row(vcx, &ed, wrap_row);
             draw_frames(vcx, 2);
-            assert!(vcx.update(|_, cx| ed.read(cx).list.bounds_for_item(wrap_row).is_some()));
+            assert!(vcx.update(|_, cx| ed.read(cx).list.is_item_measured(wrap_row)));
+            // Scroll away so wrap_row is off-screen yet measured when height changes.
+            scroll_to_row(vcx, &ed, 0);
+            draw_frames(vcx, 2);
             let (h_before, diag_tall) = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
+                assert!(!list.laid_out_item_range().contains(&wrap_row) && list.is_item_measured(wrap_row), "wrap_row must be off-screen and measured");
+                assert!(!list.is_item_measured(diag_row), "diag_row must be off-screen and unmeasured");
                 (
                     f32::from(list.item_span(wrap_row).expect("measured wrap").1),
                     f32::from(list.item_span(diag_row).expect("tall diag hint").1),
@@ -2170,6 +2559,8 @@ mod tests {
             resize_and_settle(vcx, 360.0, 400.0);
             let (h_after, diag_short) = vcx.update(|_, cx| {
                 let list = &ed.read(cx).list;
+                assert!(!list.laid_out_item_range().contains(&wrap_row) && list.is_item_measured(wrap_row), "height-only resize must keep off-screen measured wrap_row");
+                assert!(!list.is_item_measured(diag_row), "diag_row must remain unmeasured off-screen");
                 (
                     f32::from(list.item_span(wrap_row).expect("kept wrap").1),
                     f32::from(list.item_span(diag_row).expect("short diag hint").1),
@@ -2177,7 +2568,7 @@ mod tests {
             });
             assert!((h_before - h_after).abs() < 0.5, "height-only resize must keep non-diagram row: {h_before} vs {h_after}");
             assert!(diag_short < diag_tall - 40.0, "height-only resize must shrink off-screen diagram: {diag_tall} -> {diag_short}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: diag_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, diag_row);
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             let diag_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(diag_row).expect("short diag drawn").size.height));
             assert!((diag_short - diag_drawn).abs() <= 1.0, "height-only off-screen diagram: est={diag_short} drawn={diag_drawn}");
@@ -2201,6 +2592,7 @@ mod tests {
             let ed = init_pane(vcx, &pane, 1000.0);
             let (layout_before, cols_before) = vcx.update(|_, cx| {
                 let e = ed.read(cx);
+                assert!(!e.list.is_item_measured(cols_row));
                 (
                     e.modes.estimated_layout.expect("initial layout"),
                     f32::from(e.list.item_span(cols_row).expect("initial cols hint").1),
@@ -2226,11 +2618,12 @@ mod tests {
             draw_frames(vcx, 2);
             let cols_after = vcx.update(|_, cx| {
                 let e = ed.read(cx);
+                assert!(!e.list.is_item_measured(cols_row));
                 assert!(!e.modes.window_live_resize.get(), "finishing split drag must clear window_live_resize");
                 f32::from(e.list.item_span(cols_row).expect("settled cols hint").1)
             });
             assert!(cols_after > cols_before, "finishing split drag must update off-screen columns: {cols_before} -> {cols_after}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: cols_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, cols_row);
             draw_frames(vcx, 2);
             let cols_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).expect("settled cols drawn").size.height));
             assert!((cols_after - cols_drawn).abs() <= 48.0, "split drag settled cols: est={cols_after} drawn={cols_drawn}");
@@ -2266,18 +2659,281 @@ mod tests {
             vcx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
             draw_frames(vcx, 2);
 
-            let std_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("standard code").1));
+            let std_est = offscreen_estimate(vcx, &ed, code_row);
             let mut next = s;
             next.reading_style = crate::settings::ReadingStyle::Compact;
             vcx.update(|w, cx| shell.update(cx, |sh, cx| sh.apply_settings(next, w, cx)));
+            vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
             draw_frames(vcx, 2);
-            let compact_est = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(code_row).expect("compact code").1));
+            let compact_est = offscreen_estimate(vcx, &ed, code_row);
             assert!(compact_est < std_est, "compact code line-height must shrink estimate: std={std_est} compact={compact_est}");
-            vcx.update(|_, cx| ed.read(cx).list.scroll_to(ListOffset { item_ix: code_row, offset_in_item: px(0.0) }));
+            scroll_to_row(vcx, &ed, code_row);
             draw_frames(vcx, 2);
             let compact_drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(code_row).expect("compact code drawn").size.height));
             assert!((compact_est - compact_drawn).abs() <= 24.0, "compact code: est={compact_est} drawn={compact_drawn}");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn second_edit_before_draw_shifts_pending_height_update() {
+            let mut text = spacers(65);
+            text.push_str("Tail paragraph.\n");
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Shift.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let old_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(60));
+                f32::from(list.item_span(60).expect("row 60 hint").1)
+            });
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
+                    e.doc.blocks[60].block = long_doc.blocks[0].block.clone();
+                    e.bump_rev();
+                    e.blocks_edited(60, 61, 61);
+                    // Second edit before drawing inserts one block at index 10.
+                    let ins_doc = marklore_core::Document::open("Inserted.\n");
+                    e.doc.blocks.insert(10, ins_doc.blocks[0].clone());
+                    e.bump_rev();
+                    e.blocks_edited(10, 10, 11);
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 2);
+            let shifted_est = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(61), "shifted row 61 must remain unmeasured off-screen");
+                f32::from(list.item_span(61).expect("shifted row 61 hint").1)
+            });
+            assert!(shifted_est > old_est + 60.0, "second edit must shift dirty row 60 -> 61: old={old_est} shifted={shifted_est}");
+            scroll_to_row(vcx, &ed, 61);
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(61).expect("row 61 drawn").size.height));
+            assert!((shifted_est - drawn).abs() <= 48.0, "shifted row 61: est={shifted_est} drawn={drawn}");
+
+            // Source-pane range replacement also shifts pending height updates without wiping measured rows.
+            scroll_to_row(vcx, &ed, 0);
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    assert!(e.list.is_item_measured(61) && !e.list.is_item_measured(50));
+                    let long_doc = marklore_core::Document::open(&format!("{}\n", "word ".repeat(60)));
+                    e.doc.blocks[50].block = long_doc.blocks[0].block.clone();
+                    e.bump_rev();
+                    e.blocks_edited(50, 51, 51);
+                    let with_head = format!("From source.\n\n{}", e.doc.save());
+                    e.replace_whole_document_text_from_source(&with_head, cx);
+                });
+            });
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(list.is_item_measured(62), "range source replacement must keep measured row 61 -> 62");
+                assert!(!list.is_item_measured(51), "shifted row 50 -> 51 must stay unmeasured off-screen");
+                let est51 = f32::from(list.item_span(51).expect("shifted row 51 hint").1);
+                assert!(est51 > old_est + 60.0, "source range replacement must shift dirty row 50 -> 51: {est51}");
+            });
+        }
+
+        #[test]
+        fn reading_pin_batch_manual_scroll_and_caret_reveal_priority() {
+            // Keep the exposed reading line inside the same paragraph even
+            // when the editing toolbar covers the top of the list.
+            let text = format!("{}{}\n\n{}", spacers(20), "word ".repeat(200), spacers(69));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("PinBatch.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let h = e.list.item_span(20).unwrap().1;
+                    e.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: h * 0.5 });
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 2);
+            // (a) Top block listed second in batch must still install a reading pin.
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    e.note_height_rows([80usize, 20usize], true);
+                    let (cands, scroll_gen) = e.modes.height_dirty.take_keep_reading_line().expect("candidates queued");
+                    assert_eq!(cands, vec![80, 20]);
+                    e.capture_reading_pin(&cands, scroll_gen);
+                    assert!(e.has_pending_pin(), "batch must inspect all candidates, not only first");
+                    e.clear_reading_pin();
+                });
+            });
+            // (b) Manual scroll clears an un-taken keep-reading request.
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.note_height_rows([80usize, 20usize], true);
+                    e.note_manual_scroll(cx);
+                    assert!(e.modes.height_dirty.take_keep_reading_line().is_none(), "manual scroll must clear pending keep-reading batch");
+                });
+            });
+            // (c) Explicit caret reveal must stay live and beat a pending reading pin.
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(Mode::Edit, w, cx);
+                    e.clear_reading_pin();
+                    e.list.pause_idle_measure(true);
+                    let h = e.list.item_span(20).unwrap().1;
+                    e.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: h * 0.5 });
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 2);
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.note_height_rows([20usize], true);
+                    let (cands, scroll_gen) = e.modes.height_dirty.take_keep_reading_line().expect("candidates");
+                    e.capture_reading_pin(&cands, scroll_gen);
+                    assert!(e.has_pending_pin());
+                    e.caret.path = TextPath::top(85);
+                    e.caret.at = 0;
+                    e.request_reveal();
+                    assert!(!e.has_pending_pin(), "explicit caret reveal must cancel reading pin");
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 3);
+            let revealed = vcx.update(|_, cx| ed.read(cx).list.laid_out_item_range().contains(&85));
+            assert!(revealed, "explicit caret reveal must bring block 85 into view");
+        }
+
+        #[test]
+        fn visible_tail_cache_scans_once_for_folded_long_note() {
+            let mut text = String::from("## TailFold\n\n");
+            text.push_str(&spacers(2000));
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("TailCache.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            crate::sectionfold::VISIBLE_TAIL_SCANS.with(|n| n.set(0));
+            vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(0, cx)));
+            draw_frames(vcx, 2);
+            let scans_frame = crate::sectionfold::VISIBLE_TAIL_SCANS.with(|n| n.get());
+            assert_eq!(scans_frame, 1, "fold + flush + full render must scan folded long tail once, got {scans_frame}");
+            let scans_cached = vcx.update(|_, cx| {
+                crate::sectionfold::VISIBLE_TAIL_SCANS.with(|n| n.set(0));
+                let e = ed.read(cx);
+                let mut last = None;
+                for _ in 0..100 {
+                    last = e.last_visible_row();
+                    let _ = e.last_visible_doc_block();
+                    let _ = e.footnote_host_list_item();
+                }
+                assert_eq!(last, Some(0));
+                crate::sectionfold::VISIBLE_TAIL_SCANS.with(|n| n.get())
+            });
+            assert_eq!(scans_cached, 0, "repeated reads for unchanged state must reuse cached tail, got {scans_cached}");
+        }
+
+        #[test]
+        fn live_resize_row_rechecked_when_drag_returns_to_original_width() {
+            let mut text = spacers(60);
+            let cols_row = 60usize;
+            text.push_str(
+                "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\nLeft column text that wraps when the pane becomes narrow.\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nRight column text that wraps when the pane becomes narrow.\n\n</div>\n</div>\n",
+            );
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("LiveReturn.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let cols_1000 = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(cols_row));
+                f32::from(list.item_span(cols_row).expect("cols 1000").1)
+            });
+
+            vcx.update(|_, cx| crate::editsplit::set_split_drag_lists_fast(&ed, true, false, cx));
+            pane.update(vcx, |p, cx| {
+                p.width = 360.0;
+                cx.notify();
+            });
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.note_height_row(cols_row, false);
+                    cx.notify();
+                });
+            });
+            draw_frames(vcx, 2);
+            let cols_mid = offscreen_estimate(vcx, &ed, cols_row);
+            assert!(cols_mid > cols_1000, "mid-drag update at 360 must grow cols_row: {cols_1000} -> {cols_mid}");
+
+            pane.update(vcx, |p, cx| {
+                p.width = 1000.0;
+                cx.notify();
+            });
+            vcx.update(|_, cx| {
+                crate::editsplit::set_split_drag_lists_fast(&ed, false, true, cx);
+                ed.read(cx).list.pause_idle_measure(true);
+            });
+            draw_frames(vcx, 2);
+            let cols_back = vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                assert!(!list.is_item_measured(cols_row));
+                f32::from(list.item_span(cols_row).expect("cols back").1)
+            });
+            scroll_to_row(vcx, &ed, cols_row);
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(cols_row).unwrap().size.height));
+            assert!((cols_back - drawn).abs() <= 48.0, "restored columns: est={cols_back} drawn={drawn}");
+            assert!((cols_back - cols_1000).abs() < 0.5, "returning to 1000 must restore cols_row estimate: {cols_1000} vs {cols_back}");
+        }
+
+        #[test]
+        fn flush_height_updates_keeps_dirty_when_list_len_mismatched() {
+            let text = spacers(90);
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (pane, vcx) = cx.add_window_view(move |_, cx| {
+                let editor = test_editor("Mismatch.md".into(), &text, cx);
+                editor.read(cx).list.pause_idle_measure(true);
+                Pane { editor, width: 1000.0 }
+            });
+            let ed = init_pane(vcx, &pane, 1000.0);
+            let before = offscreen_estimate(vcx, &ed, 60);
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let len = e.doc.blocks.len();
+                    let long = marklore_core::Document::open(&"word ".repeat(60));
+                    e.doc.blocks[60].block = long.blocks[0].block.clone();
+                    e.bump_rev();
+                    e.blocks_edited(60, 61, 61);
+                    e.list.splice(len..len, 1);
+                    assert!(!e.flush_height_updates(1000.0, 600.0));
+                    assert!(e.has_pending_height_updates(), "mismatched list length must keep pending dirty rows");
+                    e.list.splice(len..len + 1, 0);
+                    e.flush_height_updates(1000.0, 600.0);
+                    assert!(!e.has_pending_height_updates(), "matching list length must consume pending dirty rows");
+                    cx.notify();
+                });
+            });
+            let after = offscreen_estimate(vcx, &ed, 60);
+            assert!(after > before + 60.0, "delayed estimate: {before} -> {after}");
+            scroll_to_row(vcx, &ed, 60);
+            draw_frames(vcx, 2);
+            let drawn = vcx.update(|_, cx| f32::from(ed.read(cx).list.bounds_for_item(60).unwrap().size.height));
+            assert!((after - drawn).abs() <= 48.0, "delayed estimate={after} drawn={drawn}");
         }
     }
 }

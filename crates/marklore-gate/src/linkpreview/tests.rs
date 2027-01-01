@@ -4584,6 +4584,7 @@ mod suite {
         let diag_row = 82usize;
         let diag_lines: String = (0..60).map(|i| format!("D{i}-->D{}\n", i + 1)).collect();
         text.push_str(&format!("\n```mermaid\ngraph TD\n{diag_lines}```\n"));
+        text.push_str("\nAfter the diagram.\n");
         std::fs::write(&path, text).unwrap();
         let path = path.canonicalize().unwrap();
 
@@ -4594,6 +4595,7 @@ mod suite {
             w.set_scroll_layers(false);
             crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-peek-style", s.body_size, dir.join("settings.cfg"), w, cx)
         });
+        vcx.update(|w, _| w.activate_window());
         vcx.simulate_resize(size(px(1200.0), px(800.0)));
         vcx.run_until_parked();
         let (ed, peek) = vcx.update(|_, cx| {
@@ -4609,34 +4611,48 @@ mod suite {
         vcx.run_until_parked();
         vcx.update(|w, cx| w.draw(cx).clear(cx));
 
+        let show_row = |vcx: &mut gpui::VisualTestContext, item_ix| {
+            vcx.update(|_, cx| peek.update(cx, |pk, cx| {
+                pk.loaded().unwrap().list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.0) });
+                cx.notify();
+            }));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
         let std_code = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(code_row).expect("code hint").1)
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.is_item_measured(code_row));
+            f32::from(list.item_span(code_row).expect("code hint").1)
         });
         let mut next = s;
         next.reading_style = crate::settings::ReadingStyle::Compact;
         vcx.update(|w, cx| shell.update(cx, |sh, cx| sh.apply_settings(next, w, cx)));
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let compact_code = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(code_row).expect("compact code hint").1)
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.is_item_measured(code_row));
+            f32::from(list.item_span(code_row).expect("compact code hint").1)
         });
         assert!(compact_code < std_code, "preview card compact style must shrink code height: {std_code} -> {compact_code}");
-        vcx.update(|w, cx| {
-            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: code_row, offset_in_item: px(0.0) });
-            w.draw(cx).clear(cx);
-        });
+        show_row(vcx, code_row);
         let code_drawn = vcx.update(|_, cx| {
             f32::from(peek.read(cx).loaded().expect("loaded").list.bounds_for_item(code_row).expect("code drawn").size.height)
         });
         assert!((compact_code - code_drawn).abs() <= 24.0, "compact code: est={compact_code} drawn={code_drawn}");
 
-        // Equal-width height-only card resize: keeps measured non-diagram row and updates off-screen diagram row.
+        // Equal-width height-only card resize: keeps already-measured off-screen non-diagram row and updates off-screen diagram row.
+        show_row(vcx, 0);
         let diag_tall = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(diag_row).expect("tall diag hint").1)
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.laid_out_item_range().contains(&code_row) && list.is_item_measured(code_row), "code_row must be off-screen and measured");
+            assert!(!list.is_item_measured(diag_row), "diag_row must be off-screen and unmeasured");
+            f32::from(list.item_span(diag_row).expect("tall diag hint").1)
         });
         vcx.simulate_resize(size(px(1200.0), px(360.0)));
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let (code_kept, diag_short) = vcx.update(|_, cx| {
             let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.laid_out_item_range().contains(&code_row) && list.is_item_measured(code_row), "height-only card resize must keep off-screen measured row");
+            assert!(!list.is_item_measured(diag_row), "diag_row must remain unmeasured off-screen");
             (
                 f32::from(list.item_span(code_row).expect("kept code").1),
                 f32::from(list.item_span(diag_row).expect("short diag hint").1),
@@ -4644,30 +4660,65 @@ mod suite {
         });
         assert!((code_kept - code_drawn).abs() < 0.5, "height-only card resize must keep measured row: {code_drawn} vs {code_kept}");
         assert!(diag_short < diag_tall - 40.0, "height-only card resize must shrink off-screen diagram: {diag_tall} -> {diag_short}");
+        show_row(vcx, diag_row);
+        let diag_drawn = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded().expect("loaded").list.bounds_for_item(diag_row).expect("short diag drawn").size.height)
+        });
+        assert!((diag_short - diag_drawn).abs() <= 24.0, "height-only card diagram: est={diag_short} drawn={diag_drawn}");
 
-        // Clamp card in a narrow window, unwrap an off-screen code row, verify estimate uses actual card width.
-        vcx.update(|_, cx| {
-            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+        // Clamp card in a narrow window with wrapping enabled: estimate must reflect actual clamped width.
+        show_row(vcx, 0);
+        let wide_wrapped_h = vcx.update(|_, cx| {
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.is_item_measured(wrap_row), "wrap_row must be unmeasured off-screen");
+            f32::from(list.item_span(wrap_row).expect("wide wrapped hint").1)
         });
         vcx.simulate_resize(size(px(420.0), px(500.0)));
         vcx.update(|w, cx| w.draw(cx).clear(cx));
-        let wrapped_h = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(wrap_row).expect("wrapped hint").1)
+        let narrow_wrapped_h = vcx.update(|_, cx| {
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(!list.is_item_measured(wrap_row), "narrow wrap_row must remain unmeasured off-screen");
+            f32::from(list.item_span(wrap_row).expect("narrow wrapped hint").1)
         });
+        assert!(
+            narrow_wrapped_h > wide_wrapped_h + 15.0,
+            "clamped narrow card must wrap long code line taller: wide={wide_wrapped_h} narrow={narrow_wrapped_h}"
+        );
+        show_row(vcx, wrap_row);
+        let narrow_wrapped_drawn = vcx.update(|_, cx| {
+            let list = &peek.read(cx).loaded().expect("loaded").list;
+            assert!(list.is_item_measured(wrap_row), "narrow wrap_row must be measured after scrolling in");
+            f32::from(list.bounds_for_item(wrap_row).expect("narrow wrapped drawn").size.height)
+        });
+        assert!((narrow_wrapped_h - narrow_wrapped_drawn).abs() <= 24.0, "clamped narrow wrapped card: est={narrow_wrapped_h} drawn={narrow_wrapped_drawn}");
+        show_row(vcx, 0);
         vcx.update(|_, cx| {
-            peek.update(cx, |pk, cx| pk.set_code_wrapped(&TextPath::top(wrap_row), false, cx));
+            peek.update(cx, |pk, cx| {
+                pk.set_code_wrapped(&TextPath::top(wrap_row), false, cx);
+                // An early pass with the wrong row count must leave the
+                // wrap change for the next real card layout.
+                let loaded = pk.loaded().unwrap();
+                let list = &loaded.list;
+                let len = list.item_count();
+                list.splice(len..len, 1);
+                pk.flush_loaded_heights(
+                    f32::from(list.viewport_bounds().size.width),
+                    loaded.estimated_inner_w.get(),
+                    loaded.estimated_viewport_h.get(),
+                );
+                list.splice(len..len + 1, 0);
+            });
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let unwrapped_h = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.item_span(wrap_row).expect("unwrapped hint").1)
+            let list = &peek.read(cx).loaded().unwrap().list;
+            assert!(!list.is_item_measured(wrap_row));
+            f32::from(list.item_span(wrap_row).expect("unwrapped hint").1)
         });
-        assert!(unwrapped_h < wrapped_h, "unwrapping in clamped card must shrink row: {wrapped_h} -> {unwrapped_h}");
-        vcx.update(|w, cx| {
-            peek.read(cx).loaded().expect("loaded").list.scroll_to(gpui::ListOffset { item_ix: wrap_row, offset_in_item: px(0.0) });
-            w.draw(cx).clear(cx);
-        });
+        assert!(unwrapped_h < narrow_wrapped_h, "unwrapping in clamped card must shrink row: {narrow_wrapped_h} -> {unwrapped_h}");
+        show_row(vcx, wrap_row);
         let unwrapped_drawn = vcx.update(|_, cx| {
-            f32::from(peek.read(cx).loaded().expect("loaded").list.bounds_for_item(wrap_row).expect("unwrapped drawn").size.height)
+            f32::from(peek.read(cx).loaded().unwrap().list.bounds_for_item(wrap_row).expect("unwrapped drawn").size.height)
         });
         assert!((unwrapped_h - unwrapped_drawn).abs() <= 24.0, "unwrapped clamped card: est={unwrapped_h} drawn={unwrapped_drawn}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -652,6 +652,7 @@ impl Editor {
             if let Some(patch) = rebase {
                 self.undo.rebase(patch);
             }
+            self.list.reset(self.doc.blocks.len());
             self.bump_rev();
             self.caret = self.sanitize_caret_cached(self.caret.clone());
             self.anchor = None;
@@ -704,7 +705,7 @@ impl Editor {
         let (new_doc, next_diff) = self.open_reader_doc(text);
         self.diff_offsets = next_diff;
         let old_open = self.raw_block_open();
-        let mut old = self.replace_doc(new_doc);
+        let mut old = self.replace_doc_preserving_heights(new_doc);
         let prev_rev = self.bump_rev();
         let new = &self.doc.blocks;
         let lo = old
@@ -2298,6 +2299,7 @@ impl Editor {
     pub(crate) fn swap_generated_index_document(&mut self, doc: Document, saved: String) {
         if !self.is_generated_index() { return; }
         self.doc = doc; self.baseline.rebase_keep_id(saved); self.bump_rev();
+        self.reset_document_heights();
     }
 
     pub(crate) fn apply_proposal_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2443,15 +2445,12 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        self.modes.height_dirty.clear_last_visible();
         if let Some(owner_id) = self.modes.folds.owner_id() {
             crate::diagram_view::clear_editor_host_widths(owner_id);
         }
         if self.is_index_view() {
             let hints = self.estimate_doc_rows(0.0, 0.0, 0..self.doc.blocks.len(), None, None);
             crate::scrollbar::set_item_height_hints(&self.list, hints);
-        } else {
-            self.note_heights_all();
         }
         self.settle();
         self.on_find_doc_edited(cx);
@@ -2839,7 +2838,6 @@ impl Editor {
         self.last_spy_sent = None;
         self.zoom_pin = None;
         self.clear_reading_pin();
-        self.drag.pending_pin = None;
         if self.dragging {
             self.drag.pending_drag_sample = self.drag.last_pos;
             self.drag.follows_page = true;

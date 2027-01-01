@@ -1548,18 +1548,14 @@ impl Editor {
             || matches!(self.doc.node(path), Some(Block::Paragraph(ins)) if marklore_core::images::is_image_line(ins))
     }
 
-    fn pick_reading_pin(&mut self, remeasured_block: Option<usize>) -> Option<ReadingPin> {
+    fn pick_reading_pin(&mut self, remeasured_block: Option<usize>, scroll_gen: u64) -> Option<ReadingPin> {
         self.sync_cached_hit_positions();
         let raw_view = self.list.viewport_bounds();
         if raw_view.size.height <= px(0.0) {
             return None;
         }
-        let view = if remeasured_block.is_none() {
-            let eff = self.effective_drag_viewport();
-            if eff.size.height > px(0.0) { eff } else { raw_view }
-        } else {
-            raw_view
-        };
+        let eff = self.effective_drag_viewport();
+        let view = if eff.size.height > px(0.0) { eff } else { raw_view };
         let mut candidates: Vec<(TextPath, Pixels)> = Vec::new();
         let mut char_ats: Vec<(TextPath, Option<(usize, bool)>)> = Vec::new();
         for (path, (bounds, lay)) in &self.painted {
@@ -1592,34 +1588,50 @@ impl Editor {
             wait_width_frames: 0,
             start_list_w: f32::from(raw_view.size.width),
             last_y: None,
-            scroll_gen: self.smooth_scroll.generation(),
+            scroll_gen,
         })
     }
 
-    pub(crate) fn capture_reading_pin(&mut self, remeasured_block: usize) {
-        if self.drag_state().pending_pin.is_some() {
+    pub(crate) fn capture_reading_pin(&mut self, candidates: &[usize], scroll_gen: u64) {
+        if candidates.is_empty()
+            || self.drag_state().pending_pin.is_some()
+            || self.zoom_pin.is_some()
+            || self.has_pending_reveal()
+            || self.smooth_scroll.generation() != scroll_gen
+        {
             return;
         }
+        let raw_view = self.list.viewport_bounds();
+        if raw_view.size.height <= px(0.0) {
+            return;
+        }
+        let eff = self.effective_drag_viewport();
+        let view = if eff.size.height > px(0.0) { eff } else { raw_view };
         let top = self.list.logical_scroll_top();
-        if self.list_item_to_block(top.item_ix) != Some(remeasured_block) {
-            return;
-        }
-        let top_pad = self.places.get(remeasured_block).map_or(px(0.0), |p| px(p.space_above))
-            + if top.item_ix == 0 { self.note_top_inset } else { px(0.0) };
-        if top.offset_in_item <= top_pad + px(0.5) {
-            return;
-        }
-        if let Some(pin) = self.pick_reading_pin(Some(remeasured_block)) {
+        let at_reading_line = candidates.iter().copied().find(|&b| {
+            let Some(item_ix) = self.block_to_list_item(b) else { return false };
+            if item_ix < top.item_ix {
+                return false;
+            }
+            let Some((y, h)) = self.list.item_span(item_ix) else { return false };
+            let padding = self.places.get(b).map_or(px(0.0), |p| px(p.space_above))
+                + if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+            y + padding < view.top() - px(0.5) && y + h > view.top()
+        });
+        if let Some(block) = at_reading_line
+            && let Some(pin) = self.pick_reading_pin(Some(block), scroll_gen)
+        {
             self.drag_state_mut().pending_pin = Some(pin);
         }
     }
 
     pub(crate) fn clear_reading_pin(&mut self) {
         self.drag_state_mut().pending_pin = None;
+        self.modes.height_dirty.clear_keep_reading_line();
     }
 
     pub(crate) fn capture_mode_reading_pin(&mut self) -> Option<ReadingPin> {
-        self.pick_reading_pin(None)
+        self.pick_reading_pin(None, self.smooth_scroll.generation())
     }
 
     pub(crate) fn install_mode_reading_pin(&mut self, mut pin: ReadingPin, split_changed: bool) {
@@ -1651,7 +1663,7 @@ impl Editor {
         };
         if pin.path != *path
             || self.zoom_pin.is_some()
-            || self.has_outline_target()
+            || self.has_pending_reveal()
             || self.smooth_scroll.generation() != pin.scroll_gen
             || pin.attempts_left == 0
         {
@@ -1694,7 +1706,7 @@ impl Editor {
     ) {
         if let Some(mut pin) = self.drag_state_mut().pending_pin.take()
             && self.zoom_pin.is_none()
-            && !self.has_outline_target()
+            && !self.has_pending_reveal()
             && self.smooth_scroll.generation() == pin.scroll_gen
             && pin.attempts_left > 0
         {
@@ -1714,9 +1726,6 @@ impl Editor {
                     pin.wait_width_frames = 0;
                 }
                 if let Some((bounds, lay)) = self.painted.get(&pin.path).cloned() {
-                    if pin.path == self.caret.path {
-                        self.cancel_reveal_if_caret();
-                    }
                     let cur_y = pin.current_y(bounds, &lay);
                     let dy = cur_y - pin.target_y;
                     if f32::from(dy).abs() <= 0.5 {

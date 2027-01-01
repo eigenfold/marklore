@@ -1375,15 +1375,19 @@ impl RenderOnce for CodeCard {
                                 .max(f32::from(e.list.viewport_bounds().size.height))
                                 .max(crate::motion::FOLD_SHORT_PX);
                             let max_fold_h = folded_code_h(f32::from(e.style.size));
-                            crate::motion::fold_set_anchor(owner, block_ix);
+                            let Some(item_ix) = e.block_to_list_item(block_ix) else {
+                                cx.notify();
+                                return;
+                            };
+                            crate::motion::fold_set_anchor(owner, item_ix);
                             crate::motion::fold_start(
                                 owner,
                                 e.doc_rev(),
                                 e.modes.mode as u8,
                                 crate::motion::FoldKey::Code(fold_path),
                                 target_expanded,
-                                block_ix,
-                                block_ix..block_ix + 1,
+                                item_ix,
+                                item_ix..item_ix + 1,
                                 max_fold_h,
                                 None,
                                 viewport_h,

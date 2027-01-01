@@ -1107,8 +1107,8 @@ impl StartContents {
         }
         let count = self.list.item_count();
         for r in &ranges {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
+            let lo = r.start.0.min(count);
+            let hi = r.end.0.min(count);
             if lo < hi {
                 self.list.remeasure_items(lo..hi);
             }
@@ -1428,7 +1428,7 @@ impl StartContents {
         let anchors: Vec<usize> = fold_started_anchor.into_iter().collect();
         let recent_len = self.recent_shown.len();
         let flat_rows_ref = &self.flat_rows;
-        let rebuilt = self.hierarchy.sync_variable_list(
+        let splice = self.hierarchy.sync_variable_list(
             &mut self.list,
             Some(&self.scrollbar),
             next_h_rows,
@@ -1473,7 +1473,7 @@ impl StartContents {
             restored_top,
             &anchors,
         );
-        if rebuilt {
+        if splice.is_none() {
             self.smooth.cancel();
             self.smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(
                 self.list.clone(),
@@ -1812,8 +1812,8 @@ impl Render for StartContents {
         }
         let count = self.list.item_count();
         for r in step.remeasure {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
+            let lo = r.start.0.min(count);
+            let hi = r.end.0.min(count);
             if lo < hi {
                 self.list.remeasure_items(lo..hi);
             }

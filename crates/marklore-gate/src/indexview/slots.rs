@@ -1297,7 +1297,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         (std::mem::take(&mut ix.hierarchy), same_sig, resized, restored_top)
     };
 
-    let rebuilt = {
+    let splice = {
         let doc_ref = &this_ed.doc;
         let ix_ref = this_ed.index_view.as_ref().unwrap();
         hierarchy.sync_variable_list(
@@ -1323,6 +1323,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             &fold_started_anchors,
         )
     };
+    this_ed.modes.height_dirty.remap_list_rows(splice);
+    let rebuilt = splice.is_none();
     if rebuilt {
         // Its glide would go on among the old rows.
         this_ed.smooth_scroll.cancel();
@@ -2107,7 +2109,7 @@ fn sync_slot_fold_clips(
     let final_h = project_index_hierarchy(new_slots);
     for key in &active_keys {
         if let Some((anchor_ix, _)) = clip_range_in(&final_h, key) {
-            crate::motion::fold_retarget(owner, key, anchor_ix);
+            crate::motion::fold_retarget(owner, key, crate::motion::ListRow(anchor_ix));
             if started.contains(key) {
                 started_anchors.push(anchor_ix);
             }
@@ -2145,7 +2147,7 @@ fn retarget_section_folds(this_ed: &mut Editor, owner: gpui::EntityId, block_to_
     let moving = crate::motion::fold_animating_sections(owner);
     for sec in map.list.iter().filter(|s| moving.contains(&s.key)) {
         if let Some(row) = row_of(sec.head) {
-            crate::motion::fold_retarget(owner, &crate::motion::FoldKey::Section(sec.key.clone()), row);
+            crate::motion::fold_retarget(owner, &crate::motion::FoldKey::Section(sec.key.clone()), crate::motion::ListRow(row));
         }
     }
     if let Some(row) = anchor_head.and_then(row_of) {

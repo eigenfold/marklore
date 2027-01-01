@@ -3452,7 +3452,12 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn apply_tab_restores_folded_section_and_open_details_estimates() {
-        let mut text = String::from("## Folded\n\n");
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("Preamble paragraph {i}.\n\n"));
+        }
+        text.push_str("## Folded\n\n");
+        let folded_row = 50usize;
         for i in 0..60 {
             text.push_str(&format!("Spacer paragraph {i}.\n\n"));
         }
@@ -3478,15 +3483,25 @@ mod tests {
             crate::shell::Shell::new(Some(p), Default::default(), style, "test-tab", s.body_size, settings_path, w, cx)
         });
         let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
-        vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            ed.read(cx).list.pause_idle_measure(true);
+        });
         vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
         vcx.update(|w, cx| w.draw(cx).clear(cx));
 
         let fold_key = vcx.update(|_, cx| ed.update(cx, |e, _| e.sections().list[0].key.clone()));
         let details_row = vcx.update(|_, cx| ed.read(cx).doc.blocks.len() - 1);
-        let collapsed_est = vcx.update(|_, cx| {
-            f32::from(ed.read(cx).list.item_span(details_row).expect("collapsed details hint").1)
+        let (before_50, collapsed_est) = vcx.update(|_, cx| {
+            let list = &ed.read(cx).list;
+            assert!(!list.is_item_measured(folded_row), "folded row must start unmeasured off-screen");
+            assert!(!list.is_item_measured(details_row), "details row must start unmeasured off-screen");
+            (
+                f32::from(list.item_span(folded_row).expect("before folded row hint").1),
+                f32::from(list.item_span(details_row).expect("collapsed details hint").1),
+            )
         });
+        assert!(before_50 > 10.0, "before folding row {folded_row} must be positive: {before_50}");
         let tab = TabState {
             path,
             mode: Mode::Read,
@@ -3501,30 +3516,45 @@ mod tests {
             draft: None,
             file_draft: None,
         };
-        vcx.update(|w, cx| shell.update(cx, |_, cx| apply_tab(&ed, &tab, w, cx)));
+        vcx.update(|w, cx| {
+            shell.update(cx, |_, cx| apply_tab(&ed, &tab, w, cx));
+            ed.read(cx).list.pause_idle_measure(true);
+        });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let open_est = vcx.update(|_, cx| {
-            let e = ed.read(cx);
-            assert_eq!(f32::from(e.list.item_span(50).expect("folded row 50").1), 0.0);
-            f32::from(e.list.item_span(details_row).expect("open details hint").1)
+            let list = &ed.read(cx).list;
+            assert!(!list.is_item_measured(folded_row), "folded row must remain unmeasured off-screen");
+            assert!(!list.is_item_measured(details_row), "details row must remain unmeasured off-screen");
+            assert_eq!(f32::from(list.item_span(folded_row).expect("folded row").1), 0.0);
+            f32::from(list.item_span(details_row).expect("open details hint").1)
         });
         assert!(
             open_est > collapsed_est + 20.0,
             "restored open details must grow off-screen estimate: {collapsed_est} -> {open_est}"
         );
+        let show = |vcx: &mut gpui::VisualTestContext, item_ix| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                e.list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: gpui::px(0.0) });
+                cx.notify();
+            }));
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        show(vcx, 40);
         vcx.update(|_, cx| {
-            ed.read(cx).list.scroll_to(gpui::ListOffset {
-                item_ix: details_row,
-                offset_in_item: gpui::px(0.0),
-            });
+            let list = &ed.read(cx).list;
+            assert_eq!(list.bounds_for_item(folded_row).unwrap().size.height, gpui::px(0.0));
+            assert!(!list.is_item_measured(details_row));
         });
+        show(vcx, details_row);
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         let open_drawn = vcx.update(|_, cx| {
-            f32::from(ed.read(cx).list.bounds_for_item(details_row).expect("open details drawn").size.height)
+            let list = &ed.read(cx).list;
+            assert!(list.is_item_measured(details_row), "details row must be measured after scrolling in");
+            f32::from(list.bounds_for_item(details_row).expect("open details drawn").size.height)
         });
         assert!(
             (open_est - open_drawn).abs() <= 24.0,

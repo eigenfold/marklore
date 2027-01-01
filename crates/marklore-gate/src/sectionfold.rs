@@ -470,6 +470,27 @@ pub struct OutlineFoldState {
     pub is_index: bool,
 }
 
+/// Cached tail rows for one state of document, folds, places and footnotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleTailCache {
+    pub doc_rev: u64,
+    pub blocks_len: usize,
+    pub is_read: bool,
+    pub fold_rev: u64,
+    pub has_hidden: bool,
+    pub places_rev: u64,
+    pub places_len: usize,
+    pub footnotes_rev: u64,
+    pub has_footnotes: bool,
+    pub last_visible: Option<usize>,
+    pub fn_host: Option<usize>,
+}
+
+#[cfg(all(test, feature = "shot"))]
+thread_local! {
+    pub(crate) static VISIBLE_TAIL_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The fold state of one note.
 #[derive(Default)]
 pub struct FoldState {
@@ -477,6 +498,7 @@ pub struct FoldState {
     map: Option<(u64, Rc<Sections>)>,
     hidden: Option<(u64, u64, Rc<Vec<bool>>)>,
     outline: Option<(u64, OutlineFoldState)>,
+    visible_tail: Cell<Option<VisibleTailCache>>,
     rev: u64,
     /// The caret's block and find's current block last seen: folds open
     /// when either moves into a folded section (Electron unfolds the place
@@ -511,6 +533,18 @@ impl FoldState {
 
     pub(crate) fn set_owner_id(&self, id: gpui::EntityId) {
         self.owner_id.set(Some(id));
+    }
+
+    pub(crate) fn visible_tail(&self) -> Option<VisibleTailCache> {
+        self.visible_tail.get()
+    }
+
+    pub(crate) fn set_visible_tail(&self, cache: VisibleTailCache) {
+        self.visible_tail.set(Some(cache));
+    }
+
+    pub(crate) fn has_hidden_for(&self, doc_rev: u64, fold_rev: u64) -> bool {
+        matches!(&self.hidden, Some((d, f, _)) if *d == doc_rev && *f == fold_rev)
     }
 }
 
@@ -575,13 +609,8 @@ impl Editor {
         if self.is_index_view() {
             crate::indexview::clear_fold_motions(self);
         }
-        let count = self.list.item_count();
         for r in &ranges {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
-            if lo < hi {
-                self.note_height_range(lo..hi, false);
-            }
+            self.note_list_row_range(r.clone());
         }
         if !ranges.is_empty() {
             cx.notify();
@@ -621,13 +650,8 @@ impl Editor {
         if step.scroll_adjust.abs() > 0.01 {
             self.list.scroll_by(px(step.scroll_adjust));
         }
-        let count = self.list.item_count();
         for r in step.remeasure {
-            let lo = r.start.min(count);
-            let hi = r.end.min(count);
-            if lo < hi {
-                self.note_height_range(lo..hi, false);
-            }
+            self.note_list_row_range(r);
         }
         if self.is_index_view() {
             if !step.settled.is_empty() {
@@ -880,32 +904,27 @@ impl Editor {
         } else {
             (Vec::new(), self.section_open_height_hint(map, s, &before, viewport_h))
         };
-        let head_item = if in_index {
-            self.block_to_list_item(sec.head).unwrap_or(sec.head)
-        } else {
-            sec.head
-        };
-        motion::fold_set_anchor(owner, head_item);
-        let settle_range = if in_index {
-            head_item..(head_item + 1)
-        } else if target_expanded {
-            sec.head..sec.end
-        } else {
-            sec.head..(sec.head + 1)
-        };
-        let animating = motion::fold_start(
-            owner,
-            self.doc_rev(),
-            self.modes.mode as u8,
-            motion::FoldKey::Section(key.clone()),
-            target_expanded,
-            head_item,
-            settle_range,
-            0.0,
-            open_h,
-            viewport_h,
-            motion::enabled(cx),
-        );
+        let animating = self.block_to_list_item(sec.head).is_some_and(|head_item| {
+            motion::fold_set_anchor(owner, head_item);
+            let settle_range = if !in_index && target_expanded {
+                sec.head..sec.end
+            } else {
+                head_item..head_item + 1
+            };
+            motion::fold_start(
+                owner,
+                self.doc_rev(),
+                self.modes.mode as u8,
+                motion::FoldKey::Section(key.clone()),
+                target_expanded,
+                head_item,
+                settle_range,
+                0.0,
+                open_h,
+                viewport_h,
+                motion::enabled(cx),
+            )
+        });
         if animating && !target_expanded && in_index {
             self.insert_section_fold_clip(key, clip_slots);
         }
@@ -916,12 +935,9 @@ impl Editor {
                 ix.section_fold_anchor = Some(sec.head);
                 ix.mark_dirty();
             }
-            let count = self.list.item_count();
-            if head_item < count {
-                self.note_height_row(sec.head, false);
-            }
+            self.note_height_row(sec.head, false);
         } else {
-            let count = self.list.item_count();
+            let count = self.doc.blocks.len();
             let hi = if animating && target_expanded {
                 (sec.head + 1).min(count)
             } else {
@@ -985,19 +1001,14 @@ impl Editor {
                 .max(f32::from(self.list.viewport_bounds().size.height))
                 .max(motion::FOLD_SHORT_PX);
             let top_ix = self.list.logical_scroll_top().item_ix;
-            let item_of = |ed: &Editor, b: usize| {
-                if in_index {
-                    ed.block_to_list_item(b).unwrap_or(b)
-                } else {
-                    b
-                }
-            };
-            let anchor_head = changed
+            let mut mapped = changed
                 .iter()
                 .map(|&(s, _)| map.list[s].head)
-                .find(|&h| item_of(self, h) >= top_ix)
-                .unwrap_or(map.list[changed[0].0].head);
-            motion::fold_set_anchor(owner, item_of(self, anchor_head));
+                .filter_map(|head| self.block_to_list_item(head).map(|row| (head, row)));
+            let anchor = mapped.clone().find(|&(_, row)| row >= top_ix).or_else(|| mapped.next());
+            if let Some((_, row)) = anchor {
+                motion::fold_set_anchor(owner, row);
+            }
             let mode_tag = self.modes.mode as u8;
             let before_rc = Rc::new(before.clone());
             let mut dirty_ranges: Vec<std::ops::Range<usize>> = Vec::new();
@@ -1010,7 +1021,12 @@ impl Editor {
                     inner_changed |= before.contains(&inner.key) != self.modes.folds.folded.contains(&inner.key);
                 }
                 self.modes.folds.clip_folded.remove(&sec.key);
-                let head_item = item_of(self, sec.head);
+                let Some(head_item) = self.block_to_list_item(sec.head) else {
+                    // An unmapped heading can acquire a row in the rebuild.
+                    // Only its document block is known before that.
+                    dirty_ranges.push(sec.head..sec.end);
+                    continue;
+                };
                 let (clip_slots, open_h) = if target_expanded {
                     (Vec::new(), None)
                 } else if in_index {
@@ -1056,7 +1072,7 @@ impl Editor {
             if in_index
                 && let Some(ix) = &mut self.index_view
             {
-                ix.section_fold_anchor = Some(anchor_head);
+                ix.section_fold_anchor = anchor.map(|(head, _)| head);
                 ix.mark_dirty();
             }
             let count = self.doc.blocks.len();
@@ -1208,7 +1224,7 @@ impl Editor {
                 .into_any_element(),
             );
         }
-        if !self.footnotes.is_empty() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
+        if !self.footnotes.is_empty() && self.last_visible_doc_block() == Some(ix) {
             let rails = self.modes.folds.rails.clone();
             let body_bits = f32::from(self.style.size).to_bits();
             out.push(

@@ -326,11 +326,68 @@ impl Editor {
         self.sync_footnotes_with(touch);
     }
 
+    fn visible_doc_tail(&self) -> (Option<usize>, Option<usize>) {
+        let is_read = self.modes.is_read();
+        let blocks_len = self.doc.blocks.len();
+        let fold_rev = self.modes.folds.rev();
+        let has_hidden = is_read && self.modes.folds.has_hidden_for(self.doc_rev(), fold_rev);
+        let has_footnotes = is_read && !self.footnotes.is_empty();
+        let doc_rev = self.doc_rev();
+        let places_rev = self.places_rev;
+        let places_len = self.places.len();
+        let footnotes_rev = self.footnotes_rev;
+        if let Some(c) = self.modes.folds.visible_tail()
+            && c.doc_rev == doc_rev
+            && c.blocks_len == blocks_len
+            && c.is_read == is_read
+            && c.fold_rev == fold_rev
+            && c.has_hidden == has_hidden
+            && c.places_rev == places_rev
+            && c.places_len == places_len
+            && c.footnotes_rev == footnotes_rev
+            && c.has_footnotes == has_footnotes
+        {
+            return (c.last_visible, c.fn_host);
+        }
+        #[cfg(all(test, feature = "shot"))]
+        crate::sectionfold::VISIBLE_TAIL_SCANS.with(|n| n.set(n.get() + 1));
+        let last_visible = if has_hidden {
+            crate::sections::last_visible_row(blocks_len, |j| self.folded_away(j))
+        } else {
+            blocks_len.checked_sub(1)
+        };
+        let fn_host = if !has_footnotes {
+            None
+        } else {
+            crate::sections::last_visible_row(last_visible.map_or(0, |lv| lv + 1), |j| {
+                self.folded_away(j) || self.places.get(j).is_some_and(|p| p.anchor)
+            })
+        };
+        self.modes.folds.set_visible_tail(crate::sectionfold::VisibleTailCache {
+            doc_rev,
+            blocks_len,
+            is_read,
+            fold_rev,
+            has_hidden,
+            places_rev,
+            places_len,
+            footnotes_rev,
+            has_footnotes,
+            last_visible,
+            fn_host,
+        });
+        (last_visible, fn_host)
+    }
+
+    pub(crate) fn last_visible_doc_block(&self) -> Option<usize> {
+        self.visible_doc_tail().0
+    }
+
     pub(crate) fn last_visible_row(&self) -> Option<usize> {
         if self.is_index_view() {
             self.list.item_count().checked_sub(1)
         } else {
-            crate::sections::last_visible_row(self.doc.blocks.len(), |j| self.folded_away(j))
+            self.visible_doc_tail().0
         }
     }
 
@@ -341,9 +398,7 @@ impl Editor {
         if let Some(ix) = self.index_view.as_ref().filter(|_| self.is_index_view()) {
             return ix.slots.len().checked_sub(1);
         }
-        crate::sections::last_visible_row(self.doc.blocks.len(), |j| {
-            self.folded_away(j) || self.places.get(j).is_some_and(|p| p.anchor)
-        })
+        self.visible_doc_tail().1
     }
 
     pub(crate) fn column_width_for_list(&self, list_w: f32) -> f32 {
@@ -371,7 +426,7 @@ impl Editor {
         let narrow_badge = list_w > 1.0
             && ((list_w - eff_col_w) * 0.5).max(0.0)
                 < crate::shell_style::layout::BACKLINK_BADGE_MARGIN_MIN;
-        crate::modes::ColumnLayout { eff_col_w, narrow_badge }
+        crate::modes::ColumnLayout { list_w, eff_col_w, narrow_badge }
     }
 
     pub(crate) fn block_width_and_badge_slot(
@@ -455,7 +510,11 @@ impl Editor {
             return;
         }
         self.invalidate_drawn_layout();
-        self.modes.height_dirty.mark_range(range, keep_reading_line);
+        let keep_gen = keep_reading_line.then(|| self.smooth_scroll.generation());
+        self.modes.height_dirty.mark_range(
+            crate::modes::DocBlock(range.start)..crate::modes::DocBlock(range.end),
+            keep_gen,
+        );
     }
 
     /// Notes that each row in `rows` needs a recomputed height estimate before the next layout.
@@ -469,17 +528,55 @@ impl Editor {
             return;
         }
         self.invalidate_drawn_layout();
-        self.modes.height_dirty.mark_rows(rows, keep_reading_line);
+        let keep_gen = keep_reading_line.then(|| self.smooth_scroll.generation());
+        self.modes
+            .height_dirty
+            .mark_rows(rows.map(crate::modes::DocBlock), keep_gen);
+    }
+
+    /// Notes that list rows in `range` (already converted to list coordinates) need remeasuring.
+    pub(crate) fn note_list_row_range(&mut self, range: std::ops::Range<crate::motion::ListRow>) {
+        if range.start >= range.end {
+            return;
+        }
+        self.invalidate_drawn_layout();
+        if self.is_index_view() {
+            self.modes.height_dirty.mark_list_range(range);
+        } else {
+            self.modes.height_dirty.mark_range(
+                crate::modes::DocBlock(range.start.0)..crate::modes::DocBlock(range.end.0),
+                None,
+            );
+        }
+    }
+
+    /// The new note has no row or reading position in common with the old one.
+    pub(crate) fn reset_document_heights(&mut self) {
+        self.clear_reading_pin();
+        self.modes.height_dirty.reset();
+        self.note_heights_all();
+    }
+
+    fn height_rows_ready(&self) -> bool {
+        let count = if let Some(ix) = self.index_view.as_ref().filter(|_| self.is_index_view()) {
+            ix.slots.len()
+        } else {
+            self.doc.blocks.len()
+        };
+        self.list.item_count() == count
     }
 
     /// Notes rows touched by an edit or restore that replaced `lo..old_hi` with `lo..new_hi`.
     pub(crate) fn note_edited_heights(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
-        if self.is_index_view() {
-            return;
-        }
+        self.modes.height_dirty.remap_edit(lo, old_hi, new_hi, &mut self.drag.pending_pin);
         self.note_height_range(lo..new_hi, false);
-        if old_hi != new_hi && lo > 0 {
-            self.note_height_row(lo - 1, false);
+        if old_hi != new_hi {
+            if lo > 0 {
+                self.note_height_row(lo - 1, false);
+            }
+            if new_hi < self.doc.blocks.len() {
+                self.note_height_row(new_hi, false);
+            }
         }
     }
 
@@ -506,38 +603,48 @@ impl Editor {
 
     pub(crate) fn has_pending_height_updates(&self) -> bool {
         self.modes.height_dirty.is_dirty()
+            || (!self.modes.window_live_resize.get() && self.modes.height_dirty.has_live_resized())
     }
 
     /// Computes and applies all noted height-estimate updates in one pass, after
     /// folds, hidden rows, and texts are up to date. Returns `true` when all rows
     /// were replaced (including measured heights).
     pub(crate) fn flush_height_updates(&mut self, list_w: f32, viewport_h: f32) -> bool {
+        if !self.height_rows_ready() {
+            return false;
+        }
+        let live = self.modes.window_live_resize.get();
+        if !live {
+            self.modes.height_dirty.requeue_live_resized();
+        }
         if self.modes.is_read() && !self.is_index_view() {
             let _ = self.hidden_blocks();
         }
-        let last_visible = self.last_visible_row();
-        let fn_host = (!self.is_index_view())
-            .then(|| self.footnote_host_list_item())
-            .flatten();
+        let (last_visible, fn_host) = if self.is_index_view() {
+            // Index slots own their tail padding. Never store a slot as a DocBlock.
+            (None, None)
+        } else {
+            self.visible_doc_tail()
+        };
         let prev_last_visible = self.modes.height_dirty.set_last_visible(last_visible);
         if prev_last_visible != last_visible {
             if let Some(prev) = prev_last_visible {
-                self.modes.height_dirty.mark_row(prev, false);
+                self.modes.height_dirty.mark_row(crate::modes::DocBlock(prev), None);
             }
             if let Some(cur) = last_visible {
-                self.modes.height_dirty.mark_row(cur, false);
+                self.modes.height_dirty.mark_row(crate::modes::DocBlock(cur), None);
             }
         }
         let prev_fn_host = self.modes.height_dirty.set_last_fn_host(fn_host);
         if prev_fn_host != fn_host {
             if let Some(prev) = prev_fn_host {
-                self.modes.height_dirty.mark_row(prev, false);
+                self.modes.height_dirty.mark_row(crate::modes::DocBlock(prev), None);
             }
             if let Some(cur) = fn_host {
-                self.modes.height_dirty.mark_row(cur, false);
+                self.modes.height_dirty.mark_row(crate::modes::DocBlock(cur), None);
             }
         }
-        self.flush_height_updates_inner(list_w, viewport_h, last_visible, fn_host)
+        self.flush_height_updates_inner(list_w, viewport_h, live, last_visible, fn_host)
     }
 
     pub(super) fn estimate_doc_rows(
@@ -585,50 +692,81 @@ impl Editor {
         &mut self,
         list_w: f32,
         viewport_h: f32,
+        live: bool,
         last_visible: Option<usize>,
         fn_host: Option<usize>,
     ) -> bool {
         if !self.modes.height_dirty.is_dirty() {
             return false;
         }
-        let (all, vp_h_dirty, mut rows, ranges) = self.modes.height_dirty.take();
+        let (all, vp_h_dirty, doc_rows, doc_ranges, list_ranges) = self.modes.height_dirty.take();
         if self.is_index_view() {
             if all {
                 self.list.remeasure();
                 return true;
             }
-            for r in ranges {
-                rows.extend(r);
-            }
-            rows.sort_unstable();
-            rows.dedup();
             let count = self.list.item_count();
-            for ix in rows {
-                if let Some(item_ix) = self.block_to_list_item(ix)
+            let mut items: Vec<usize> = Vec::new();
+            for b in doc_rows {
+                if let Some(item_ix) = self.block_to_list_item(b.0)
                     && item_ix < count
                 {
-                    self.list.remeasure_items(item_ix..item_ix + 1);
+                    items.push(item_ix);
                 }
+            }
+            for r in doc_ranges {
+                for b in r.start.0..r.end.0 {
+                    if let Some(item_ix) = self.block_to_list_item(b)
+                        && item_ix < count
+                    {
+                        items.push(item_ix);
+                    }
+                }
+            }
+            for r in list_ranges {
+                let lo = r.start.0.min(count);
+                let hi = r.end.0.min(count);
+                items.extend(lo..hi);
+            }
+            items.sort_unstable();
+            items.dedup();
+            for item_ix in items {
+                self.list.remeasure_items(item_ix..item_ix + 1);
             }
             return false;
         }
         let len = self.doc.blocks.len();
-        if len == 0 || self.list.item_count() != len {
+        if len == 0 {
             return false;
         }
         if all {
+            if live {
+                self.modes.height_dirty.record_live_all();
+            }
             let layout = self.column_layout_for(list_w);
             let hints = self.estimate_doc_rows(list_w, viewport_h, 0..len, last_visible, fn_host);
-            self.modes.estimated_layout = (list_w > 1.0).then_some(layout);
-            self.modes.estimated_page_h = viewport_h;
-            crate::scrollbar::replace_item_height_hints(&self.list, hints);
+            if !live {
+                self.modes.estimated_layout = (list_w > 1.0).then_some(layout);
+                self.modes.estimated_page_h = viewport_h;
+            }
+            let item_w = (list_w > 1.0)
+                .then(|| px(list_w - 2.0 * crate::shell_style::layout::NOTE_PAD_X));
+            crate::scrollbar::replace_item_height_hints(&self.list, item_w, hints);
             return true;
         }
-        for r in ranges {
-            rows.extend(r);
+        let mut rows: Vec<usize> = doc_rows.into_iter().map(|b| b.0).collect();
+        for r in doc_ranges {
+            rows.extend(r.start.0..r.end.0);
+        }
+        for r in list_ranges {
+            rows.extend(r.start.0..r.end.0);
         }
         if vp_h_dirty {
-            self.modes.estimated_page_h = viewport_h;
+            if live {
+                self.modes.height_dirty.record_live_vp_h();
+            } else {
+                self.modes.estimated_page_h = viewport_h;
+            }
             if let Some(lv) = last_visible {
                 rows.push(lv);
             }
@@ -646,6 +784,9 @@ impl Editor {
         rows.dedup();
         if rows.is_empty() {
             return false;
+        }
+        if live {
+            self.modes.height_dirty.record_live_rows(&rows);
         }
         let heights = self.estimate_doc_rows(list_w, viewport_h, rows.iter().copied(), last_visible, fn_host);
         for (ix, height) in rows.into_iter().zip(heights) {
@@ -1437,8 +1578,10 @@ impl Render for Editor {
         if self.has_l3_modal() {
             self.clear_pressed_mark();
         }
-        if let Some(pin_block) = self.modes.height_dirty.take_keep_reading_line() {
-            self.capture_reading_pin(pin_block);
+        if self.height_rows_ready()
+            && let Some((pin_blocks, scroll_gen)) = self.modes.height_dirty.take_keep_reading_line()
+        {
+            self.capture_reading_pin(&pin_blocks, scroll_gen);
         }
         self.sync_cached_hit_positions();
         self.begin_hit_frame(self.last_list_w);
@@ -1957,7 +2100,7 @@ impl Render for Editor {
                                             }
                                             let is_index = e.is_index_view();
                                             let prev_last = e.last_list_w;
-                                            let list_w_changed = width > 1.0 && (width - prev_last).abs() > 0.5;
+                                            let list_w_changed = width > 1.0 && width != prev_last;
                                             if width > 1.0 {
                                                 let layout_changed = !is_index && {
                                                     let next = e.column_layout_for(width);
@@ -1975,7 +2118,7 @@ impl Render for Editor {
                                                     e.note_heights_viewport_h();
                                                 }
                                                 let rebuilt_all = e.flush_height_updates(width, flush_h);
-                                                if !rebuilt_all && list_w_changed && prev_last > 1.0 {
+                                                if is_index && !rebuilt_all && list_w_changed && prev_last > 1.0 {
                                                     e.list.remeasure();
                                                 }
                                                 // The heights noted since the render began

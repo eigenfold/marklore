@@ -611,14 +611,15 @@ impl Editor {
             return false;
         };
         let new_len = self.doc.blocks.len();
-        self.undo.sync_span(&self.doc, old_block, old_block + 1, old_block + 1 + new_len - old_len, self.doc_rev());
+        let new_hi = old_block + 1 + new_len - old_len;
+        self.undo.sync_span(&self.doc, old_block, old_block + 1, new_hi, self.doc_rev());
         let made = pop.made.unwrap_or_else(|| self.snapshot());
         self.bump_rev_follow_shadow();
         self.refresh_dirty(&self.doc.save());
         self.active = None;
+        self.sync_list_after_doc_edit(old_block, old_block + 1, new_hi);
         if new_len != old_len {
             self.note_height_row(old_block, true);
-            self.list.splice(old_block + 1..old_block + 1, new_len - old_len);
         }
         if crate::settings::current().formula_edit.display_uses_popover() {
             let opened = self.open_math_display(display_path, Some(made), cx);

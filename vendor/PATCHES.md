@@ -227,15 +227,19 @@ gpui-fast crates goes with them.
   the two agree however many items there are);
   idle measurement walks `fast_unrendered.0` up to `IDLE_HINT_REFINE_LIMIT`
   (256) items so small hinted lists still refine to exact layout heights while
-  larger lists only idle-measure items with unknown height (`unknown_count`),
-  and width changes preserve `size_hint` when idle measurement is enabled.
+  larger lists only idle-measure items with unknown height (`unknown_count`).
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::remeasure_item_as`, which has one item measured again and takes
   it to be as tall as the caller says until then, without a walk over the
   others, `ListState::remeasure_with_height_hints`, which replaces all height
-  hints without splicing structure (preserving scroll anchors, `held`, and
-  `pending_reveal`; a width change keeps hints when no item is measured yet),
-  and `ListState::scroll_to_reveal_measured_item`, which
+  hints without splicing structure. It preserves scroll anchors, `held` and
+  `pending_reveal` and records the item layout width `for_width` the hints
+  match. Initial hints without a width bind on first layout. Subsequent width
+  changes keep per-row hints only for the matching item width, including on
+  lists measured in idle frames. `StateInner::remeasured` preserves unfinished
+  scroll requests (`Above`, `Reveal`, `pending_end` and provisional anchors).
+  The list also provides `ListState::is_item_measured` (`test-support` only), and
+  `ListState::scroll_to_reveal_measured_item`, which
   leaves a reveal to the next prepaint (`reveal_measured`), so that the item is
   placed from measured heights. `resolve_pending_reveal` no longer moves the
   list when the item is fully visible already, and places an item taller than

@@ -358,6 +358,32 @@ fn open_pages_and_table<'a>(
 
 #[cfg(feature = "shot")]
 #[test]
+fn fold_motion_invalidates_the_list_row_after_the_pages_only_once() {
+    let pages: Vec<String> = (1..=3).map(|n| format!("p{n}.md")).collect();
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_and_table(&mut cx, &pages, 100, crate::modes::Mode::Read);
+    vcx.update(|w, cx| {
+        w.activate_window();
+        ed.update(cx, |_, cx| cx.notify());
+        w.draw(cx).clear(cx);
+        let (row, height) = ed.update(cx, |e, cx| {
+            let row = e.block_to_list_item(2).expect("table row after the pages");
+            assert!(row > 2 && e.list.is_item_measured(row));
+            let height = e.list.bounds_for_item(row).unwrap().size.height;
+            assert!(e.list.is_item_measured(row - 1));
+            e.note_list_row_range(motion::ListRow(row)..motion::ListRow(row + 1));
+            e.flush_height_updates(1000.0, 700.0);
+            assert!(!e.list.is_item_measured(row) && e.list.is_item_measured(row - 1));
+            cx.notify();
+            (row, height)
+        });
+        w.draw(cx).clear(cx);
+        assert_eq!(ed.read(cx).list.bounds_for_item(row).unwrap().size.height, height);
+    });
+}
+
+#[cfg(feature = "shot")]
+#[test]
 fn a_table_pushed_down_by_new_entries_takes_a_click_after_a_scroll() {
     use marklore_core::edit::TextPath;
 

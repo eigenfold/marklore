@@ -43,7 +43,7 @@ use crate::floating::{
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::modes::TextKey;
-use crate::scrollbar::{OVERDRAW, Scrollbar, replace_item_height_hints, set_item_height_hints};
+use crate::scrollbar::{OVERDRAW, Scrollbar, replace_item_height_hints};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -95,7 +95,8 @@ struct CacheKey {
 pub(crate) struct RowLook {
     font_px: f32,
     line_height: f32,
-    /// The width the pane has for its rows, and the note's column in it.
+    /// The width of the list element, the width inside its padding, and the note's column in it.
+    list_w: f32,
     inner_w: f32,
     col_w: f32,
     settings_rev: u64,
@@ -116,10 +117,15 @@ impl RowLook {
         Self {
             font_px,
             line_height: ed.style.line_height,
+            list_w,
             inner_w,
             col_w,
             settings_rev: crate::settings::revision(),
         }
+    }
+
+    fn list_item_width(self) -> Option<Pixels> {
+        (self.list_w > 1.0).then(|| px((self.list_w - 2.0 * space::S6).max(0.0)))
     }
 }
 
@@ -224,7 +230,7 @@ impl ActiveReview {
                 *places = revise_places(revise, look);
             }
             self.stop_scrolling();
-            replace_item_height_hints(&self.list, pane::estimate_rows(&cache.body, look));
+            replace_item_height_hints(&self.list, look.list_item_width(), pane::estimate_rows(&cache.body, look));
         }
         if guard.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -293,7 +299,7 @@ impl ActiveReview {
         } else {
             self.stop_scrolling();
             self.list.reset(row_count);
-            set_item_height_hints(&self.list, pane::estimate_rows(&body, look));
+            replace_item_height_hints(&self.list, look.list_item_width(), pane::estimate_rows(&body, look));
         }
         *guard = Some(CachedView {
             key,
@@ -3052,6 +3058,7 @@ mod tests {
         let look = |inner_w: f32| RowLook {
             font_px: 16.0,
             line_height: 1.7,
+            list_w: inner_w + 2.0 * space::S6,
             inner_w,
             col_w: inner_w.min(672.0),
             settings_rev: 0,
@@ -3200,7 +3207,7 @@ mod tests {
 
         vcx.update(|_, cx| {
             list.splice(490..500, 10);
-            set_item_height_hints(&list, vec![px(1.0); 600]);
+            crate::scrollbar::set_item_height_hints(&list, vec![px(1.0); 600]);
             shell.update(cx, |s, cx| s.go_proposal_change(1, cx));
         });
         vcx.run_until_parked();

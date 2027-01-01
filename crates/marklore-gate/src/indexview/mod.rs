@@ -1725,6 +1725,7 @@ impl Editor {
 
     pub(crate) fn sync_list_after_replace(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
         if self.is_index_view() {
+            self.note_edited_heights(lo, old_hi, new_hi);
             if let Some(ix) = &mut self.index_view {
                 ix.mark_dirty();
             }
@@ -1791,6 +1792,7 @@ impl Editor {
     }
 
     pub(crate) fn sync_list_after_doc_edit(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
+        self.note_edited_heights(lo, old_hi, new_hi);
         if self.is_index_view() {
             let cur_blocks = self.doc.blocks.len();
             let cur_sig = index_runs_sig(&self.doc);
@@ -1822,7 +1824,6 @@ impl Editor {
                 self.list.remeasure_items(lo - 1..lo);
             }
         }
-        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     pub(crate) fn land_caret_from_index(&mut self, block_ix: usize, from_top: bool) {

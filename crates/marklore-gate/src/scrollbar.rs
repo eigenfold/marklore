@@ -608,16 +608,21 @@ pub(crate) fn set_item_height_hints(
 /// Drops the heights of a list whose rows all get another size, estimates included,
 /// without splicing structure so scroll anchors, held places, and pending reveals stay intact.
 pub(crate) fn forget_heights(list: &ListState) {
-    list.remeasure_with_height_hints(std::iter::empty());
+    list.remeasure_with_height_hints(None, std::iter::empty());
 }
 
 /// Replaces all row height estimates (including the top row) while keeping scroll
-/// anchors, held places, and pending reveals intact.
-pub(crate) fn replace_item_height_hints(list: &ListState, hints: Vec<Pixels>) {
+/// anchors, held places, and pending reveals intact. `item_width` is the list's
+/// content width those estimates were computed for (`None` if unknown).
+pub(crate) fn replace_item_height_hints(
+    list: &ListState,
+    item_width: Option<Pixels>,
+    heights: Vec<Pixels>,
+) {
     if list.item_count() == 0 {
         return;
     }
-    list.remeasure_with_height_hints(hints);
+    list.remeasure_with_height_hints(item_width, heights);
 }
 
 fn scroll_delta_from(
@@ -900,20 +905,168 @@ mod tests {
             ListView { list: state }
         });
         vcx.simulate_resize(size(px(400.0), px(200.0)));
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
+
+        let state = view.read_with(vcx, |v, _| v.list.clone());
+        let held_before = vcx.update(|w, cx| {
+            state.hold_place_at(px(200.0));
+            let held_before = state.held_offset().expect("held offset before replace");
+            state.scroll_to_reveal_measured_item(30);
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(30.0); 40]);
+            let held_after = state.held_offset().expect("replacing hints must keep held place");
+            assert!(
+                (f32::from(held_after) - f32::from(held_before)).abs() <= 1.0,
+                "held offset changed: before={held_before:?} after={held_after:?}"
+            );
+            w.refresh();
+            w.draw(cx).clear(cx);
+            held_before
+        });
+        vcx.update(|_, _| {
+            let held_drawn = state.held_offset().expect("held place must survive draw after replacing hints");
+            assert!(
+                (f32::from(held_drawn) - f32::from(held_before)).abs() <= 1.0,
+                "held offset drifted after draw: before={held_before:?} after={held_drawn:?}"
+            );
+            let vp = state.viewport_bounds();
+            assert!(state.laid_out_item_range().contains(&30));
+            let b30 = state.bounds_for_item(30).expect("pending reveal must survive replacing hints");
+            assert!(
+                b30.top() >= vp.top() - px(0.5) && b30.bottom() <= vp.bottom() + px(0.5),
+                "revealed item 30 must lie inside viewport: item={b30:?} vp={vp:?}"
+            );
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn width_change_keeps_hints_only_for_matching_layout() {
+        use gpui::{Context, IntoElement, ListAlignment, ListState, Render, Styled, Window, div, list, size};
+
+        struct ListView {
+            list: ListState,
+        }
+
+        impl Render for ListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.list.clone(), |_, _, _| div().w_full().h(px(30.0)).into_any_element()).size_full()
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (view, vcx) = cx.add_window_view(|_, _| {
+            let state = ListState::new(40, ListAlignment::Top, px(0.0))
+                .measure_in_idle_frames()
+                .with_item_height_hints(vec![px(20.0); 40]);
+            state.pause_idle_measure(true);
+            ListView { list: state }
+        });
+        vcx.simulate_resize(size(px(400.0), px(200.0)));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
 
         let state = view.read_with(vcx, |v, _| v.list.clone());
         vcx.update(|w, cx| {
-            state.hold_place_at(px(200.0));
-            state.scroll_to_reveal_measured_item(30);
-            super::replace_item_height_hints(&state, vec![px(30.0); 40]);
-            assert!(state.held_offset().is_some(), "replacing hints must keep held place");
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(20.0); 40]);
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        assert_eq!(state.item_span(35).unwrap().1, px(20.0));
+        assert!(!state.is_item_measured(35));
+        // Plain remeasure() leaves all rows unmeasured without matching width: width change must drop hints.
+        vcx.update(|w, _| {
+            state.remeasure();
+            w.refresh();
+        });
+        vcx.simulate_resize(size(px(300.0), px(200.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, _| {
+            assert!(state.item_span(35).is_none(), "plain remeasure + width change must drop stale hints");
+        });
+
+        // Hints supplied for the exact new width (320) must stay on resize from 300 to 320.
+        vcx.update(|w, _| {
+            super::replace_item_height_hints(&state, Some(px(320.0)), vec![px(42.0); 40]);
+            w.refresh();
+        });
+        vcx.simulate_resize(size(px(320.0), px(200.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, _| {
+            assert!(!state.is_item_measured(35));
+            assert_eq!(state.item_span(35).map(|(_, h)| h), Some(px(42.0)), "matching width hints must stay");
+        });
+
+        vcx.update(|w, cx| {
+            state.scroll_to(gpui::ListOffset { item_ix: 35, offset_in_item: px(0.0) });
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert_eq!(state.bounds_for_item(35).unwrap().size.height, px(30.0));
+            state.scroll_to(gpui::ListOffset::default());
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+
+        // Hints supplied for another width (350) must be dropped on resize to 280.
+        vcx.update(|w, _| {
+            super::replace_item_height_hints(&state, Some(px(350.0)), vec![px(55.0); 40]);
+            w.refresh();
+        });
+        vcx.simulate_resize(size(px(280.0), px(200.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|_, _| {
+            assert!(state.item_span(35).is_none(), "mismatched width hints must be dropped on width change");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn replace_item_height_hints_preserves_pending_upward_scroll() {
+        use gpui::{Context, IntoElement, ListAlignment, ListOffset, ListState, Render, Styled, Window, div, list, size};
+
+        struct ListView {
+            list: ListState,
+        }
+
+        impl Render for ListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.list.clone(), |_, _, _| div().w_full().h(px(40.0)).into_any_element()).size_full()
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (view, vcx) = cx.add_window_view(|_, _| {
+            let state = ListState::new(40, ListAlignment::Top, px(0.0));
+            ListView { list: state }
+        });
+        vcx.simulate_resize(size(px(400.0), px(200.0)));
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.draw(cx).clear(cx);
+        });
+
+        let state = view.read_with(vcx, |v, _| v.list.clone());
+        vcx.update(|w, cx| {
+            state.reset(40);
+            state.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.update(|w, cx| {
+            // Scroll upward across unmeasured rows above item 20, setting PendingScroll::Above.
+            assert!(state.is_item_measured(20) && !state.is_item_measured(19));
+            state.scroll_by(px(-80.0));
+            super::replace_item_height_hints(&state, Some(px(400.0)), vec![px(40.0); 40]);
             w.refresh();
             w.draw(cx).clear(cx);
         });
         vcx.update(|_, _| {
-            assert!(state.held_offset().is_some(), "held place must survive draw after replacing hints");
-            assert!(state.bounds_for_item(30).is_some(), "pending reveal must survive replacing hints");
+            let top = state.logical_scroll_top();
+            assert_eq!(top, ListOffset { item_ix: 18, offset_in_item: px(0.0) }, "pending upward scroll of 80px must land at item 18, got {top:?}");
         });
     }
 }
