@@ -1008,9 +1008,7 @@ impl Editor {
                     MouseButton::Left,
                     move |ev: &MouseDownEvent, window, cx| {
                         ed_click.update(cx, |e, cx| {
-                            if !e.preview_hit_is_stale(paint_rev) {
-                                e.click_code_padding(&click_path, ev, window, cx);
-                            }
+                            e.click_text_padding(paint_rev, &click_path, ev, window, cx);
                         });
                     },
                 ),

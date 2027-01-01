@@ -916,10 +916,14 @@ impl Editor {
     }
 
     pub(crate) fn preview_paint_is_stale(&self) -> bool {
-        !self.drawn_layout_valid()
+        self.preview_hit_is_stale(self.doc_rev())
     }
 
     pub(crate) fn preview_hit_is_stale(&self, paint_rev: u64) -> bool {
+        // During this press only, an unchanged card left the painted controls intact.
+        if let Some(hit) = self.card_hit() {
+            return !hit.unchanged || hit.revision != paint_rev;
+        }
         !self.drawn_layout_valid() || self.hit_is_stale(self.doc_rev(), paint_rev)
     }
 
@@ -927,26 +931,65 @@ impl Editor {
         PaintedPress::capture(self, pos)
     }
 
-    pub(crate) fn card_hit(&self, pos: Point<Pixels>) -> Option<&CardHit> {
-        let hit = self.modes.card_hit.as_ref()?;
-        hit.matches(pos, self.doc_rev(), self.modes.source_pending()).then_some(hit)
+    fn live_card(&self) -> Option<&CardHit> {
+        self.modes.card_hit.as_ref().filter(|h| h.revision == self.doc_rev() && !self.modes.source_pending())
     }
 
-    pub(crate) fn card_press_bounds(
-        &self, pos: Point<Pixels>, path: &TextPath, layout: &Rc<crate::textblock::BlockLayout>,
-    ) -> Option<Bounds<Pixels>> {
-        self.card_hit(pos)?.press_bounds(path, layout)
+    pub(crate) fn card_hit(&self) -> Option<&CardHit> {
+        self.modes.press_arrival_rev?;
+        self.live_card()
     }
 
-    pub(crate) fn preview_caret_hit(
-        &self, paint_rev: u64, pos: Point<Pixels>, caret: Caret, formula: Option<usize>,
-    ) -> Option<(Caret, Option<usize>)> {
-        if !self.preview_hit_is_stale(paint_rev) {
-            return Some((caret, formula));
+    pub(crate) fn card_drag(&self) -> Option<&CardHit> {
+        self.live_card().filter(|hit| hit.dragging())
+    }
+
+    pub(crate) fn press_atom_path(&self, paint_rev: u64, path: &TextPath) -> Option<TextPath> {
+        if let Some(hit) = self.card_hit() {
+            return hit.atom.as_ref().filter(|(old, _)| old == path).map(|(_, live)| live.clone());
         }
-        let hit = self.card_hit(pos)?;
-        (self.modes.press_arrival_rev == Some(paint_rev) && hit.painted_path() == &caret.path)
-            .then(|| (hit.caret.clone(), hit.formula))
+        (!self.preview_hit_is_stale(paint_rev)).then(|| path.clone())
+    }
+
+    /// A handler for the original painted text (including its padding), or
+    /// capture itself for the second click, even if that text moved away.
+    pub(crate) fn use_card_text(
+        &mut self, path: Option<&TextPath>, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(hit) = self.card_hit() else { return false };
+        if hit.repeat != path.is_none() || (!hit.repeat && hit.original.as_ref() != path) {
+            return false;
+        }
+        let Some(text) = hit.text.clone() else {
+            self.modes.note_dropped_preview_press(ev.button, ev.click_count);
+            return true;
+        };
+        if let Some(hit) = &mut self.modes.card_hit {
+            hit.accepted = true;
+        }
+        self.click_at(text.caret, text.upstream, ev.modifiers.shift, ev.modifiers.alt,
+            ev.click_count, text.formula, Some(ev.position), window, cx);
+        true
+    }
+
+    pub(crate) fn click_text_padding(
+        &mut self, paint_rev: u64, path: &TextPath, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if let Some(hit) = self.card_hit() {
+            if hit.local.is_none() {
+                self.use_card_text(Some(path), ev, window, cx);
+            }
+            return;
+        }
+        if self.preview_hit_is_stale(paint_rev) {
+            return;
+        }
+        self.sync_cached_hit_positions();
+        if self.painted.get(path).is_some_and(|(b, _)| !b.contains(&ev.position))
+            && let Some(text) = card_press::TextHit::at(self, path, ev.position)
+        {
+            self.click(text.caret, ev.modifiers.shift, ev.click_count, None, window, cx);
+        }
     }
 }
 
@@ -1553,7 +1596,7 @@ impl Shell {
                                         (
                                             e.editable,
                                             e.has_l3_modal(),
-                                            e.card_hit(ev.position).is_none()
+                                            e.card_hit().is_none()
                                                 && e.paint_is_stale(e.modes.preview_press_rev(e.doc_rev())),
                                             e.preview_overlay_contains(ev.position, cx),
                                         )
@@ -1580,9 +1623,10 @@ impl Shell {
                                         let mapped = {
                                             let e = ed_mouse.read(cx);
                                             let (text, ranges) = e.cached_source_map();
-                                            if let Some(hit) = e.card_hit(ev.position) {
-                                                let caret = &hit.caret;
-                                                e.flat_cached(&caret.path).and_then(|flat| {
+                                            if let Some(card) = e.card_hit() {
+                                                card.text.as_ref().and_then(|hit| {
+                                                    let caret = &hit.caret;
+                                                    let flat = e.flat_cached(&caret.path)?;
                                                     let span = hit.formula.map_or_else(
                                                         || crate::words::word_at(&flat.text, caret.at),
                                                         |at| at..at + ATOM.len_utf8(),
@@ -1601,6 +1645,9 @@ impl Shell {
                                             e.commit_pending_source(cx);
                                             e.sync_rich_to_source(cx);
                                             e.modes.set_last_pane(ActivePane::Preview);
+                                            if !alt && editable && e.use_card_text(None, ev, window, cx) {
+                                                cx.stop_propagation();
+                                            }
                                         });
                                         let Some(range) = mapped else {
                                             return;

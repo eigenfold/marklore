@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, point, px};
+use gpui::{AnyElement, Bounds, Context, Entity, Pixels, Point, point, px};
 use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Caret, Flat, TextPath};
 
@@ -287,23 +287,6 @@ impl Editor {
         }
         self.edited(path.block, cx);
         true
-    }
-
-    pub(crate) fn click_code_padding(
-        &mut self,
-        path: &TextPath,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((bounds, lay)) = self.painted.get(path) else { return };
-        if bounds.contains(&ev.position) {
-            return;
-        }
-        let local = ev.position - bounds.origin;
-        let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
-        let at = lay.index_for(point(local.x, y));
-        self.click(Caret { path: path.clone(), at }, ev.modifiers.shift, ev.click_count, None, window, cx);
     }
 
     /// Where the code block at `path` was painted at this document revision.

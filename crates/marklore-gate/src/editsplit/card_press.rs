@@ -1,45 +1,126 @@
-//! Carry just the text hit under a left press across its own card commit.
-//! The rest of the old page (including links and controls) stays stale.
+//! A card can change the note during capture. Resolve the press on the
+//! painted page and translate its places once, including the places a drag
+//! can reach before the next paint. Never look for matching words elsewhere.
 
-use super::{ATOM, Bounds, Caret, Editor, Pixels, Point, Rc, TextPath, caret_path_kept_with};
+use std::collections::HashMap;
+use super::{ATOM, Block, Caret, Editor, Pixels, Point, Rc, TextPath, caret_path_kept_with, point, px};
 use crate::mathpop::PopTarget;
-use crate::textblock::BlockLayout;
+use crate::quoteedit::{DragTarget, PointerTarget};
+
+#[derive(Clone)]
+pub(super) struct TextHit {
+    pub(super) caret: Caret,
+    pub(super) upstream: bool,
+    pub(super) formula: Option<usize>,
+    local: Option<Point<Pixels>>,
+}
+
+impl TextHit {
+    pub(super) fn at(ed: &Editor, path: &TextPath, pos: Point<Pixels>) -> Option<Self> {
+        let (bounds, lay) = ed.painted.get(path)?;
+        let local = pos - bounds.origin;
+        let (at, upstream, formula) = if bounds.contains(&pos) {
+            let (at, upstream) = lay.hit_for(local);
+            (at, upstream, lay.formula_at(local).or_else(|| lay.footnote_ref_at(local)))
+        } else {
+            // Padding takes the nearest character, never an inline control.
+            let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
+            (lay.index_for(point(local.x, y)), false, None)
+        };
+        Some(Self {
+            caret: Caret { path: path.clone(), at }, upstream, formula,
+            local: bounds.contains(&pos).then_some(local),
+        })
+    }
+}
 
 pub(crate) struct PaintedPress {
+    text: Option<TextHit>,
+    atom: Option<TextPath>,
+    edit: Option<PopTarget>,
+    len: usize,
+    painted: HashMap<TextPath, (marklore_core::BlockId, Option<Rc<crate::textblock::BlockLayout>>)>,
+    leaves: Vec<TextPath>,
+}
+
+// Count actual leaves in the edited container, not caret stops. A raw
+// HTML slot or a cell travels with its leaf, keeping the rest of its path.
+fn leaves(ed: &Editor, block: usize) -> Vec<TextPath> {
+    let mut paths = Vec::new();
+    if let Some(entry) = ed.doc.blocks.get(block) {
+        let _ = marklore_core::slug::walk_block(&entry.block, block, |p, b, _| {
+            if !matches!(b, Block::Quote(_) | Block::List { .. } | Block::Details { .. } | Block::Columns(_)) {
+                paths.push(p.clone());
+            }
+            None::<()>
+        });
+    }
+    paths
+}
+
+struct Place {
     path: TextPath,
-    block: marklore_core::BlockId,
-    bounds: Bounds<Pixels>,
-    layout: Rc<BlockLayout>,
-    pos: Point<Pixels>,
-    inline: Option<usize>,
-    // Within the edited container, count from the end unaffected by
-    // removing a display formula. Equal neighbouring paragraphs are common.
-    nested: Option<(bool, usize)>,
+    offset: usize,
+    inline: Option<(usize, usize)>,
+}
+
+impl Place {
+    fn byte(&self, at: usize) -> usize {
+        self.offset + self.inline.map_or(at, |(start, len)| {
+            marklore_core::formula::map_offset(at, &[(start..start + ATOM.len_utf8(), len)])
+        })
+    }
 }
 
 pub(crate) struct CardHit {
-    painted: PaintedPress,
-    revision: u64,
-    pub(super) caret: Caret,
-    pub(super) formula: Option<usize>,
+    pub(super) revision: u64,
+    pub(super) unchanged: bool,
+    pub(crate) original: Option<TextPath>,
+    pub(super) text: Option<TextHit>,
+    pub(super) local: Option<Point<Pixels>>,
+    pub(super) atom: Option<(TextPath, TextPath)>,
+    pub(super) accepted: bool,
+    pub(super) repeat: bool,
+    // Only until a new page has been painted.
+    places: Option<HashMap<TextPath, Place>>,
 }
 
 impl CardHit {
-    pub(super) fn painted_path(&self) -> &TextPath {
-        &self.painted.path
+    pub(crate) fn next_click(&mut self, rev: u64) -> bool {
+        self.repeat = self.accepted && self.revision == rev;
+        self.repeat
     }
 
-    pub(super) fn matches(&self, pos: Point<Pixels>, doc_rev: u64, source_pending: bool) -> bool {
-        self.painted.pos == pos && self.revision == doc_rev && !source_pending
+    pub(crate) fn redrawn(&mut self) {
+        self.places = None;
     }
 
-    pub(super) fn press_bounds(
-        &self,
-        path: &TextPath,
-        layout: &Rc<BlockLayout>,
-    ) -> Option<Bounds<Pixels>> {
-        (self.painted.path == *path && Rc::ptr_eq(layout, &self.painted.layout))
-            .then_some(self.painted.bounds)
+    pub(crate) fn text_point(&self, path: &TextPath) -> Option<Point<Pixels>> {
+        self.local.filter(|_| self.original.as_ref() == Some(path))
+    }
+
+    pub(crate) fn live_path(&self, path: &TextPath) -> Option<&TextPath> {
+        Some(&self.places.as_ref()?.get(path)?.path)
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.places.is_some()
+    }
+
+    pub(crate) fn drag_target(&self, mut target: DragTarget) -> Option<DragTarget> {
+        use PointerTarget::{AfterAtom, Atom, BeforeAtom, Text};
+        let places = self.places.as_ref()?;
+        match &mut target {
+            DragTarget::Place(Text(c, _)) => {
+                let place = places.get(&c.path)?;
+                c.at = place.byte(c.at);
+                c.path = place.path.clone();
+            }
+            DragTarget::Cells(p) | DragTarget::Place(Atom(p) | BeforeAtom(p) | AfterAtom(p)) => {
+                *p = places.get(p)?.path.clone();
+            }
+        }
+        Some(target)
     }
 }
 
@@ -49,60 +130,124 @@ impl PaintedPress {
             return None;
         }
         ed.sync_cached_hit_positions();
-        let (path, (bounds, layout)) = ed.painted_for(pos).find(|(_, (b, _))| b.contains(&pos))?;
-        let mut inline = None;
-        let mut nested = None;
-        match ed.math_pop.as_ref().map(|pop| &pop.target) {
-            Some(PopTarget::Inline { path: edited, at }) if edited == path => inline = Some(*at),
-            Some(PopTarget::Display(edited)) if edited.block == path.block => {
-                let paths = ed.doc.places_in(path.block);
-                let i = paths.iter().position(|p| p == path)?;
-                nested = Some(if path > edited { (true, paths.len() - 1 - i) } else { (false, i) });
-            }
-            _ => {}
-        }
-        Some(Self {
-            path: path.clone(),
-            block: ed.doc.blocks.get(path.block)?.id,
-            bounds: *bounds,
-            layout: layout.clone(),
-            pos,
-            inline,
-            nested,
-        })
+        let math = ed.math_edit.hits.borrow();
+        let atoms = ed.math_edit.atom_hits.borrow();
+        let atom = math.iter().chain(atoms.iter()).find(|(_, b)| b.contains(&pos)).map(|(p, _)| p.clone());
+        let path = ed.painted_for(pos).find(|(_, (b, _))| b.contains(&pos)).map(|(p, _)| p.clone())
+            .or_else(|| ed.table_hits.cell_at(pos).map(|(p, r, c)| TextPath { cell: Some((r, c)), ..p }))
+            .or_else(|| ed.code_body_at(pos))
+            .or_else(|| atom.clone());
+        let text = path.and_then(|p| TextHit::at(ed, &p, pos));
+        let edit = ed.math_pop.as_ref().map(|pop| pop.target.clone());
+        let leaves = match &edit {
+            Some(PopTarget::Display(p)) if !p.steps.is_empty() => leaves(ed, p.block),
+            _ => Vec::new(),
+        };
+        let painted = math.iter().chain(atoms.iter()).map(|(p, _)| (p, None))
+            .chain(ed.painted.iter().map(|(p, (_, lay))| (p, Some(lay.clone()))))
+            .filter_map(|(p, lay)| Some((p.clone(), (ed.doc.blocks.get(p.block)?.id, lay))))
+            .collect();
+        Some(Self { text, atom, edit, len: ed.doc.blocks.len(), painted, leaves })
     }
 
     pub(crate) fn after_commit(self, ed: &Editor) -> Option<CardHit> {
         let change = ed.modes.press_change.as_ref()?;
-        let text = &self.layout.flat.text;
-        let local = self.pos - self.bounds.origin;
-        let (mut at, _) = self.layout.hit_for(local);
-        let mut formula = self.layout.formula_at(local).or_else(|| self.layout.footnote_ref_at(local));
-        let mut path = self.path.clone();
-        if !caret_path_kept_with(Some(change), &path, text, |p| ed.flat_cached(p)) {
-            // Follow identity, never search the note for matching words.
-            path.block = ed.doc.blocks.iter().position(|entry| entry.id == self.block)?;
-            if let Some((from_end, i)) = self.nested {
-                let paths = ed.doc.places_in(path.block);
-                let index = if from_end { paths.len().checked_sub(i + 1)? } else { i };
-                path = paths.get(index)?.clone();
-            }
-            let live = ed.flat_cached(&path)?;
-            if live.text != *text {
-                // An inline atom can disappear or become literal source.
-                // Both sides of the replacement must still be the painted text.
-                let start = self.inline?;
-                let end = start + ATOM.len_utf8();
-                let suffix = text.get(end..)?;
-                let replacement = live.text.strip_prefix(text.get(..start)?)?.strip_suffix(suffix)?;
-                if formula == Some(start) && !replacement.starts_with(ATOM) {
-                    return None;
+        let unchanged = ed.modes.press_arrival_rev == Some(ed.doc_rev());
+        let display = match &self.edit {
+            Some(PopTarget::Display(p)) => Some(p),
+            _ => None,
+        };
+        let mut nested = HashMap::new();
+        if let Some(p) = display.filter(|p| change.contains(&p.block) && !self.leaves.is_empty()) {
+            let live = leaves(ed, p.block);
+            for (i, old) in self.leaves.iter().enumerate() {
+                let index = if old > p { live.len().checked_sub(self.leaves.len() - i) } else { Some(i) };
+                if let Some(new) = index.and_then(|i| live.get(i)) {
+                    nested.insert(old.clone(), new.clone());
                 }
-                let change = [(start..end, replacement.len())];
-                at = marklore_core::formula::map_offset(at, &change);
-                formula = formula.map(|f| marklore_core::formula::map_offset(f, &change));
             }
         }
-        Some(CardHit { painted: self, revision: ed.doc_rev(), caret: Caret { path, at }, formula })
+        let translate = |old: &TextPath| -> Option<Place> {
+            let (id, layout) = self.painted.get(old)?;
+            let mut path = old.clone();
+            let mut offset = 0;
+            let mut inline = None;
+            if !unchanged && change.contains(&old.block) {
+                // A single splice. Anchor each side to its own end even
+                // when both sides now share the same restored paragraph.
+                if display.is_none_or(|p| old.block > p.block) {
+                    path.block = ed.doc.blocks.len().checked_sub(self.len - old.block)?;
+                }
+                if display.is_some_and(|p| old.block == p.block && !p.steps.is_empty()) {
+                    let raw = marklore_core::Document::split_raw_html_path(old);
+                    let leaf = TextPath { cell: None, ..old.clone() };
+                    path = if let Some(mapped) = nested.get(&leaf) {
+                        TextPath { cell: old.cell, ..mapped.clone() }
+                    } else {
+                        let (outer, slot) = raw?;
+                        marklore_core::Document::raw_html_path(nested.get(&outer)?, slot)
+                    };
+                }
+                if ed.doc.blocks.get(path.block)?.id != *id
+                    && !(display.is_some() && path == ed.caret.path && layout.is_some())
+                {
+                    return None;
+                }
+                if display == Some(old) {
+                    return None;
+                }
+            }
+            if !unchanged && let Some(layout) = layout {
+                let text = &layout.flat.text;
+                let affected = display.is_some() && path == ed.caret.path && change.contains(&old.block)
+                    || self.edit.as_ref().is_some_and(|edit| edit.path() == old)
+                    || ed.doc.frontmatter_card_slot(&path).is_some();
+                if affected {
+                    let live = ed.flat_cached(&path)?;
+                    if live.text != *text {
+                        match &self.edit {
+                            Some(PopTarget::Inline { path: edited, at }) if old == edited => {
+                                let end = *at + ATOM.len_utf8();
+                                let replacement = live.text.strip_prefix(text.get(..*at)?)?.strip_suffix(text.get(end..)?)?;
+                                if self.text.as_ref().is_some_and(|t| t.caret.path == *old && t.formula == Some(*at))
+                                    && !replacement.starts_with(ATOM)
+                                {
+                                    return None;
+                                }
+                                inline = Some((*at, replacement.len()));
+                            }
+                            Some(PopTarget::Display(p)) if path == ed.caret.path && old != p => {
+                                if old > p {
+                                    offset = live.text.strip_suffix(text.as_str())?.len();
+                                } else {
+                                    live.text.strip_prefix(text.as_str())?;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                } else if !change.contains(&old.block) && self.text.as_ref().is_some_and(|t| t.caret.path == *old)
+                    && !caret_path_kept_with(Some(change), old, text, |p| ed.flat_cached(p))
+                {
+                    return None;
+                }
+            }
+            Some(Place { path, offset, inline })
+        };
+        let places: HashMap<_, _> = self.painted.keys()
+            .filter_map(|p| Some((p.clone(), translate(p)?))).collect();
+        let local = self.text.as_ref().and_then(|t| t.local);
+        let original = self.text.as_ref().map(|hit| hit.caret.path.clone());
+        let text = self.text.and_then(|mut hit| {
+            let place = places.get(&hit.caret.path)?;
+            hit.caret = Caret { path: place.path.clone(), at: place.byte(hit.caret.at) };
+            hit.formula = hit.formula.map(|at| place.byte(at));
+            Some(hit)
+        });
+        let atom = self.atom.and_then(|p| places.get(&p).map(|place| (p, place.path.clone())));
+        Some(CardHit {
+            revision: ed.doc_rev(), unchanged, original, text, local, atom,
+            accepted: false, repeat: false, places: Some(places),
+        })
     }
 }

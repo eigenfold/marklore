@@ -1,7 +1,7 @@
 //! Drive capture, card commitment and the text handler in the same window.
 use gpui::{
     Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    TestAppContext, VisualTestContext, point, px, size,
+    PlatformInput, TestAppContext, VisualTestContext, point, px, size,
 };
 use marklore_core::edit::{ATOM, Caret, TextPath};
 use super::Editor;
@@ -22,6 +22,7 @@ fn note(split: bool, text: &str, check: impl FnOnce(&Entity<Editor>, &mut Visual
     cfg.edit_split = split;
     cfg.formula_edit = settings::FormulaEditMode::Popover;
     settings::set(cfg);
+    crate::smooth_scroll::forget_glides_for_test();
     let mut app = TestAppContext::single();
     app.update(|cx| {
         cx.set_reduce_motion(true);
@@ -90,15 +91,7 @@ fn release(vcx: &mut VisualTestContext, pos: Point<Pixels>, shift: bool, count: 
 }
 
 fn formula(ed: &Entity<Editor>, vcx: &mut VisualTestContext, display: bool, erase: bool) {
-    vcx.update(|_, cx| ed.update(cx, |e, cx| {
-        let path = TextPath::top(0);
-        assert!(if display {
-            e.open_math_display(path, None, cx)
-        } else {
-            e.open_math_inline(path, 0, None, cx)
-        });
-    }));
-    vcx.run_until_parked();
+    unchanged_formula(ed, vcx, TextPath::top(0), display);
     vcx.simulate_keystrokes(if erase { "ctrl-a backspace" } else { "ctrl-a y" });
     vcx.update(|_, cx| {
         let pop = ed.read(cx).math_pop.as_ref().unwrap();
@@ -172,10 +165,20 @@ fn extend(split: bool) {
     });
 }
 
+fn first_click_and_draw(ed: &Entity<Editor>, vcx: &mut VisualTestContext, pos: Point<Pixels>) {
+    press(vcx, pos, false, 1);
+    release(vcx, pos, false, 1);
+    vcx.update(|_, cx| ed.update(cx, |_, cx| cx.notify()));
+    vcx.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(vcx.update(|_, cx| ed.read(cx).drawn_layout_valid()));
+}
+
 fn double(split: bool) {
     note(split, PROPS, |ed, vcx| {
         property(ed, vcx);
         let pos = position(ed, vcx, &caret(4, 8));
+        first_click_and_draw(ed, vcx, pos);
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).caret, caret(4, 8)));
         press(vcx, pos, false, 2);
         release(vcx, pos, false, 2);
         vcx.update(|_, cx| {
@@ -256,28 +259,183 @@ fn removing_inline_keeps_the_pressed_byte_in_the_suffix() {
 }
 
 #[test]
-fn clicking_text_removed_by_card_commit_only_closes_card() {
-    for split in [false, true] {
+fn clicking_either_half_follows_it_back_into_the_restored_paragraph() {
+    for (split, block, at) in [(false, 2, 8), (true, 2, 8), (false, 0, 2), (true, 0, 2)] {
         note(split, "alpha beta\n\nbeta\n", |ed, vcx| {
+            vcx.simulate_resize(size(px(2000.0), px(920.0)));
+            vcx.run_until_parked();
             vcx.update(|_, cx| ed.update(cx, |e, cx| {
                 e.move_to(caret(0, 6), false, cx);
                 e.apply_inline_math(cx);
                 assert!(e.upgrade_math_pop_to_display(cx));
             }));
             vcx.run_until_parked();
-            // Block 2 is the temporary split suffix `"beta"`, which vanishes when the
-            // empty upgraded display popover restores `made`; block 3 is another `"beta"`.
-            let pos = position(ed, vcx, &caret(2, 2));
+            // Without the visible display anchor check in step_pending_reveal,
+            // each completed paint immediately invalidates itself for another retry.
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert!(e.math_pop.as_ref().unwrap().window_anchor.get().is_some());
+                assert!(e.drawn_layout_valid() && !e.has_pending_reveal());
+            });
+            // Without the suffix offset in PaintedPress::after_commit, the press
+            // stays at 6 or selects the other "beta" after the restored paragraph.
+            let pos = position(ed, vcx, &caret(block, 2));
             press(vcx, pos, false, 1);
             release(vcx, pos, false, 1);
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 assert!(e.math_pop.is_none());
                 assert_eq!(e.doc.save(), "alpha beta\n\nbeta\n");
-                assert_eq!(e.caret, caret(0, 6));
+                assert_eq!(e.caret, caret(0, at));
                 assert!(e.sel().is_none());
             });
         });
+    }
+}
+
+const WIDE: &str = "$a+b+c+d+e+f$ alpha beta gamma delta epsilon zeta eta theta\n";
+
+// Removing next_click's use of the accepted hit selects the word now under the pointer.
+#[test]
+fn double_click_follows_the_word_across_inline_removal() {
+    for split in [false, true] {
+        note(split, WIDE, |ed, vcx| {
+            formula(ed, vcx, false, true);
+            let pos = position(ed, vcx, &caret(0, ATOM.len_utf8() + 9));
+            first_click_and_draw(ed, vcx, pos);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.caret, caret(0, 9));
+                let (b, lay) = &e.painted[&e.caret.path];
+                let now = lay.hit_for(pos - b.origin).0;
+                assert_ne!(crate::words::word_at(&lay.flat.text, now), 7..11);
+            });
+            press(vcx, pos, false, 2);
+            release(vcx, pos, false, 2);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.sel(), Some((caret(0, 7), caret(0, 11))));
+                if split {
+                    let buf = &e.modes.source.as_ref().unwrap().read(cx).buf;
+                    assert_eq!(&buf.text[buf.sel()], "beta");
+                }
+            });
+        });
+    }
+}
+
+// Without CardHit::drag_target the release uses the three extra bytes of the atom.
+#[test]
+fn drag_and_release_before_paint_use_the_same_inline_change() {
+    for split in [false, true] {
+        note(split, WIDE, |ed, vcx| {
+            formula(ed, vcx, false, true);
+            let [down, middle, up] = [2, 6, 10].map(|at| position(ed, vcx, &caret(0, ATOM.len_utf8() + at)));
+            vcx.simulate_mouse_move(down, None, Modifiers::default());
+            vcx.update(|w, cx| {
+                w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position: down, modifiers: Default::default(),
+                    click_count: 1, first_mouse: false,
+                }), cx);
+                assert_eq!(ed.read(cx).caret, caret(0, 2));
+                w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: middle, pressed_button: Some(MouseButton::Left), modifiers: Default::default(),
+                }), cx);
+                w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                    position: up, button: MouseButton::Left, modifiers: Default::default(), click_count: 1,
+                }), cx);
+                assert_eq!(ed.read(cx).sel(), Some((caret(0, 2), caret(0, 10))));
+            });
+        });
+    }
+}
+
+fn unchanged_formula(ed: &Entity<Editor>, vcx: &mut VisualTestContext, path: TextPath, display: bool) {
+    vcx.update(|_, cx| ed.update(cx, |e, cx| {
+        assert!(if display {
+            e.open_math_display(path, None, cx)
+        } else {
+            e.open_math_inline(path, 0, None, cx)
+        });
+    }));
+    vcx.run_until_parked();
+}
+
+const ABOVE: &str = "$x$ here\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n\n";
+
+// Without the padding hit in PaintedPress::capture neither wrapper finds a caret.
+#[test]
+fn closing_an_unchanged_formula_keeps_table_and_code_padding() {
+    for split in [false, true] {
+        for (body, cell) in [("| Name |\n| --- |\n| alpha |\n", Some((1, 0))), ("~~~\nalpha\n~~~\n", None)] {
+            note(split, &format!("{ABOVE}{body}"), |ed, vcx| {
+                unchanged_formula(ed, vcx, TextPath::top(0), false);
+                let path = TextPath { cell, ..TextPath::top(6) };
+                let pos = vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    let b = e.painted[&path].0;
+                    let pos = point(b.left() - px(2.0), b.center().y);
+                    if let Some((r, c)) = cell {
+                        assert_eq!(e.table_hits.cell_at(pos), Some((TextPath::top(6), r, c)));
+                    } else {
+                        assert_eq!(e.code_body_at(pos), Some(path.clone()));
+                    }
+                    pos
+                });
+                press(vcx, pos, false, 1);
+                release(vcx, pos, false, 1);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert!(e.math_pop.is_none());
+                    assert_eq!(e.caret, Caret { path, at: 0 });
+                });
+            });
+        }
+    }
+}
+
+// Without press_atom_path the release never opens the footnote source.
+#[test]
+fn closing_a_formula_keeps_the_footnote_press() {
+    for split in [false, true] {
+        note(split, &format!("{ABOVE}[^abc]: definition\n"), |ed, vcx| {
+            unchanged_formula(ed, vcx, TextPath::top(0), false);
+            let path = TextPath::top(6);
+            let pos = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let hits = e.math_edit.atom_hits.borrow();
+                hits.iter().find(|(p, _)| *p == path).expect("definition pill").1.center()
+            });
+            press(vcx, pos, false, 1);
+            release(vcx, pos, false, 1);
+            vcx.update(|_, cx| assert!(ed.read(cx).is_raw_block_open(&path)));
+        });
+    }
+}
+
+// Without keeping the raw leaf's slot, the press is lost inside this same quote.
+#[test]
+fn display_and_selectable_html_in_one_quote() {
+    let text = "> $$x$$\n>\n> one\n>\n> two\n>\n> three\n>\n> four\n>\n> five\n>\n> <div>alpha beta</div>\n";
+    for split in [false, true] {
+        for erase in [false, true] {
+            note(split, text, |ed, vcx| {
+                let child = |ix| TextPath { steps: vec![marklore_core::edit::Step::Quote(ix)], ..TextPath::top(0) };
+                unchanged_formula(ed, vcx, child(0), true);
+                if erase {
+                    vcx.simulate_keystrokes("ctrl-a backspace");
+                }
+                let slot = |ix| marklore_core::Document::raw_html_path(&child(ix), 0);
+                let pos = position(ed, vcx, &Caret { path: slot(6), at: 7 });
+                press(vcx, pos, false, 1);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert!(e.math_pop.is_none());
+                    assert_eq!(e.caret, Caret { path: slot(if erase { 5 } else { 6 }), at: 7 });
+                });
+                release(vcx, pos, false, 1);
+            });
+        }
     }
 }
 
@@ -302,10 +460,13 @@ fn down_at_lower_edge_reveals_caret_on_first_painted_frame() {
         let mut scrolled_on_first_paint = false;
         for _ in 0..30 {
             let before = scroll_pos(ed, vcx);
-            vcx.update(|w, cx| {
+            let immediate = vcx.update(|w, cx| {
                 assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
-                w.draw(cx).clear(cx);
+                let e = ed.read(cx);
+                let top = e.list.logical_scroll_top();
+                (top.item_ix, f32::from(top.offset_in_item))
             });
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
             let after = scroll_pos(ed, vcx);
             let in_view = vcx.update(|_, cx| {
                 let e = ed.read(cx);
@@ -319,6 +480,7 @@ fn down_at_lower_edge_reveals_caret_on_first_painted_frame() {
             });
             assert!(in_view, "first painted frame after `down` must already keep caret inside viewport");
             if scroll_after(after, before) {
+                assert!(scroll_after(immediate, before), "scroll must begin before paint");
                 scrolled_on_first_paint = true;
                 break;
             }
@@ -333,12 +495,13 @@ fn down_at_lower_edge_reveals_caret_on_first_painted_frame() {
         vcx.run_until_parked();
         let mut started_on_first_paint = false;
         for _ in 0..30 {
-            let was_outside = vcx.update(|w, cx| {
+            let target = vcx.update(|w, cx| {
                 assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
-                w.draw(cx).clear(cx);
-                ed.read(cx).smooth_scroll.following_caret()
+                ed.read(cx).smooth_scroll.caret_remaining()
             });
-            if was_outside {
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            if vcx.update(|_, cx| ed.read(cx).smooth_scroll.following_caret()) {
+                assert!(target.is_some_and(|d| d > 0.0), "missing pre-paint target");
                 started_on_first_paint = true;
                 break;
             }
@@ -347,9 +510,94 @@ fn down_at_lower_edge_reveals_caret_on_first_painted_frame() {
     });
 }
 
+// Restoring forget_paint on a vertical shift loses the new paragraph's
+// layout between dispatches, before GPUI can draw for the second key.
+#[test]
+fn reduced_motion_keeps_the_next_line_after_entering_a_paragraph() {
+    let text = "first line  \nsecond line\n\n".repeat(40);
+    note(false, &text, |ed, vcx| {
+        vcx.simulate_resize(size(px(1000.0), px(360.0)));
+        vcx.run_until_parked();
+        for _ in 0..30 {
+            let crossed = vcx.update(|w, cx| {
+                let before = ed.read(cx).list.logical_scroll_top();
+                let block = ed.read(cx).caret.path.block;
+                assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
+                let e = ed.read(cx);
+                if e.caret.path.block == block || e.list.logical_scroll_top() == before {
+                    return false;
+                }
+                let (_, lay) = e.active_layout().expect("line layout after the vertical scroll");
+                let second = lay.lines[1].range.start;
+                assert_eq!(e.caret, caret(block + 1, 0));
+                assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
+                assert_eq!(ed.read(cx).caret, caret(block + 1, second));
+                true
+            });
+            if crossed {
+                return;
+            }
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        panic!("no down key scrolled into a painted paragraph");
+    });
+}
+
+// Without the on_editor_action step there is no new destination before
+// paint. Losing a tick or jumping to the destination breaks the step ratio.
+#[test]
+fn repeated_down_reaims_and_moves_each_frame() {
+    crate::smooth_scroll::with_refresh_period_ms(16.0, || {
+        let text = "line  \n".repeat(60);
+        note(false, &text, |ed, vcx| {
+            vcx.update(|_, cx| cx.set_reduce_motion(false));
+            vcx.simulate_resize(size(px(1000.0), px(360.0)));
+            vcx.run_until_parked();
+            let mut steps = 0;
+            let mut previous = 0.0;
+            for _ in 0..40 {
+                let (offset, distance) = vcx.update(|w, cx| {
+                    assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
+                    let e = ed.read(cx);
+                    let (bounds, lay) = &e.painted[&e.caret.path];
+                    let bottom = bounds.top() + lay.caret_rect(e.caret.at, e.upstream).bottom();
+                    let beyond = bottom + e.style.size * 0.75 - e.list.viewport_bounds().bottom();
+                    let distance = e.smooth_scroll.caret_remaining();
+                    if beyond > px(0.0) {
+                        let left = distance.expect("down must re-aim before paint");
+                        assert!((left - f64::from(f32::from(beyond))).abs() < 0.1);
+                    }
+                    (e.list.estimated_scroll_metrics().0, distance)
+                });
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                let Some(left) = distance else {
+                    assert_eq!(steps, 0, "glide interrupted");
+                    continue;
+                };
+                vcx.executor().advance_clock(std::time::Duration::from_millis(16));
+                vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                let after = vcx.update(|_, cx| ed.read(cx).list.estimated_scroll_metrics().0);
+                let step = f64::from(f32::from(after - offset));
+                assert!(step > 0.0 && step < left, "frame {steps}: step={step}, remaining={left}");
+                let ratio = step / left;
+                if steps > 0 {
+                    assert!((ratio - previous).abs() < 0.01, "frame {steps}: {previous} -> {ratio}");
+                }
+                previous = ratio;
+                steps += 1;
+                if steps == 8 {
+                    return;
+                }
+            }
+            panic!("expected eight consecutive scrolling frames, got {steps}");
+        });
+    });
+}
+
 #[test]
 fn caret_glide_reverses_next_frame_and_stops_when_back_in_view() {
-    let tall: String = (0..18).map(|i| format!("Tall line {i}  \n")).collect();
+    let tall: String = (0..48).map(|i| format!("Tall line {i}  \n")).collect();
     let mut text: String = (0..12).map(|i| format!("Lead {i}.\n\n")).collect();
     text.push_str(&tall);
     text.push_str("\n\n");
@@ -372,25 +620,37 @@ fn caret_glide_reverses_next_frame_and_stops_when_back_in_view() {
             panic!("caret glide never settled");
         };
 
-        // Enter the tall block and let its top scroll above the 260px viewport while still painted.
-        for _ in 0..22 {
+        // Keys alone do not run frame callbacks. Enter the paragraph on a
+        // settled page and measure that its first line really is above the toolbar.
+        for _ in 0..12 {
             vcx.simulate_keystrokes("down");
+            settle_glide(vcx);
         }
-        settle_glide(vcx);
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).caret, caret(12, 0)));
+        for _ in 0..30 {
+            vcx.simulate_keystrokes("down");
+            settle_glide(vcx);
+            if vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.caret.path.block, 12);
+                let (b, lay) = &e.painted[&e.caret.path];
+                b.top() + lay.caret_rect(0, false).bottom() < e.list.viewport_bounds().top() + e.toolbar_cover()
+            }) {
+                break;
+            }
+        }
 
         let step_down_into_glide = |vcx: &mut VisualTestContext| {
             for _ in 0..25 {
                 let gliding = vcx.update(|w, cx| {
                     assert!(w.dispatch_keystroke(gpui::Keystroke::parse("down").unwrap(), cx));
-                    w.draw(cx).clear(cx);
-                    ed.read(cx).smooth_scroll.following_caret()
+                    ed.read(cx).smooth_scroll.caret_remaining().is_some_and(|d| d > 0.0)
                 });
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
                 if gliding {
                     vcx.executor().advance_clock(crate::motion::refresh_period());
-                    vcx.update(|w, cx| {
-                        w.simulate_next_frame(cx);
-                        w.draw(cx).clear(cx);
-                    });
+                    vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+                    vcx.update(|w, cx| w.draw(cx).clear(cx));
                     return;
                 }
             }
@@ -403,15 +663,21 @@ fn caret_glide_reverses_next_frame_and_stops_when_back_in_view() {
         assert!(vcx.update(|_, cx| ed.read(cx).smooth_scroll.following_caret()));
         let mid = scroll_pos(ed, vcx);
         vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.caret.path.block, 12);
+            let (b, lay) = &e.painted[&e.caret.path];
+            let first = b.top() + lay.caret_rect(0, false).bottom();
+            let edge = e.list.viewport_bounds().top() + e.toolbar_cover();
+            assert!(first < edge, "first line bottom={first:?} visible top={edge:?}");
             assert!(w.dispatch_keystroke(gpui::Keystroke::parse("ctrl-up").unwrap(), cx));
-            w.draw(cx).clear(cx);
+            assert_eq!(ed.read(cx).caret, caret(12, 0));
+            assert!(ed.read(cx).smooth_scroll.caret_remaining().is_some_and(|d| d < 0.0));
         });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
         assert!(vcx.update(|_, cx| ed.read(cx).smooth_scroll.following_caret()));
         vcx.executor().advance_clock(crate::motion::refresh_period());
-        vcx.update(|w, cx| {
-            w.simulate_next_frame(cx);
-            w.draw(cx).clear(cx);
-        });
+        vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
         let next = scroll_pos(ed, vcx);
         assert!(
             scroll_after(mid, next),
@@ -423,23 +689,21 @@ fn caret_glide_reverses_next_frame_and_stops_when_back_in_view() {
         //    back inside the viewport: the downward glide cancels immediately without drifting.
         for _ in 0..14 {
             vcx.simulate_keystrokes("down");
+            settle_glide(vcx);
         }
-        settle_glide(vcx);
         step_down_into_glide(vcx);
         vcx.update(|w, cx| {
             assert!(w.dispatch_keystroke(gpui::Keystroke::parse("up").unwrap(), cx));
-            assert!(w.dispatch_keystroke(gpui::Keystroke::parse("up").unwrap(), cx));
-            w.draw(cx).clear(cx);
+            assert_eq!(ed.read(cx).smooth_scroll.caret_remaining(), None, "stop on the first up");
         });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.update(|_, cx| {
             assert!(!ed.read(cx).smooth_scroll.following_caret(), "caret inside viewport must cancel caret glide");
         });
         let stopped = scroll_pos(ed, vcx);
         vcx.executor().advance_clock(crate::motion::refresh_period());
-        vcx.update(|w, cx| {
-            w.simulate_next_frame(cx);
-            w.draw(cx).clear(cx);
-        });
+        vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
         assert_eq!(scroll_pos(ed, vcx), stopped, "cancelled caret glide must not drift on next frame");
     });
 }

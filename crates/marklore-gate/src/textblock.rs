@@ -2784,26 +2784,27 @@ impl Element for TextBlock {
                 if phase != DispatchPhase::Bubble || !matches!(ev.button, MouseButton::Left | MouseButton::Middle) || !editor.read(cx).takes_press_at(ev.position, window) {
                     return;
                 }
-                let saved = editor.read(cx).card_press_bounds(ev.position, &path, &lay);
-                let live_bounds = if let Some(bounds) = saved {
-                    bounds
+                let carried = editor.read(cx).card_hit();
+                let local = if let Some(hit) = carried {
+                    let Some(local) = hit.text_point(&path) else { return };
+                    local
                 } else {
                     editor.update(cx, |e, _| e.sync_cached_hit_positions());
-                    let Some((bounds, _)) = editor.read(cx).painted.get(&path) else { return };
-                    *bounds
+                    let e = editor.read(cx);
+                    let Some((bounds, _)) = e.painted.get(&path) else { return };
+                    if !bounds.contains(&ev.position) || e.table_hides(&path, ev.position) || e.code_hides(&path, ev.position) {
+                        return;
+                    }
+                    ev.position - bounds.origin
                 };
-                if live_bounds.contains(&ev.position)
-                    && !has_dialog
+                if !has_dialog
                     && !bar_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !ctx_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !link_box_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !bubble_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !color_picker_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !mark_popup.get().is_some_and(|b| b.contains(&ev.position))
-                    && !editor.read(cx).table_hides(&path, ev.position)
-                    && !editor.read(cx).code_hides(&path, ev.position)
                 {
-                    let local = ev.position - live_bounds.origin;
                     let disposition = OpenDisposition::of_press(ev);
                     let click_count = editor.read(cx).modes.preview_click_count(ev.button, ev.click_count);
                     if (is_read || disposition == OpenDisposition::NewTab) && click_count == 1
@@ -2817,11 +2818,17 @@ impl Element for TextBlock {
                         return;
                     }
                     if ev.button != MouseButton::Left { return; }
+                    if editor.read(cx).card_hit().is_some() {
+                        editor.update(cx, |e, cx| {
+                            e.use_card_text(Some(&path), ev, window, cx);
+                        });
+                        return;
+                    }
                     let (at, upstream) = lay.hit_for(local);
                     let formula = lay.formula_at(local).or_else(|| lay.footnote_ref_at(local));
                     editor.update(cx, |e, cx| {
                         let caret = Caret { path: path.clone(), at };
-                        if let Some((caret, formula)) = e.preview_caret_hit(paint_rev, ev.position, caret, formula) {
+                        if !e.preview_hit_is_stale(paint_rev) {
                             e.click_at(caret, upstream, ev.modifiers.shift, ev.modifiers.alt, ev.click_count, formula, Some(ev.position), window, cx);
                         } else {
                             e.modes.note_dropped_preview_press(ev.button, ev.click_count);

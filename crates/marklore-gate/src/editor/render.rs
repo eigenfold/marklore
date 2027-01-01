@@ -27,8 +27,8 @@ impl EditorHost<'_> {
         move |ev, window, cx| {
             cx.stop_propagation();
             editor.update(cx, |e, cx| {
-                if !e.preview_hit_is_stale(paint_rev) {
-                    e.press_atom_block(&path, ev, window, cx);
+                if let Some(target) = e.press_atom_path(paint_rev, &path) {
+                    e.press_atom_block(&target, ev, window, cx);
                 }
             });
         }
@@ -1308,6 +1308,9 @@ impl Render for Editor {
             });
         }
         self.modes.end_preview_press();
+        if self.card_drag().is_some() {
+            self.flush_drag_move(cx);
+        }
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
         let touch = self.outline_touch.take();
@@ -1731,14 +1734,19 @@ impl Render for Editor {
                                         window,
                                         cx,
                                     );
-                                    e.modes.card_hit = press.and_then(|press| press.after_commit(e));
+                                    if let Some(hit) = press.and_then(|press| press.after_commit(e)) {
+                                        e.modes.card_hit = Some(hit);
+                                    }
                                 });
                             }
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
-                                    if !e.paint_is_stale(e.doc_rev()) || e.card_hit(ev.position).is_some() {
+                                    if !e.paint_is_stale(e.doc_rev()) || e.card_hit().is_some() {
                                         e.end_navigation_before_scroll();
                                         e.note_manual_scroll(cx);
+                                    }
+                                    if !e.is_split_shown() && e.use_card_text(None, ev, window, cx) {
+                                        cx.stop_propagation();
                                     }
                                 });
                             }

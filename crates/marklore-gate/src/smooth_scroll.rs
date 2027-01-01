@@ -1087,6 +1087,12 @@ impl SmoothScroller {
         s.active && s.motion == Motion::Caret
     }
 
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn caret_remaining(&self) -> Option<f64> {
+        let s = self.inner.borrow();
+        (s.active && s.motion == Motion::Caret).then_some(s.target - s.current + s.carry)
+    }
+
     pub(crate) fn is_animating_request(&self, id: u64) -> bool {
         let s = self.inner.borrow();
         s.active && s.reveal_id == Some(id)

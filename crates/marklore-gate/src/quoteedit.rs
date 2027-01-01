@@ -1337,7 +1337,9 @@ impl Editor {
         let in_view = |b: &Bounds<Pixels>| -> bool {
             view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
         };
+        let card = self.card_drag().filter(|_| for_drag);
         let keep_text = |&(p, b, _): &(&TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)| {
+            let p = card.and_then(|hit| hit.live_path(p)).unwrap_or(p);
             in_view(&b) && !self.folded_away(p.block) && !self.is_folded_away_cached(p) && (!for_drag || self.may_select_to(p))
         };
         let mut text_items: Vec<_> = self.painted_beside(pos, false).filter(&keep_text).collect();
@@ -1347,12 +1349,13 @@ impl Editor {
             .iter()
             .chain(atom_hits.iter())
             .filter(|(p, b)| {
+                let p = card.and_then(|hit| hit.live_path(p)).unwrap_or(p);
                 in_view(b)
                     && (self.is_selectable_atom(p) || (for_drag && self.doc.table_cells(p).is_some()))
                     && !(for_drag
                         && text_items
                             .iter()
-                            .any(|(tp, _, _)| self.raw_html_slot_cached(tp).is_some_and(|(rp, _)| rp == *p)))
+                            .any(|(tp, _, _)| self.raw_html_slot_cached(card.and_then(|h| h.live_path(tp)).unwrap_or(tp)).is_some_and(|(rp, _)| rp == *p)))
                     && !self.folded_away(p.block)
                     && !self.is_folded_away_cached(p)
                     && (!for_drag || self.may_select_to(p))
@@ -1368,19 +1371,29 @@ impl Editor {
         self.hit_in_code_frame(resolve_target_from_items(&text_items, &atom_items, pos), pos)
     }
 
+    fn painted_cell_press(&self) -> Option<&TextPath> {
+        let press = self.cells.press.as_ref()?;
+        Some(self.card_drag().and_then(|hit| hit.original.as_ref()).unwrap_or(press))
+    }
+
     pub(crate) fn resolve_drag_target(&self, pos: gpui::Point<Pixels>, crossed_cell: bool) -> Option<DragTarget> {
-        if let Some(press) = &self.cells.press {
+        let target = if let Some(press) = self.painted_cell_press() {
             let cell = self.drag_cell_at(press, pos);
             if crossed_cell || cell.as_ref().is_some_and(|p| p != press) {
                 let table = TextPath { cell: None, ..press.clone() };
-                return cell.or_else(|| self.nearest_cell_in(&table, pos)).map(DragTarget::Cells);
+                DragTarget::Cells(cell.or_else(|| self.nearest_cell_in(&table, pos))?)
+            } else {
+                // A text drag stays within the pressed cell's layout.
+                let (bounds, lay) = self.painted.get(press)?;
+                DragTarget::Place(PointerTarget::text_at(press, bounds, lay, pos))
             }
-            // The press confines a text drag to this layout. hit_for already
-            // uses the first/last line in the space above/below the text.
-            let (bounds, lay) = self.painted.get(press)?;
-            return Some(DragTarget::Place(PointerTarget::text_at(press, bounds, lay, pos)));
+        } else {
+            DragTarget::Place(self.resolve_pointer_target(pos, true)?)
+        };
+        match self.card_drag() {
+            Some(hit) => hit.drag_target(target),
+            None => Some(target),
         }
-        self.resolve_pointer_target(pos, true).map(DragTarget::Place)
     }
 
     fn apply_drag_target(&mut self, target: DragTarget, cx: &mut Context<Self>) {
@@ -1469,7 +1482,7 @@ impl Editor {
     /// Only a superseded move needs a separate boundary check. A crossing
     /// followed by a return before paint still selects the pressed cell.
     fn crossed_cell(&self, m: &DragMove) -> bool {
-        m.crossed_cell || (self.cells.sel.is_none() && self.cells.press.as_ref().is_some_and(|press| {
+        m.crossed_cell || (self.cells.sel.is_none() && self.painted_cell_press().is_some_and(|press| {
             self.drag_cell_at(press, m.pos).is_some_and(|p| p != *press)
         }))
     }
@@ -1520,7 +1533,9 @@ impl Editor {
         if view.size.height > px(0.0) && !(view.top()..view.bottom()).contains(&pos.y) {
             pos.y = if pos.y < view.top() { view.top() + px(2.0) } else { (view.bottom() - px(2.0)).max(view.top()) };
         }
-        self.sync_cached_hit_positions();
+        if self.card_drag().is_none() {
+            self.sync_cached_hit_positions();
+        }
         self.promote_gap_drag_if_needed(pos, cx);
         if self.cells.sel.is_some() && self.cells.press.is_none() {
             return;
@@ -2626,6 +2641,9 @@ impl Editor {
     }
 
     pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
+        if let Some(hit) = &mut self.modes.card_hit {
+            hit.redrawn();
+        }
         let epoch = self.current_hit_epoch(list_w);
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();

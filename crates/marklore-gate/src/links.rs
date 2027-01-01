@@ -2376,6 +2376,9 @@ impl Editor {
                         selected.as_ref(),
                         &layout,
                     ) {
+                        // A horizontal clip changed. A vertical list scroll alone
+                        // keeps the lines; sync_cached_hit_positions moves them.
+                        self.forget_paint();
                         moved = true;
                     }
                     if animating && req.tries < req.max_tries {
@@ -2383,9 +2386,15 @@ impl Editor {
                         self.drag_state_mut().reveal.put_back(req);
                     }
                     if moved {
-                        self.forget_paint();
                         self.smooth_scroll.request_reveal_frame(window);
                     }
+                    return;
+                }
+                // A display popover edits TeX but paints a formula, never a
+                // text layout. Its anchor was synced to the visible viewport.
+                if self.on_math_pop_display(&self.caret.path)
+                    && self.math_pop.as_ref().is_some_and(|pop| pop.window_anchor.get().is_some())
+                {
                     return;
                 }
                 if self.flat_cached(&self.caret.path).is_none()

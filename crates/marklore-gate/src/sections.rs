@@ -2111,13 +2111,15 @@ mod tests {
             crate::settings::set(s.clone());
             let mut cx = gpui::TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, fonts);
             cx.update(|cx| cx.set_reduce_motion(true));
-            let style = crate::initial_text_style(&s);
+            let mut style = crate::initial_text_style(&s);
             let settings_path = dir.join("settings.cfg");
             let (shell, vcx) = cx.add_window_view(move |w, cx| {
                 w.set_scroll_layers(false);
+                crate::settings::apply_to_text_style(&mut style, &s, w.scale_factor(), cx);
                 crate::shell::Shell::new(Some(path), Default::default(), style, "test-wide", s.body_size, settings_path, w, cx)
             });
             let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+            vcx.update(|_, cx| assert_eq!(ed.read(cx).style.font.family.as_ref(), crate::fonts::SERIF_LATIN));
             vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
 
             let resize_and_settle = |vcx: &mut VisualTestContext, w: f32, h: f32| {

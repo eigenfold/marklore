@@ -141,9 +141,7 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 ed_click.update(cx, |e, cx| {
-                    if !e.preview_hit_is_stale(paint_rev) {
-                        e.click_math_padding(&click_path, ev, window, cx);
-                    }
+                    e.click_text_padding(paint_rev, &click_path, ev, window, cx);
                 });
             });
 
@@ -186,8 +184,8 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 ed_down.update(cx, |e, cx| {
-                    if !e.preview_hit_is_stale(paint_rev) {
-                        e.press_math_display(&down_path, ev, window, cx);
+                    if let Some(target) = e.press_atom_path(paint_rev, &down_path) {
+                        e.press_math_display(&target, ev, window, cx);
                     }
                 });
             })
@@ -199,39 +197,6 @@ impl Editor {
                 hits.borrow_mut().push((hit_path.clone(), b));
             }))
             .into_any_element()
-    }
-
-    fn click_math_padding(
-        &mut self,
-        path: &TextPath,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_cached_hit_positions();
-        let Some((bounds, lay)) = self.painted.get(path) else {
-            return;
-        };
-        if bounds.contains(&ev.position) {
-            return;
-        }
-        let local = ev.position - bounds.origin;
-        let y = local
-            .y
-            .max(px(0.0))
-            .min((bounds.size.height - px(1.0)).max(px(0.0)));
-        let at = lay.index_for(point(local.x, y));
-        self.click(
-            Caret {
-                path: path.clone(),
-                at,
-            },
-            ev.modifiers.shift,
-            ev.click_count,
-            None,
-            window,
-            cx,
-        );
     }
 
     fn press_math_display(

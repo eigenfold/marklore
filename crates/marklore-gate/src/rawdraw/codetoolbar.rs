@@ -1469,9 +1469,7 @@ impl RenderOnce for CodeCard {
             inner = inner.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 ed.update(cx, |e, cx| {
-                    if !e.preview_hit_is_stale(paint_rev) {
-                        e.click_code_padding(&path, ev, window, cx);
-                    }
+                    e.click_text_padding(paint_rev, &path, ev, window, cx);
                 });
             });
         }

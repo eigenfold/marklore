@@ -467,9 +467,13 @@ impl ModeState {
         let rev = (!PaintRev::at(painted_doc_rev).is_stale(self.source_pending, doc_rev)).then_some(painted_doc_rev);
         self.press_arrival_rev = rev;
         self.press_change = None;
-        self.card_hit = None;
         let (effective, next_dropped) =
             preview_click_count_after_drop(self.dropped_preview_click, button, raw_count);
+        if button != MouseButton::Left || effective != 2 || rev.is_none()
+            || !self.card_hit.as_mut().is_some_and(|hit| hit.next_click(doc_rev))
+        {
+            self.card_hit = None;
+        }
         self.dropped_preview_click = next_dropped;
         if in_preview {
             if rev.is_some() {
@@ -486,7 +490,7 @@ impl ModeState {
     }
 
     pub(crate) fn has_preview_press_state(&self) -> bool {
-        self.has_active_preview_press() || self.dropped_preview_click.is_some()
+        self.has_active_preview_press() || self.dropped_preview_click.is_some() || self.card_hit.is_some()
     }
 
     pub(crate) fn clear_non_preview_press(&mut self, button: MouseButton, raw_count: usize) {
@@ -504,7 +508,7 @@ impl ModeState {
     pub(crate) fn end_preview_press(&mut self) {
         self.press_arrival_rev = None;
         self.press_change = None;
-        self.card_hit = None;
+        // The drag still sees this paint, and a double click can span two paints.
     }
 
     /// Record the affected path range while the press is in progress.

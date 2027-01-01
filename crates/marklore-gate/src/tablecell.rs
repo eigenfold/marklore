@@ -247,9 +247,7 @@ impl Editor {
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     ed.update(cx, |e, cx| {
-                        if !e.preview_hit_is_stale(paint_rev) {
-                            e.click_cell_padding(&click_path, ev, window, cx);
-                        }
+                        e.click_text_padding(paint_rev, &click_path, ev, window, cx);
                     });
                 })
                 .child(text);
@@ -288,19 +286,6 @@ impl Editor {
             }
             cell.into_any_element()
         }))
-    }
-
-    fn click_cell_padding(&mut self, path: &TextPath, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_cached_hit_positions();
-        let Some((bounds, lay)) = self.painted.get(path) else { return };
-        // On the text itself the text block took the click.
-        if bounds.contains(&ev.position) {
-            return;
-        }
-        let local = ev.position - bounds.origin;
-        let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
-        let at = lay.index_for(point(local.x, y));
-        self.click(Caret { path: path.clone(), at }, ev.modifiers.shift, ev.click_count, None, window, cx);
     }
 
     /// The painted text blocks the pointer at `pos` may act on: all but the
